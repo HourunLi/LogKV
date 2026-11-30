@@ -6,6 +6,8 @@ Gamma 的延迟归档、顶层合并与精确池 cue、字面量选择见 [Gamma
 可选的 unified 路由内核见 [统一路由](semantic-unified-routing.md)，位置读出见
 [Position / RoPE](position.md)。旧 Stage 0 路线图和未落地的设计不作为现行契约。
 
+Qwen3-1.7B 的六层私有阶梯、共享顶层、分组精确池和 256K CPT 实验见 [v2 规格与运行入口](logkv-v2.md)。
+
 ## 1. 当前入口与配置
 
 当前训练配置是 `exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml`，继承 `arc_semantic_fast.yaml`、

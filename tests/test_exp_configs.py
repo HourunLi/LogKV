@@ -43,7 +43,7 @@ def effective(name):
 def test_config_resolves_and_alpha_settings_are_supported(name):
     cfg = effective(name)
     if cfg["log_kv_alpha_exact_tokens"]:
-        assert cfg["log_kv_semantic_anchor_mode"] == ("post_rope_mean" if name.startswith("eval_post_rope_mean_") else "mid")
+        assert cfg["log_kv_semantic_anchor_mode"] == ("post_rope_mean" if name.startswith(("eval_post_rope_mean_", "eval_v2_", "arc_v2_")) else "mid")
         assert int(cfg["log_kv_cluster_k_max"]) > 1
         assert float(cfg["log_kv_second_order_scale"]) == 0
         assert cfg.get("log_kv_seg_gap_max") is None and not cfg.get("log_kv_seg_block_level")
@@ -93,7 +93,7 @@ def test_only_gamma_experiments_and_the_hub_use_gamma(name):
     cfg = effective(name)
     gamma = {key: cfg[key] for key in LEGACY_GAMMA}
     # The SWA comparison harness follows the current default route by design.
-    if name in GAMMA or name == "arc_semantic_fast.yaml" or name.startswith("compare_niah_"):
+    if name in GAMMA or name == "arc_semantic_fast.yaml" or name.startswith(("compare_niah_", "eval_v2_", "arc_v2_")):
         assert gamma["log_kv_gamma_level0_reinsert"] is True and gamma["log_kv_gamma_top_merge"] == "lightest"
     else:
         assert gamma == LEGACY_GAMMA, name
@@ -232,10 +232,11 @@ NIAH_SYNTH = ["arc_niah_heads_k12_b128_p1024_slack0_2k.yaml", "arc_niah_synth_k1
 
 
 @pytest.mark.parametrize("name", sorted(p.name for p in EXP.glob("*.yaml")))
-def test_only_niah_experiments_use_retention_heads_and_synthetic_facts(name):
+def test_experiment_retention_heads_and_synthetic_facts(name):
     cfg = effective(name)
     assert cfg["log_kv_retention_heads"] == NIAH_HEADS.get(name), name
-    assert float(cfg["synthetic_retrieval_prob"]) == (0.5 if name in NIAH_SYNTH else 0.0), name
+    prob = 0.3 if name.startswith(("arc_v2_", "eval_v2_final")) else 0.5 if name in NIAH_SYNTH else 0.0
+    assert float(cfg["synthetic_retrieval_prob"]) == prob, name
 
 
 @pytest.mark.parametrize("name", ["arc_niah_heads_k12_b128_p1024_slack0_2k.yaml",
@@ -283,7 +284,7 @@ def test_niah_heldout_heads_leave_out_the_uuid_and_word_values():
 
 
 @pytest.mark.parametrize("name", sorted(p.name for p in EXP.glob("*.yaml")))
-def test_only_surprisal_evaluations_rank_by_surprisal(name):
+def test_surprisal_mode_by_experiment(name):
     expected = {"eval_gamma_surprisal_p1024.yaml": "top4", "eval_gamma_surprisal_mean_p1024.yaml": "mean",
                 "eval_gamma_surprisal_mix_p1024.yaml": "mix", "eval_gamma_surprisal_multi_p1024.yaml": "multi",
                 "eval_gamma_surprisal_mean_query_p1024.yaml": "mean", "eval_gamma_surprisal_mix_query_p1024.yaml": "mix",
@@ -294,7 +295,8 @@ def test_only_surprisal_evaluations_rank_by_surprisal(name):
                 "eval_full_word_first_query.yaml": "word_first",
                 "eval_full_word_first_query_detected.yaml": "word_first",
                 "eval_full_word_first_query_dual.yaml": "word_first"}
-    assert effective(name).get("log_kv_gamma_surprisal") == expected.get(name), name
+    mode = "word_first" if name.startswith(("arc_v2_", "eval_v2_")) else expected.get(name)
+    assert effective(name).get("log_kv_gamma_surprisal") == mode, name
 
 
 @pytest.mark.parametrize("name", ["eval_gamma_surprisal_p1024.yaml", "eval_gamma_surprisal_mean_p1024.yaml",

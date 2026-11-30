@@ -1,0 +1,153 @@
+"""Dense Qwen head probe and attention-weighted variance calibration."""
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from eval import LogKVLM
+
+
+def fit_group(raw, keys, queries, width, clusters, scale):
+    from sklearn.cluster import KMeans
+
+    # Only fully visible entries. The final 256 queries form a causal suffix.
+    prefix = keys.size(0) - queries.size(1)
+    labels = KMeans(clusters, n_init=1, random_state=42).fit_predict(raw[:prefix].float().cpu().numpy())
+    entries, sizes = [], []
+    for c in range(clusters):
+        indices = np.flatnonzero(labels == c)
+        mass = 1
+        end = len(indices)
+        while end:
+            start = max(0, end - width * mass)
+            rows = indices[start:end]
+            entries.append(rows)
+            sizes.extend(min(mass, len(rows) - i) for i in range(0, len(rows), mass))
+            end, mass = start, mass * 2
+    if not sizes:
+        raise ValueError("no archived prefix for calibration")
+    ids = torch.as_tensor(np.concatenate(entries), device=keys.device)
+    k = keys[ids].float()
+    counts = torch.tensor(sizes, device=k.device)
+    group = torch.arange(len(sizes), device=k.device).repeat_interleave(counts)
+    means = k.new_zeros(len(sizes), k.size(-1)).index_add_(0, group, k) / counts[:, None]
+    m2 = (k - means[group]).reshape(len(k), 8, 16).square().sum(-1)
+    var = k.new_zeros(len(sizes), 8).index_add_(0, group, m2) / (16 * counts[:, None])
+    sums = k.new_zeros(2, dtype=torch.float64)
+    for head in queries.float():
+        for start in range(0, len(head), 16):
+            q = head[start:start + 16]
+            scores = q @ k.T * scale
+            indices = group.expand(len(q), -1)
+            maximum = scores.new_full((len(q), len(sizes)), -torch.inf)
+            maximum.scatter_reduce_(1, indices, scores, reduce="amax")
+            mass = torch.zeros_like(maximum).scatter_add_(1, indices, (scores - maximum.gather(1, indices)).exp())
+            exact = maximum + mass.log()
+            suffix = q @ keys[prefix:].float().T * scale
+            suffix = suffix.masked_fill(torch.arange(len(head), device=k.device) >
+                                        torch.arange(start, start + len(q), device=k.device)[:, None], -torch.inf)
+            norm = torch.logaddexp(exact.logsumexp(1), suffix.logsumexp(1))
+            weight = (exact - norm[:, None]).exp()
+            r = exact - (q @ means.T * scale + counts.log())
+            c = (q.reshape(len(q), 8, 16).square().sum(-1) @ var.T) * (0.5 * scale**2)
+            sums += torch.stack(((weight * c * r).sum(), (weight * c.square()).sum())).double()
+    return sums.cpu().numpy()
+
+
+def write_lambda(output, accum):
+    if not np.isfinite(accum).all() or np.any(accum[:, 1] <= 0):
+        raise ValueError("variance coefficient has no finite support")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(np.clip(accum[:, 0] / accum[:, 1], 0, 1.5).tolist(), indent=2) + "\n")
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=["probe", "lambda", "dump", "fit"])
+    parser.add_argument("checkpoint")
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--tokenizer-dir")
+    parser.add_argument("--dump-dir", type=Path, help="directory of per-book, per-layer calibration tensors")
+    parser.add_argument("--books", nargs=2, type=Path, help="two held-out UTF-8 book files")
+    parser.add_argument("--width", type=int, default=660)
+    parser.add_argument("--clusters", type=int, default=12)
+    args = parser.parse_args()
+    probe = args.mode == "probe"
+    n, tail = (16384, 64) if probe else (131072, 256)
+    adjustments = None if probe else dict(factor=4, beta_fast=32, beta_slow=1, original_max_seq_len=32768)
+    if args.mode == "fit":
+        if not args.dump_dir:
+            parser.error("fit requires --dump-dir")
+        meta = json.loads((args.dump_dir / "manifest.json").read_text())
+        if str(Path(args.checkpoint).resolve()) != meta["checkpoint"]:
+            raise ValueError("dump belongs to another checkpoint")
+        accum = np.zeros((meta["layers"], 2))
+        for sample in range(2):
+            for layer in range(meta["layers"]):
+                raw, keys, queries = torch.load(args.dump_dir / f"{sample}-{layer}.pt", weights_only=True)
+                for g in range(len(raw)):
+                    accum[layer] += fit_group(raw[g], keys[g].cuda(), queries[g].cuda(), args.width,
+                                              args.clusters, meta["scale"])
+        write_lambda(args.output, accum)
+        return
+    if args.mode == "dump":
+        args.output.mkdir(parents=True, exist_ok=False)
+    lm = LogKVLM(args.checkpoint, tokenizer_dir=args.tokenizer_dir, arch_name="Qwen/Qwen3-1.7B-Base",
+                 log_kv_dense_mode=True,
+                 config_overrides={"block_size": n, "rope_adjustments": adjustments})
+    cfg = lm.config
+    if cfg.head_size != 128:
+        raise ValueError("expected 128-dimensional Qwen heads")
+    scale = (cfg.attention_scores_scalar or cfg.head_size) ** -0.5
+    accum = np.zeros((cfg.n_layer, cfg.n_head if probe else 2))
+    heads = cfg.n_head // cfg.n_query_groups
+    rng = np.random.default_rng(42)
+    for sample in range(50 if probe else 2):
+        if probe:
+            ids = rng.integers(lm.tokenizer.vocab_size, size=n)
+            source = int(rng.integers(0, n - 2 * tail))
+            ids[-tail:] = ids[source:source + tail]
+        else:
+            if not args.books:
+                parser.error("lambda calibration requires --books")
+            ids = lm.tokenizer.encode(args.books[sample].read_text(), bos=False, eos=False)[:n]
+            if len(ids) != n:
+                raise ValueError(f"book too short: {args.books[sample]}")
+
+        def collect(layer, q, raw, k):
+            if args.mode == "dump":
+                queries = q[0, :, -tail:].reshape(cfg.n_query_groups, heads, tail, cfg.head_size)
+                torch.save((raw[0].cpu(), k[0].cpu(), queries.contiguous().cpu()), args.output / f"{sample}-{layer}.pt")
+                return
+            for g in range(cfg.n_query_groups):
+                hs = slice(g * heads, (g + 1) * heads)
+                queries = q[0, hs, -tail:]
+                if probe:
+                    logits = queries.float() @ k[0, g].float().T
+                    pos = torch.arange(tail, device=k.device)
+                    logits.masked_fill_(torch.arange(n, device=k.device) > (n - tail + pos[:, None]), -torch.inf)
+                    accum[layer, hs] += (logits.argmax(-1) == source + pos).sum(-1).cpu().numpy()
+                else:
+                    accum[layer] += fit_group(raw[0, g], k[0, g], queries, args.width, args.clusters, scale)
+
+        for block in lm.model.transformer.h:
+            block.attn.log_kv_calibration_hook = collect
+        lm.model(torch.as_tensor(ids, device=lm._device).long()[None], lm_head_start=n-1)
+    if args.mode == "dump":
+        meta = {"checkpoint": str(Path(args.checkpoint).resolve()), "layers": cfg.n_layer, "scale": scale}
+        (args.output / "manifest.json").write_text(json.dumps(meta) + "\n")
+        return
+    if probe:
+        result = (accum.reshape(cfg.n_layer, cfg.n_query_groups, heads).max(-1) / (50 * tail))
+    else:
+        write_lambda(args.output, accum)
+        return
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result.tolist(), indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()

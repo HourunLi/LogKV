@@ -26,7 +26,7 @@ def _group_inputs(block, layout):
     return indices, valid, w
 
 
-def select_cuts(block, layout):
+def select_cuts(block, layout, mass_limit=None, cut_stats=None):
     """One byte per group. Ties prefer 2|2; a two-entry tail has sentinel 1."""
     indices, valid, w = _group_inputs(block, layout)
     offsets = torch.arange(4, device=w.device)
@@ -42,6 +42,15 @@ def select_cuts(block, layout):
                 mean = (x * weights[..., None]).sum(1) / weights.sum(-1).clamp_min(1e-12)[:, None]
                 loss = ((x - mean[:, None]).square().sum(-1) * weights).sum(-1)
                 costs[:, j] += loss / energy
+    if cut_stats is not None:
+        unconstrained = costs.argmin(-1)
+    if mass_limit is not None:
+        for j, cut in enumerate((2, 1, 3)):
+            invalid = (w[:, :cut].sum(-1) > mass_limit) | (w[:, cut:].sum(-1) > mass_limit)
+            costs[:, j].masked_fill_(invalid, torch.inf)
+    if cut_stats is not None:
+        four = layout[:, 1] == 4
+        cut_stats.add_(torch.stack((four.sum(), (four & (costs.argmin(-1) != unconstrained)).sum())))
     choices = torch.tensor((2, 1, 3), dtype=torch.uint8, device=w.device)
     return torch.where(layout[:, 1] == 2, 1, choices[costs.argmin(-1)]).to(torch.uint8)
 
@@ -72,6 +81,11 @@ def apply_cuts(block, layout, cuts):
         for mask, weights, mass, active, dst in sides:
             if f < 2:
                 value = (rows * weights[..., None]).sum(1) / mass.clamp_min(1e-12)[:, None]
+            elif f == 13:
+                keys = block[0][indices].float()
+                mean = (keys * weights[..., None]).sum(1) / mass.clamp_min(1)[:, None]
+                delta = (keys - mean[:, None]).reshape(*keys.shape[:2], 8, 16).square().sum(-1)
+                value = ((rows + weights[..., None] * delta) * mask[..., None]).sum(1)
             elif f == 2:
                 value = mass
             elif f in (8, 9):
@@ -92,12 +106,12 @@ def apply_cuts(block, layout, cuts):
     return out
 
 
-def merge_blocks(block, lengths, cuts=None):
+def merge_blocks(block, lengths, cuts=None, mass_limit=None, cut_stats=None):
     if sum(lengths) != block[0].size(0):
         raise ValueError("Beta lane lengths must cover the compaction input")
     layout = make_layout(lengths, block[0].device)
     if cuts is None:
-        cuts = select_cuts(block, layout) if len(layout) else torch.empty(0, dtype=torch.uint8, device=layout.device)
+        cuts = select_cuts(block, layout, mass_limit, cut_stats) if len(layout) else torch.empty(0, dtype=torch.uint8, device=layout.device)
     elif cuts.shape != (len(layout),) or cuts.dtype != torch.uint8 or cuts.device != layout.device:
         raise ValueError("recorded Beta cuts do not match the compaction layout")
     if not len(layout):

@@ -48,9 +48,12 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
             va[:, :, :pooled, :v.size(-1)] = gather(cache.level_v).masked_fill(~valid[..., None], 0)
             weights = cache.level_w.flatten(2).gather(2, indices)
             ka[:, :, :pooled, k.size(-1)] = weights.clamp_min(1).log().masked_fill(~valid, -10000).to(k.dtype)
+            if cache.kvar_bands:
+                m2 = gather(cache.level_kvar)
+                ka[:, :, :pooled, k.size(-1)+1:k.size(-1)+9] = (m2 / (16 * weights.clamp_min(1)[..., None])).masked_fill(~valid[..., None], 0)
         if exact:
-            valid_exact = cache.alpha_valid[:, None, :exact].expand(-1, cache.n_groups, -1)
-            anchors_exact = cache.alpha_pos[:, None, :exact, None].expand(-1, cache.n_groups, -1, -1)
+            valid_exact = (cache.alpha_valid if cache.group_budgets else cache.alpha_valid[:, None])[..., :exact].expand(-1, cache.n_groups, -1)
+            anchors_exact = (cache.alpha_pos if cache.group_budgets else cache.alpha_pos[:, None])[..., :exact, None].expand(-1, cache.n_groups, -1, -1)
             keys = materialize_anchor_keys(cache.alpha_k_raw[:, :, :exact], anchors_exact,
                                            cache.cos_cache, cache.sin_cache, cache.rope_n_elem).squeeze(-2)
             ka[:, :, pooled:pooled + exact].zero_()

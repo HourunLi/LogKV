@@ -30,7 +30,15 @@ token 数，**不包含最后一个尚未写入 KV 的输出 token**。这是请
 结束值或生成期间的平均值；短输入可能尚未发生压缩，需结合明细中的 `processed_tokens` 解读。
 
 此处统计存储条目，`multi` 的虚拟 attention 锚点不重复计数。槽位比例不是显存比例：预分配空位、
-元数据、额外 K 副本、打包工作区及临时峰值不在该指标内；原有 `cache_budget` 仍仅报告持久缓冲预算。
+元数据、额外 K 副本、打包工作区及临时峰值不在该指标内；v2 的字节口径见下表。
+
+| `cache_budget` 字段 | 字节口径 |
+|---|---|
+| `classic_reference_bytes_per_layer` | 旧阶梯折算的逐层参考额度，包含旧 pack 折算额 |
+| `group_metadata_reserve_bytes_per_layer` | 分组精确池相对共享位置和有效位增加的逐层额度 |
+| `expanded_budget_per_layer` | 上述两项之和，三组候选使用同一逐长度上限 |
+| `simulated_persistent_bytes_per_layer` | 各层阶梯与精确池按目标 int8 布局计算的逻辑字节，排除新 pack 工作区和分组池 padding |
+| `persistent_cache_bytes` | 所有层已注册 cache buffer 的实际存储字节，同一 storage 去重，排除 RoPE 表 |
 
 ## 训练与推理速度
 

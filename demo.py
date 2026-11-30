@@ -367,6 +367,39 @@ def _with_synthetic_facts(train_data, kit, prob, seed, facts, questions):
     return torch.as_tensor(rows, dtype=train_data.dtype, device=train_data.device)
 
 
+class IndexedBlocks(StreamingDataset):
+    """Keep LitData's physical block identity across shuffling and worker assignment."""
+    def __getitem__(self, index):
+        block = super().__getitem__(index)
+        return (index if isinstance(index, int) else index.index), block
+
+
+def indexed_insertion(rows, indices, kit, prob, seed, facts, questions):
+    if kit is None:
+        return rows
+    return torch.cat([_with_synthetic_facts(row[None], kit, prob, [seed, int(index)], facts, questions)
+                      for index, row in zip(indices, rows)])
+
+
+def surprisal_settings(cfg):
+    import hashlib
+    selected = {k: v for k, v in cfg.items() if k.startswith("log_kv_")
+                and k not in ("log_kv_surprisal_precomputed", "log_kv_profile_steps")}
+    for key in ("ckpt_dir", "arch_name", "context_length", "rope_adjustments", "synthetic_retrieval_prob",
+                "synthetic_facts", "synthetic_questions", "synthetic_kinds", "data_shuffle_seed"):
+        if key in cfg:
+            selected[key] = cfg[key]
+    for key in ("log_kv_kvar_lambda_path", "log_kv_group_budgets_path"):
+        if selected.get(key):
+            selected[key] = hashlib.sha256(Path(selected[key]).read_bytes()).hexdigest()
+    return selected
+
+
+def block_hash(tokens):
+    import hashlib
+    return hashlib.sha256(np.asarray(tokens, dtype="<i8").tobytes()).hexdigest()
+
+
 def build_train_dataset(
     *,
     context_length: int,
@@ -375,12 +408,17 @@ def build_train_dataset(
     data_dir: str,
     dataset_dir: str,
     data_mix_yaml: str | None,
+    indexed: bool = False,
 ) -> StreamingDataset | CombinedStreamingDataset:
     """Single-source or multi-source (YAML-weighted) streaming dataset."""
     block = context_length + 1
 
+    if indexed and data_mix_yaml:
+        raise ValueError("precomputed surprisal requires a single indexed block dataset")
+    dataset_cls = IndexedBlocks if indexed else StreamingDataset
+
     def _stream(path: str) -> StreamingDataset:
-        return StreamingDataset(
+        return dataset_cls(
             input_dir=path,
             item_loader=TokensLoader(block_size=block),
             shuffle=True,
@@ -520,6 +558,9 @@ def main(
     dataset_dir: str = "data",
     data_dir: str = "data",
     tokenizer_dir: str | None = None,
+    log_kv_gamma_surprisal: str | None = None,
+    log_kv_surprisal_precomputed: str | None = None,
+    rope_adjustments: dict | None = None,
     data_shuffle_seed: int = 42,
     data_mix_yaml: str | None = None,
     num_workers: int = 16,
@@ -601,6 +642,15 @@ def main(
     log_kv_gamma_level0_reinsert: bool = True,
     log_kv_gamma_top_merge: str = "lightest",
     log_kv_gamma_level_slack: int = 2,
+    log_kv_budget_mode: str = "classic",
+    log_kv_B_prime: int = 0,
+    log_kv_storage_bits: int = 0,
+    log_kv_sink_tokens: int = 0,
+    log_kv_shared_tier: bool = False,
+    log_kv_private_cap: int = 64,
+    log_kv_kvar_bands: int = 0,
+    log_kv_kvar_lambda_path: str | None = None,
+    log_kv_group_budgets_path: str | None = None,
     # Gamma cues (on by default): exact-pool selection also values spans that repeat
     # rare tokens of the stream's opening region (up to this many tokens, cut at its
     # last line end); 0 keeps the K/V-only span scores.
@@ -625,6 +675,7 @@ def main(
     synthetic_kinds: str | None = None,
     log_kv_profile_steps: list[int] | None = None,
     activation_checkpointing: bool = True,
+    checkpoint_input_offload: bool = False,
     # Reshard parameters/gradients promptly and avoid AdamW's tensor-list workspace.
     fsdp_low_memory: bool = False,
     # ── Eval ──
@@ -654,7 +705,7 @@ def main(
             )
         _valid = set(inspect.signature(main).parameters)
         for _k in _yaml:
-            if _k != "config" and _k not in _valid:
+            if _k not in ("config", "eval_lengths") and _k not in _valid:
                 print(f"[demo] WARNING: unknown YAML key ignored: {_k}")
 
     def _o(name, current):
@@ -681,6 +732,10 @@ def main(
     data_dir = _o("data_dir", data_dir)
     tokenizer_dir = _o("tokenizer_dir", tokenizer_dir)
     data_shuffle_seed = _o("data_shuffle_seed", data_shuffle_seed)
+    log_kv_gamma_surprisal = _o("log_kv_gamma_surprisal", log_kv_gamma_surprisal)
+    log_kv_surprisal_precomputed = _o("log_kv_surprisal_precomputed", log_kv_surprisal_precomputed)
+    if bool(log_kv_gamma_surprisal) != bool(log_kv_surprisal_precomputed):
+        raise ValueError("training surprisal needs both a score mode and precomputed bits")
     data_mix_yaml = _o("data_mix_yaml", data_mix_yaml)
     num_workers = _o("num_workers", num_workers)
     save_ckpt = _o("save_ckpt", save_ckpt)
@@ -718,6 +773,15 @@ def main(
     log_kv_gamma_level0_reinsert = bool(_o("log_kv_gamma_level0_reinsert", log_kv_gamma_level0_reinsert))
     log_kv_gamma_top_merge = str(_o("log_kv_gamma_top_merge", log_kv_gamma_top_merge))
     log_kv_gamma_level_slack = int(_o("log_kv_gamma_level_slack", log_kv_gamma_level_slack))
+    log_kv_budget_mode = str(_o("log_kv_budget_mode", log_kv_budget_mode))
+    log_kv_B_prime = int(_o("log_kv_B_prime", log_kv_B_prime))
+    log_kv_storage_bits = int(_o("log_kv_storage_bits", log_kv_storage_bits))
+    log_kv_sink_tokens = int(_o("log_kv_sink_tokens", log_kv_sink_tokens))
+    log_kv_shared_tier = bool(_o("log_kv_shared_tier", log_kv_shared_tier))
+    log_kv_private_cap = int(_o("log_kv_private_cap", log_kv_private_cap))
+    log_kv_kvar_bands = int(_o("log_kv_kvar_bands", log_kv_kvar_bands))
+    log_kv_kvar_lambda_path = _o("log_kv_kvar_lambda_path", log_kv_kvar_lambda_path)
+    log_kv_group_budgets_path = _o("log_kv_group_budgets_path", log_kv_group_budgets_path)
     log_kv_gamma_cue_tokens = int(_o("log_kv_gamma_cue_tokens", log_kv_gamma_cue_tokens))
     log_kv_gamma_literals = bool(_o("log_kv_gamma_literals", log_kv_gamma_literals))
     log_kv_gamma_cue_guard = bool(_o("log_kv_gamma_cue_guard", log_kv_gamma_cue_guard))
@@ -775,6 +839,7 @@ def main(
         _o("log_kv_semantic_unified_route", log_kv_semantic_unified_route)
     )
     log_kv_semantic_merge_passes = int(_o("log_kv_semantic_merge_passes", log_kv_semantic_merge_passes))
+    checkpoint_input_offload = bool(_o("checkpoint_input_offload", checkpoint_input_offload))
     activation_checkpointing = bool(_o("activation_checkpointing", activation_checkpointing))
     fsdp_low_memory = bool(_o("fsdp_low_memory", fsdp_low_memory))
     run_eval = _o("run_eval", run_eval)
@@ -814,6 +879,9 @@ def main(
     # 2. Fabric setup
     config_obj = Config.from_name(arch_name)
     config_obj.block_size = context_length
+    rope_adjustments = _o("rope_adjustments", rope_adjustments)
+    if rope_adjustments is not None:
+        config_obj.rope_adjustments = rope_adjustments
     use_fsdp = context_length > 4096
     print("Use FSDP:", use_fsdp)
     if not use_fsdp:
@@ -901,7 +969,7 @@ def main(
     model = fabric.setup_module(model)
     if (not log_kv_dense_mode and use_fsdp and activation_checkpointing
             and log_kv_semantic_clusters and log_kv_cluster_k_max > 1):
-        checkpoint_blocks = enable_logkv_checkpoint_replay(model, Block)
+        checkpoint_blocks = enable_logkv_checkpoint_replay(model, Block, offload_inputs=checkpoint_input_offload)
         fabric.print(f"LogKV checkpoint routing replay: enabled for {checkpoint_blocks} Blocks (strict, no rerouting fallback)")
 
     # ── Optimizer with weight decay groups ──
@@ -1004,6 +1072,16 @@ def main(
             log_kv_gamma_level0_reinsert=log_kv_gamma_level0_reinsert,
             log_kv_gamma_top_merge=log_kv_gamma_top_merge,
             log_kv_gamma_level_slack=log_kv_gamma_level_slack,
+            log_kv_budget_mode=log_kv_budget_mode,
+            log_kv_B_prime=log_kv_B_prime,
+            log_kv_storage_bits=log_kv_storage_bits,
+            log_kv_sink_tokens=log_kv_sink_tokens,
+            log_kv_shared_tier=log_kv_shared_tier,
+            log_kv_private_cap=log_kv_private_cap,
+            log_kv_kvar_bands=log_kv_kvar_bands,
+            log_kv_kvar_lambda_path=log_kv_kvar_lambda_path,
+            log_kv_group_budgets_path=log_kv_group_budgets_path,
+            log_kv_gamma_surprisal=log_kv_gamma_surprisal,
             log_kv_gamma_cue_tokens=log_kv_gamma_cue_tokens,
             log_kv_gamma_literals=log_kv_gamma_literals,
             log_kv_gamma_cue_guard=log_kv_gamma_cue_guard,
@@ -1024,6 +1102,7 @@ def main(
         data_dir=data_dir,
         dataset_dir=dataset_dir,
         data_mix_yaml=data_mix_yaml,
+        indexed=bool(log_kv_surprisal_precomputed),
     )
     if isinstance(train_dataset, CombinedStreamingDataset):
         fabric.print(f"[Rank {fabric.global_rank}] Training data: CombinedStreamingDataset (multi-source)")
@@ -1133,7 +1212,7 @@ def main(
             model.set_alpha_span_boundary_ids(
                 boundary_tokenizer.alpha_span_boundary_ids,
                 boundary_tokenizer.alpha_line_end_ids if log_kv_gamma_cue_tokens else None,
-                boundary_tokenizer.gamma_literal_texts if log_kv_gamma_literals else None,
+                boundary_tokenizer.gamma_literal_texts if log_kv_gamma_literals or log_kv_gamma_surprisal else None,
             )
         retention_heads = None
         if log_kv_retention_heads:
@@ -1186,11 +1265,21 @@ def main(
             gamma_level0_reinsert=log_kv_gamma_level0_reinsert,
             gamma_top_merge=log_kv_gamma_top_merge,
             gamma_level_slack=log_kv_gamma_level_slack,
+            budget_mode=log_kv_budget_mode,
+            B_prime=log_kv_B_prime,
+            storage_bits=log_kv_storage_bits,
+            sink_tokens=log_kv_sink_tokens,
+            shared_tier=log_kv_shared_tier,
+            private_cap=log_kv_private_cap,
+            kvar_bands=log_kv_kvar_bands,
+            kvar_lambda_path=log_kv_kvar_lambda_path,
+            group_budgets_path=log_kv_group_budgets_path,
             gamma_cue_tokens=log_kv_gamma_cue_tokens,
             gamma_literals=log_kv_gamma_literals,
             gamma_cue_guard=log_kv_gamma_cue_guard,
             gamma_query_cue=log_kv_gamma_query_cue,
             retention_head=retention_heads is not None,
+            precomputed_surprisal_score=log_kv_gamma_surprisal,
         )
         effective_log_kv_train_block = max(2, min(int(log_kv_train_block), int(log_kv_recent_size)))
         fabric.print(
@@ -1261,6 +1350,16 @@ def main(
         synthetic_kit = RetrievalKit.from_tokenizer(
             Tokenizer(tok_dir), tuple(synthetic_kinds.split(",")) if synthetic_kinds else KINDS)
 
+    if log_kv_surprisal_precomputed:
+        root = Path(log_kv_surprisal_precomputed)
+        if json.loads((root / "settings.json").read_text()) != surprisal_settings(_yaml):
+            raise ValueError("precomputed cache, calibration or insertion settings differ from the CPT YAML")
+        bits = np.load(root / "bits.npy", mmap_mode="r", allow_pickle=False)
+        hashes = np.load(root / "hashes.npy", mmap_mode="r", allow_pickle=False)
+        if bits.dtype != np.float16 or bits.shape[1:] != (context_length + 1,) or hashes.shape != bits.shape[:1]:
+            raise ValueError("invalid precomputed block bits or hash table")
+        stream = model.log_kv_surprisal_stream
+
     while global_step < max_steps and not training_finished:
         if not step_active:
             if fabric.device.type == "cuda":
@@ -1275,7 +1374,15 @@ def main(
         try:
             with logkv_timed("data", cuda=False):
                 train_data = next(loader_iter)
-                if synthetic_kit is not None:
+                if log_kv_surprisal_precomputed:
+                    indices, train_data = train_data
+                    train_data = indexed_insertion(train_data, indices.tolist(), synthetic_kit, synthetic_retrieval_prob,
+                                                  data_shuffle_seed, synthetic_facts, synthetic_questions)
+                    for row, (index, ids) in enumerate(zip(indices.tolist(), train_data.cpu().numpy())):
+                        if block_hash(ids) != hashes[index].decode():
+                            raise ValueError(f"precomputed token hash mismatch for block {index}")
+                        stream.add(row, 0, bits[index, :-1], ids[:-1])
+                elif synthetic_kit is not None:
                     train_data = _with_synthetic_facts(train_data, synthetic_kit, synthetic_retrieval_prob,
                                                        [data_shuffle_seed, fabric.global_rank, data_epoch,
                                                         micro_batch_idx], synthetic_facts, synthetic_questions)

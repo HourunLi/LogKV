@@ -129,7 +129,12 @@ def tulu_messages_to_text(messages: object) -> str | None:
     return "\n\n".join(parts)
 
 
-def tokenize_source_file(path: str, tokenizer: Tokenizer, parquet_format: str | None = None):
+def _title_key(title):
+    return " ".join(str(title).casefold().split())
+
+
+def tokenize_source_file(path: str, tokenizer: Tokenizer, parquet_format: str | None = None,
+                         excluded_titles=frozenset(), min_document_tokens=0):
     """
     供 litdata.optimize 调用：每个样本一条序列（bos=False, eos=True）。
 
@@ -154,10 +159,21 @@ def tokenize_source_file(path: str, tokenizer: Tokenizer, parquet_format: str | 
             raise ValueError(
                 f"未知 parquet_format: {parquet_format!r}（支持 text、chapter、tulu_messages）"
             )
+        title_cols = [c for c in ("title", "short_book_title", "book_title")
+                      if excluded_titles and c in pf.schema_arrow.names]
+        pg19 = excluded_titles and "pg19" in path.casefold().replace("-", "")
+        if pg19 and not title_cols:
+            raise ValueError(f"cannot exclude evaluation titles from PG19 shard without titles: {path}")
         for rg in range(pf.num_row_groups):
-            table = pf.read_row_group(rg, columns=[col])
+            table = pf.read_row_group(rg, columns=[col, *title_cols])
             pc = table.column(col)
             for i in range(len(pc)):
+                if title_cols:
+                    titles = [_title_key(table[c][i].as_py() or "") for c in title_cols]
+                    if pg19 and not any(titles):
+                        raise ValueError(f"cannot exclude evaluation titles from untitled PG19 record: {path}")
+                    if excluded_titles.intersection(titles):
+                        continue
                 raw = pc[i].as_py()
                 if parquet_format == "tulu_messages":
                     text = tulu_messages_to_text(raw)
@@ -167,31 +183,24 @@ def tokenize_source_file(path: str, tokenizer: Tokenizer, parquet_format: str | 
                     text = str(raw).strip()
                 if not text:
                     continue
-                yield tokenizer.encode(text, bos=False, eos=True)
-    elif ext == ".jsonl":
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                    if not isinstance(obj, dict):
-                        continue
-                    text = (obj.get("content") or obj.get("text") or obj.get("code") or "")
-                    text = str(text).strip()
-                    if not text:
-                        continue
-                    yield tokenizer.encode(text, bos=False, eos=True)
-                except json.JSONDecodeError:
-                    continue
-    elif ext == ".json":
+                tokens = tokenizer.encode(text, bos=False, eos=True)
+                if len(tokens) - 1 >= min_document_tokens:
+                    yield tokens
+    elif ext in (".jsonl", ".json"):
         for obj in _iter_json_dicts(path):
+            if excluded_titles:
+                titles = [_title_key(obj.get(c) or "") for c in ("title", "short_book_title", "book_title")]
+                if not any(titles) and "pg19" in path.casefold().replace("-", ""):
+                    raise ValueError(f"cannot exclude evaluation titles from untitled PG19 record: {path}")
+                if excluded_titles.intersection(titles):
+                    continue
             text = (obj.get("content") or obj.get("text") or obj.get("code") or "")
             text = str(text).strip()
             if not text:
                 continue
-            yield tokenizer.encode(text, bos=False, eos=True)
+            tokens = tokenizer.encode(text, bos=False, eos=True)
+            if len(tokens) - 1 >= min_document_tokens:
+                yield tokens
     else:
         raise ValueError(f"不支持的文件类型: {path}")
 
@@ -209,6 +218,9 @@ def prepare_tokenized_data(
     context_length: int = 4096,
     chunk_bytes: str = DEFAULT_CHUNK_BYTES,
     num_workers: int | None = None,
+    exclude_titles_file: str | None = None,
+    output_root: str | None = None,
+    min_document_tokens: int = 0,
 ) -> str:
     """
     使用 litdata.optimize 将数据编译为流式 chunks。
@@ -220,7 +232,14 @@ def prepare_tokenized_data(
     from litdata.streaming import TokensLoader
 
     os.makedirs(dataset_dir, exist_ok=True)
-    out_dir = litdata_chunks_dir(tokenizer_dir, data_dir, dataset_dir, context_length)
+    if min_document_tokens < 0 or (min_document_tokens and not output_root):
+        raise ValueError("a length-filtered corpus requires a nonnegative minimum and a separate output root")
+    excluded = frozenset()
+    if exclude_titles_file:
+        excluded = frozenset(_title_key(t) for t in Path(exclude_titles_file).read_text().splitlines() if t.strip())
+        if not excluded or not output_root:
+            raise ValueError("title exclusion needs a nonempty title list and a fresh output_root")
+    out_dir = litdata_chunks_dir(tokenizer_dir, output_root or data_dir, dataset_dir, context_length)
     block_size = context_length + 1
 
     all_files: list[str] = []
@@ -249,6 +268,8 @@ def prepare_tokenized_data(
     use_workers = min(max_workers, len(all_files)) if all_files else 1
 
     if os.path.isdir(out_dir) and any(os.scandir(out_dir)):
+        if exclude_titles_file or min_document_tokens:
+            raise FileExistsError(f"filtered data requires an empty destination: {out_dir}")
         print(
             f"⚠️ 已存在 LitData 缓存: {out_dir}\n"
             "若需更换语料或 tokenizer，请删除该目录后重跑。"
@@ -261,7 +282,8 @@ def prepare_tokenized_data(
     optimize(
         # parquet_format=None → tokenize_source_file 按每个文件自身路径推断格式，
         # 避免混合语料（tulu + 普通 text parquet）被统一成错误 schema。
-        fn=partial(tokenize_source_file, tokenizer=tokenizer),
+        fn=partial(tokenize_source_file, tokenizer=tokenizer, excluded_titles=excluded,
+                   min_document_tokens=min_document_tokens),
         inputs=all_files,
         output_dir=out_dir,
         num_workers=use_workers,
@@ -280,6 +302,9 @@ def main(
     context_length: int = 4096,
     chunk_bytes: str = DEFAULT_CHUNK_BYTES,
     num_workers: int | None = None,
+    exclude_titles_file: str | None = None,
+    output_root: str | None = None,
+    min_document_tokens: int = 0,
 ):
     """离线预处理：python data.py --tokenizer_dir ..."""
     out = prepare_tokenized_data(
@@ -290,6 +315,9 @@ def main(
         context_length=context_length,
         chunk_bytes=chunk_bytes,
         num_workers=num_workers,
+        exclude_titles_file=exclude_titles_file,
+        output_root=output_root,
+        min_document_tokens=min_document_tokens,
     )
     print(f"✅ 输出目录: {out}")
 

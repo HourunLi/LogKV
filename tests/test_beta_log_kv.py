@@ -151,3 +151,38 @@ def test_cuda_compaction_matches_reference_and_replays(dtype):
         if a is not None:
             torch.testing.assert_close(a, b, rtol=2e-5, atol=2e-5)
             torch.testing.assert_close(b, c, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+def test_shared_beta_mass_constraint_variance_and_replay(device):
+    # Force a fallback at 64, allow both uneven splits at exactly 64, then merge a two-row tail.
+    values = [10, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 10, 2, 3]
+    weights = [32] * 4 + [32, 16, 16, 32] + [32, 16, 16, 32] + [32, 32]
+    block = list(entry_block(values, weights, device))
+    block[0] = torch.ones(len(values), 128, device=device)
+    block[0][:4] = torch.arange(4, device=device)[:, None]
+    block.append(torch.ones((len(values), 8), device=device))
+    stats = torch.zeros(2, device=device, dtype=torch.int64)
+    ref, cuts = merge_blocks(block, [len(values)], mass_limit=64, cut_stats=stats)
+    assert cuts.tolist() == [2, 1, 3, 1]
+    assert stats.tolist() == [3, 1]
+    assert ref[2].tolist() == [64, 64, 32, 64, 64, 32, 64]
+    torch.testing.assert_close(ref[13][:2], torch.full_like(ref[13][:2], 258))
+    with patch("litgpt.beta_log_kv.select_cuts", side_effect=AssertionError("reselected cut")):
+        replay, _ = merge_blocks(block, [len(values)], cuts=cuts, mass_limit=64, cut_stats=stats)
+    for first, second in zip(ref, replay):
+        if first is not None:
+            torch.testing.assert_close(first, second, atol=0, rtol=0)
+    assert stats.tolist() == [3, 1]
+    if device == "cuda":
+        from litgpt.log_kv_updates_triton import shared_beta
+        stats.zero_()
+        out, chosen = shared_beta(block, None, 64, stats)
+        replay, _ = shared_beta(block, chosen, 64, stats)
+        assert chosen.tolist() == cuts.tolist()
+        assert stats.tolist() == [3, 1]
+        for first, second, third in zip(ref, out, replay):
+            if first is not None:
+                torch.testing.assert_close(first, second)
+                torch.testing.assert_close(second, third, atol=0, rtol=0)

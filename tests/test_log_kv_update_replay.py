@@ -274,3 +274,48 @@ def test_update_replay_retains_segment_pads():
             cache.route_and_flush_batch(k[:, :, i*16:(i+1)*16], v[:, :, i*16:(i+1)*16], torch.tensor(host),
                                        positions_host=host, replay_op_log=log, replay_op_log_len=lengths)
     assert_state(cache, expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path):
+    import json
+
+    budgets = tmp_path / "groups.json"
+    coeff = tmp_path / "lambda.json"
+    budgets.write_text(json.dumps([[6, 10]]))
+    coeff.write_text("[0.8]")
+    shape = (1, 2, 512, 128)
+    cache = LogStructuredKVCache(shape, shape, B=128, B_prime=2, recent_size=16, semantic_flush_granularity=16,
+        semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean", device=device,
+        dtype=torch.float32, cos_cache=torch.ones(512, 128, device=device), sin_cache=torch.zeros(512, 128, device=device),
+        rope_n_elem=128, allocate_second_order=False, alpha_exact_tokens=8, alpha_span_max_tokens=2,
+        beta_adaptive_merge=True, gamma_level0_reinsert=True, gamma_level_slack=0, semantic_replay_updates=True,
+        storage_bits=8, budget_mode="direct", sink_tokens=2, shared_tier=True, kvar_bands=8,
+        kvar_lambda_path=str(coeff), group_budgets_path=str(budgets))
+    cache.reset_parameters()
+    torch.manual_seed(319)
+    tape = _SemanticReplayUpdates()
+    cache.begin_op_log()
+    batches = []
+    for start in range(0, 512, 16):
+        pos = torch.arange(start, start + 16, device=device)[None]
+        k = torch.randn(1, 2, 16, 128, device=device)
+        batches.append((k, k, pos, dict(positions_host=pos.tolist(), span_ends=[[True] * 16])))
+        with torch.no_grad(), cache._semantic_update_context(tape):
+            cache.route_and_flush_batch(k, k, pos, **batches[-1][-1], record_op_log=True)
+    assert cache.tier_cluster.ge(0).any()
+    assert cache.total_slots == cache.level_w[0, 0].count_nonzero().item() + len(cache._alpha_positions[0])
+    assert cache.level_w[..., :-1, :].max() <= 64
+    for g, quota in enumerate((6, 10)):
+        ids = cache.alpha_pos[0, g, cache.alpha_valid[0, g]]
+        assert len(ids) <= quota and {0, 1}.issubset(ids.tolist())
+        assert cache.level_w[0, g].sum() + len(ids) == 512
+        assert cache.level_sum_wp[0, g].sum() + ids.sum() == sum(range(512))
+    expected = state(cache)
+    log, lengths = cache.take_op_log()
+    cache.reset_parameters()
+    with torch.no_grad(), cache._semantic_update_context(tape, replay=True), patch.object(
+            cache, "_group_pool_flush", side_effect=AssertionError("reselection")):
+        for k, v, pos, kwargs in batches:
+            cache.route_and_flush_batch(k, v, pos, **kwargs, replay_op_log=log, replay_op_log_len=lengths)
+    assert_state(cache, expected)

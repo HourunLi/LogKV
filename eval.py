@@ -1251,6 +1251,15 @@ class LogKVLM(LM):
         log_kv_gamma_level0_reinsert: bool = False,
         log_kv_gamma_top_merge: str = "fold",
         log_kv_gamma_level_slack: int = 2,
+        log_kv_budget_mode: str = "classic",
+        log_kv_B_prime: int = 0,
+        log_kv_storage_bits: int = 0,
+        log_kv_sink_tokens: int = 0,
+        log_kv_shared_tier: bool = False,
+        log_kv_private_cap: int = 64,
+        log_kv_kvar_bands: int = 0,
+        log_kv_kvar_lambda_path: str | None = None,
+        log_kv_group_budgets_path: str | None = None,
         log_kv_gamma_cue_tokens: int = 0,
         log_kv_gamma_literals: bool = False,
         log_kv_gamma_cue_guard: bool = False,
@@ -1311,6 +1320,15 @@ class LogKVLM(LM):
         self.log_kv_gamma_level0_reinsert = bool(log_kv_gamma_level0_reinsert)
         self.log_kv_gamma_top_merge = str(log_kv_gamma_top_merge)
         self.log_kv_gamma_level_slack = int(log_kv_gamma_level_slack)
+        self.log_kv_budget_mode = str(log_kv_budget_mode)
+        self.log_kv_B_prime = int(log_kv_B_prime)
+        self.log_kv_storage_bits = int(log_kv_storage_bits)
+        self.log_kv_sink_tokens = int(log_kv_sink_tokens)
+        self.log_kv_shared_tier = bool(log_kv_shared_tier)
+        self.log_kv_private_cap = int(log_kv_private_cap)
+        self.log_kv_kvar_bands = int(log_kv_kvar_bands)
+        self.log_kv_kvar_lambda_path = log_kv_kvar_lambda_path
+        self.log_kv_group_budgets_path = log_kv_group_budgets_path
         self.log_kv_gamma_cue_tokens = int(log_kv_gamma_cue_tokens)
         self.log_kv_gamma_literals = bool(log_kv_gamma_literals)
         self.log_kv_gamma_cue_guard = bool(log_kv_gamma_cue_guard)
@@ -1490,6 +1508,15 @@ class LogKVLM(LM):
             gamma_level0_reinsert=self.log_kv_gamma_level0_reinsert,
             gamma_top_merge=self.log_kv_gamma_top_merge,
             gamma_level_slack=self.log_kv_gamma_level_slack,
+            budget_mode=self.log_kv_budget_mode,
+            B_prime=self.log_kv_B_prime,
+            storage_bits=self.log_kv_storage_bits,
+            sink_tokens=self.log_kv_sink_tokens,
+            shared_tier=self.log_kv_shared_tier,
+            private_cap=self.log_kv_private_cap,
+            kvar_bands=self.log_kv_kvar_bands,
+            kvar_lambda_path=self.log_kv_kvar_lambda_path,
+            group_budgets_path=self.log_kv_group_budgets_path,
             gamma_cue_tokens=self.log_kv_gamma_cue_tokens,
             gamma_literals=self.log_kv_gamma_literals,
             gamma_cue_guard=self.log_kv_gamma_cue_guard,
@@ -1517,6 +1544,9 @@ class LogKVLM(LM):
             for block in self.model.transformer.h:
                 block.attn.apply_sliding_window_attention = True
             self.model.set_kv_cache(batch_size=1, max_seq_length=max_seq_length, device=self._device, dtype=dtype)
+        if getattr(self, "log_kv_shared_tier", False) and not self.swa_window_size and max_seq_length >= 1048576:
+            for block in self.model.transformer.h:
+                block.attn.kv_cache.beta_cut_stats = torch.zeros(2, dtype=torch.int64, device=self._device)
         self._eval_cache_ready = True
         self._report_cache_budget()
 
@@ -1534,6 +1564,14 @@ class LogKVLM(LM):
         self.cache_budget.update(persistent_cache_bytes=self._cache_storage_bytes(),
                                  swa_window_size=self.swa_window_size)
         first = self.model.transformer.h[0].attn.kv_cache
+        if getattr(first, "storage_bits", 0) == 8 and hasattr(first, "alpha_budget_bytes"):
+            self.cache_budget.update(simulated_persistent_bytes_per_layer=[b.attn.kv_cache.alpha_budget_bytes[1]
+                                                                          for b in self.model.transformer.h],
+                                     expanded_budget_per_layer=first.alpha_budget_bytes[0])
+            if hasattr(first, "group_metadata_reserve_bytes"):
+                reserve = first.group_metadata_reserve_bytes
+                self.cache_budget.update(classic_reference_bytes_per_layer=first.alpha_budget_bytes[0] - reserve,
+                                         group_metadata_reserve_bytes_per_layer=reserve)
         if getattr(first, "alpha_exact_tokens", 0):
             self.cache_budget.update(alpha_exact_tokens=first.alpha_exact_tokens, effective_B=first.B,
                                      alpha_span_max_tokens=first.alpha_span_max_tokens,
@@ -1550,6 +1588,18 @@ class LogKVLM(LM):
             print(f"🧮 persistent cache budget (excluding shared RoPE / transient workspace): {self.cache_budget}")
 
     def _reset_eval_cache(self) -> None:
+        if (getattr(self, "log_kv_shared_tier", False) and not self.log_kv_dense_mode and not self.swa_window_size
+                and _is_main() and not getattr(self, "_reported_cluster_stats", False)):
+            first = self.model.transformer.h[0].attn.kv_cache
+            if hasattr(first, "beta_cut_stats") and first.token_count >= 1048576 - first.recent_size:
+                print("1M shared-tier cluster stats", json.dumps([b.attn.kv_cache.semantic_cluster_stats()
+                                                                   for b in self.model.transformer.h]))
+                self._reported_cluster_stats = True
+                for block in self.model.transformer.h:
+                    del block.attn.kv_cache.beta_cut_stats
+            elif hasattr(first, "beta_cut_stats"):
+                for block in self.model.transformer.h:
+                    block.attn.kv_cache.beta_cut_stats.zero_()
         if self.log_kv_dense_mode or self.swa_window_size is not None:
             self.model.reset_kv_cache()
         else:
@@ -2162,6 +2212,15 @@ def main(
     log_kv_gamma_level0_reinsert: bool = True,
     log_kv_gamma_top_merge: str = "lightest",
     log_kv_gamma_level_slack: int = 2,
+    log_kv_budget_mode: str = "classic",
+    log_kv_B_prime: int = 0,
+    log_kv_storage_bits: int = 0,
+    log_kv_sink_tokens: int = 0,
+    log_kv_shared_tier: bool = False,
+    log_kv_private_cap: int = 64,
+    log_kv_kvar_bands: int = 0,
+    log_kv_kvar_lambda_path: str | None = None,
+    log_kv_group_budgets_path: str | None = None,
     # Gamma cues (on by default): exact-pool selection also values spans that repeat
     # rare tokens of the stream's opening region (up to this many tokens, cut at its
     # last line end); 0 keeps the K/V-only span scores.
@@ -2277,6 +2336,15 @@ def main(
     log_kv_gamma_level0_reinsert = bool(_o("log_kv_gamma_level0_reinsert", log_kv_gamma_level0_reinsert))
     log_kv_gamma_top_merge = str(_o("log_kv_gamma_top_merge", log_kv_gamma_top_merge))
     log_kv_gamma_level_slack = int(_o("log_kv_gamma_level_slack", log_kv_gamma_level_slack))
+    log_kv_budget_mode = str(_o("log_kv_budget_mode", log_kv_budget_mode))
+    log_kv_B_prime = int(_o("log_kv_B_prime", log_kv_B_prime))
+    log_kv_storage_bits = int(_o("log_kv_storage_bits", log_kv_storage_bits))
+    log_kv_sink_tokens = int(_o("log_kv_sink_tokens", log_kv_sink_tokens))
+    log_kv_shared_tier = bool(_o("log_kv_shared_tier", log_kv_shared_tier))
+    log_kv_private_cap = int(_o("log_kv_private_cap", log_kv_private_cap))
+    log_kv_kvar_bands = int(_o("log_kv_kvar_bands", log_kv_kvar_bands))
+    log_kv_kvar_lambda_path = _o("log_kv_kvar_lambda_path", log_kv_kvar_lambda_path)
+    log_kv_group_budgets_path = _o("log_kv_group_budgets_path", log_kv_group_budgets_path)
     log_kv_gamma_cue_tokens = int(_o("log_kv_gamma_cue_tokens", log_kv_gamma_cue_tokens))
     log_kv_gamma_literals = bool(_o("log_kv_gamma_literals", log_kv_gamma_literals))
     log_kv_gamma_cue_guard = bool(_o("log_kv_gamma_cue_guard", log_kv_gamma_cue_guard))
@@ -2485,6 +2553,15 @@ def main(
             log_kv_gamma_level0_reinsert=log_kv_gamma_level0_reinsert,
             log_kv_gamma_top_merge=log_kv_gamma_top_merge,
             log_kv_gamma_level_slack=log_kv_gamma_level_slack,
+            log_kv_budget_mode=log_kv_budget_mode,
+            log_kv_B_prime=log_kv_B_prime,
+            log_kv_storage_bits=log_kv_storage_bits,
+            log_kv_sink_tokens=log_kv_sink_tokens,
+            log_kv_shared_tier=log_kv_shared_tier,
+            log_kv_private_cap=log_kv_private_cap,
+            log_kv_kvar_bands=log_kv_kvar_bands,
+            log_kv_kvar_lambda_path=log_kv_kvar_lambda_path,
+            log_kv_group_budgets_path=log_kv_group_budgets_path,
             log_kv_gamma_cue_tokens=log_kv_gamma_cue_tokens,
             log_kv_gamma_literals=log_kv_gamma_literals,
             log_kv_gamma_cue_guard=log_kv_gamma_cue_guard,
@@ -2677,6 +2754,15 @@ def main(
                     "log_kv_gamma_level0_reinsert": log_kv_gamma_level0_reinsert,
                     "log_kv_gamma_top_merge": log_kv_gamma_top_merge,
                     "log_kv_gamma_level_slack": log_kv_gamma_level_slack,
+                    "log_kv_budget_mode": log_kv_budget_mode,
+                    "log_kv_B_prime": log_kv_B_prime,
+                    "log_kv_storage_bits": log_kv_storage_bits,
+                    "log_kv_sink_tokens": log_kv_sink_tokens,
+                    "log_kv_shared_tier": log_kv_shared_tier,
+                    "log_kv_private_cap": log_kv_private_cap,
+                    "log_kv_kvar_bands": log_kv_kvar_bands,
+                    "log_kv_kvar_lambda_path": log_kv_kvar_lambda_path,
+                    "log_kv_group_budgets_path": log_kv_group_budgets_path,
                     "log_kv_gamma_cue_tokens": log_kv_gamma_cue_tokens,
                     "log_kv_gamma_literals": log_kv_gamma_literals,
                     "log_kv_gamma_cue_guard": log_kv_gamma_cue_guard,

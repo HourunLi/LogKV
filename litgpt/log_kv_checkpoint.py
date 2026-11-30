@@ -71,7 +71,13 @@ def checkpoint_record_routes(cache, signature, log):
         state[0].append((weakref.ref(cache), signature, log))
 
 
-def enable_logkv_checkpoint_replay(model, block_type):
+def _offload_checkpoint_inputs(fn, *args, **kwargs):
+    from torch.autograd.graph import save_on_cpu
+    with save_on_cpu(pin_memory=True):
+        return fn(*args, **kwargs)
+
+
+def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False):
     """Attach to existing Fabric/PyTorch wrappers, preserving checkpoint options."""
     updates = []
     blocks = [module for module in model.modules() if isinstance(module, block_type)]
@@ -90,5 +96,5 @@ def enable_logkv_checkpoint_replay(model, block_type):
         options["context_fn"] = logkv_checkpoint_contexts
         updates.append((wrapper, partial(fn.func, *fn.args, **options)))
     for wrapper, fn in updates:
-        wrapper.checkpoint_fn = fn
+        wrapper.checkpoint_fn = partial(_offload_checkpoint_inputs, fn) if offload_inputs else fn
     return len(wrappers)

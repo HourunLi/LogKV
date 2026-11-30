@@ -14,14 +14,14 @@ import triton.language as tl
     "CKB", "CKG", "CKT", "CKD", "CVB", "CVG", "CVT", "CVD",
 ])
 def _pack(
-    LK, LV, W, IDX, POS, VALID, COS, SIN, RK, RV, CK, CV, OK, OV, AK, AV, AP, AM,
-    N: tl.constexpr, P, A, R, T, START, ACAP: tl.constexpr,
+    LK, LV, W, IDX, POS, VALID, COS, SIN, RK, RV, CK, CV, OK, OV, AK, AV, AP, AM, M2,
+    N: tl.constexpr, P, A, R, T, START, ACAP: tl.constexpr, GROUP_POOL: tl.constexpr,
     DK: tl.constexpr, DV: tl.constexpr, DR: tl.constexpr, DA: tl.constexpr,
     GROUPS: tl.constexpr, RCAP: tl.constexpr, OCAP,
     CKB, CKG, CKT, CKD,
     CVB, CVG, CVT, CVD,
     COS0: tl.constexpr, COS1: tl.constexpr, SIN0: tl.constexpr, SIN1: tl.constexpr,
-    ROPE_FP32: tl.constexpr, POST_MEAN: tl.constexpr,
+    ROPE_FP32: tl.constexpr, POST_MEAN: tl.constexpr, BANDS: tl.constexpr,
     BT: tl.constexpr, BD: tl.constexpr,
 ):
     # Promote before multiplication: large batch/sequence strides can exceed int32.
@@ -38,8 +38,9 @@ def _pack(
     vp = LV + (lane * N + ix[:, None]) * DV
     if ACAP > 0:
         in_exact = live & (s >= P) & (s < P + A)
-        a_pos = tl.load(AP + (lane // GROUPS) * ACAP + s - P, in_exact, 0)
-        a_valid = tl.load(AM + (lane // GROUPS) * ACAP + s - P, in_exact, 0)
+        pool_lane = lane if GROUP_POOL else lane // GROUPS
+        a_pos = tl.load(AP + pool_lane * ACAP + s - P, in_exact, 0)
+        a_valid = tl.load(AM + pool_lane * ACAP + s - P, in_exact, 0)
         pos = tl.where(in_exact, a_pos, pos)
         valid = tl.where(in_exact, a_valid, valid)
         in_prefix = in_pool | in_exact
@@ -72,6 +73,13 @@ def _pack(
     mass = tl.load(W + lane * N + ix, in_pool & valid, 1).to(tl.float32)
     bias = tl.where(valid, tl.log(tl.maximum(mass, 1.0)), -10000.0)
     kval = tl.where(in_prefix[:, None] & (d == DK)[None, :], bias[:, None], kval)
+
+    if BANDS:
+        band = d - DK - 1
+        moment = tl.load(M2 + (lane * N + ix[:, None]) * BANDS + band[None, :],
+                         (in_pool & valid)[:, None] & (band >= 0)[None, :] & (band < BANDS)[None, :], 0)
+        kval = tl.where((band >= 0)[None, :] & (band < BANDS)[None, :],
+                        moment / (16 * tl.maximum(mass, 1.0)[:, None]), kval)
 
     in_recent = live & (s >= P + A) & (s < P + A + R)
     kr = tl.load(RK + (lane * RCAP + (s - P - A)[:, None]) * DK + d[None, :],
@@ -114,7 +122,8 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             cache.cos_cache, cache.sin_cache, cache.recent_k, cache.recent_v, k, v, ka, va,
             getattr(cache, "alpha_k_raw", cache.level_k), getattr(cache, "alpha_v", cache.level_v),
             getattr(cache, "alpha_pos", indices), getattr(cache, "alpha_valid", valid),
-            N=cache.K_max * cache.L_alloc * cache.B_prime, P=pooled, A=exact, ACAP=cache.alpha_exact_tokens, R=recent, T=current, START=start,
+            getattr(cache, "level_kvar", cache.level_w),
+            N=cache.K_max * cache.L_alloc * cache.B_prime, P=pooled, A=exact, ACAP=cache.alpha_k_raw.size(2) if exact else 0, GROUP_POOL=bool(cache.group_budgets), R=recent, T=current, START=start,
             DK=k.size(-1), DV=v.size(-1), DR=cache.rope_n_elem, DA=dim,
             GROUPS=k.size(1), RCAP=cache.recent_capacity, OCAP=capacity,
             CKB=k.stride(0), CKG=k.stride(1), CKT=k.stride(2), CKD=k.stride(3),
@@ -122,7 +131,7 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             COS0=cache.cos_cache.stride(0), COS1=cache.cos_cache.stride(1),
             SIN0=cache.sin_cache.stride(0), SIN1=cache.sin_cache.stride(1),
             ROPE_FP32=cache.cos_cache.dtype == torch.float32 or k.dtype == torch.float32,
-            POST_MEAN=cache.semantic_anchor_mode == "post_rope_mean",
+            BANDS=cache.kvar_bands, POST_MEAN=cache.semantic_anchor_mode == "post_rope_mean",
             BT=16, BD=triton.next_power_of_2(dim),
             num_warps=4, enable_fp_fusion=False,
         )

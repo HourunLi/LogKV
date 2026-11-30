@@ -75,7 +75,8 @@ def tasks(suite: str, name: str) -> list[str]:
 
 def overrides_for(length: int, factor: float, base: dict) -> dict:
     out = {**base, "block_size": length + MARGIN}
-    out.pop("rope_adjustments", None)
+    if base.get("rope_adjustments", {}) is not None:
+        out.pop("rope_adjustments", None)
     if factor > 1:
         out["rope_adjustments"] = dict(factor=factor, beta_fast=32, beta_slow=1, original_max_seq_len=ORIGINAL)
     return out

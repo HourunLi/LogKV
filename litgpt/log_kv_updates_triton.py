@@ -187,8 +187,8 @@ def clear(fields, importance, starts, width):
 
 
 @triton.jit(do_not_specialize=["NS", "NP", "NV", "NG"])
-def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, NS, NP, NV, NG,
-                DK: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr, REPLAY: tl.constexpr):
+def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, CUT_STATS, NS, NP, NV, NG,
+                DK: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr, REPLAY: tl.constexpr, BANDS: tl.constexpr = 0, MASS_LIMIT: tl.constexpr = 0, COUNT_CUTS: tl.constexpr = False):
     group = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, BD).to(tl.int64)
     zero = tl.arange(0, 1).to(tl.int64)
@@ -208,24 +208,38 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, NS, NP, NV, NG,
             cut = 1
             if width == 4:
                 total = tl.maximum(tl.sum(w, 0), 1.e-12)
-                ek = tl.maximum(tl.sum(tl.sum(k * k, 1) * w, 0) / total, 1.e-12)
-                ev = tl.maximum(tl.sum(tl.sum(v * v, 1) * w, 0) / total, 1.e-12)
+                ek = tl.maximum(tl.div_rn(tl.sum(tl.sum(k * k, 1) * w, 0), total), 1.e-12)
+                ev = tl.maximum(tl.div_rn(tl.sum(tl.sum(v * v, 1) * w, 0), total), 1.e-12)
                 best = float("inf")
+                raw_best = float("inf")
+                raw_cut = 2
+                cut = 2
                 for option in tl.static_range(3):
                     candidate = 2 if option == 0 else 1 if option == 1 else 3
                     cost = 0.0
-                    for side in tl.static_range(2):
-                        member = (row < candidate) if side == 0 else (row >= candidate)
-                        ww = tl.where(member & valid, w, 0.0)
-                        mass = tl.maximum(tl.sum(ww, 0), 1.e-12)
-                        km = tl.sum(k * ww[:, None], 0) / mass
-                        vm = tl.sum(v * ww[:, None], 0) / mass
-                        dk, dv = k - km[None, :], v - vm[None, :]
-                        cost += tl.sum(tl.sum(dk * dk, 1) * ww, 0) / ek
-                        cost += tl.sum(tl.sum(dv * dv, 1) * ww, 0) / ev
+                    # Match select_cuts: K left/right, then V left/right, with FP32 division.
+                    for field in tl.static_range(2):
+                        x = k if field == 0 else v
+                        energy = ek if field == 0 else ev
+                        for side in tl.static_range(2):
+                            member = (row < candidate) if side == 0 else (row >= candidate)
+                            ww = tl.where(member & valid, w, 0.0)
+                            mass = tl.maximum(tl.sum(ww, 0), 1.e-12)
+                            mean = tl.div_rn(tl.sum(x * ww[:, None], 0), mass)
+                            delta = x - mean[None, :]
+                            cost += tl.div_rn(tl.sum(tl.sum(delta * delta, 1) * ww, 0), energy)
+                    if COUNT_CUTS:
+                        raw_cut = tl.where(cost < raw_best, candidate, raw_cut)
+                        raw_best = tl.minimum(raw_best, cost)
+                    if MASS_LIMIT:
+                        a = tl.sum(tl.where(row < candidate, w, 0.0), 0)
+                        cost = tl.where((a > MASS_LIMIT) | (total - a > MASS_LIMIT), float("inf"), cost)
                     better = cost < best
                     cut = tl.where(better, candidate, cut)
                     best = tl.minimum(best, cost)
+                if COUNT_CUTS:
+                    tl.atomic_add(CUT_STATS, 1)
+                    tl.atomic_add(CUT_STATS + 1, (cut != raw_cut).to(tl.int32))
             tl.store(CUTS + group, cut)
         left = valid & ((width == 2) | (row < cut))
         right = valid & (width == 4) & (row >= cut)
@@ -235,11 +249,19 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, NS, NP, NV, NG,
             ww = wl if side == 0 else wr
             mass = ml if side == 0 else mr
             write = (side == 0) | (width == 4)
-            ko = tl.sum(k * ww[:, None], 0) / tl.maximum(mass, 1.e-12)
-            vo = tl.sum(v * ww[:, None], 0) / tl.maximum(mass, 1.e-12)
+            ko = tl.div_rn(tl.sum(k * ww[:, None], 0), tl.maximum(mass, 1.e-12))
+            vo = tl.div_rn(tl.sum(v * ww[:, None], 0), tl.maximum(mass, 1.e-12))
             tl.store(O[0] + (dest + side) * DK + d, ko, write & (d < DK))
             tl.store(O[1] + (dest + side) * DV + d, vo, write & (d < DV))
             tl.store(O[2] + dest + side, mass, write)
+            if BANDS:
+                bands = tl.arange(0, 8)
+                child = _read(F[8], S[8], SI, GI, index, NS, bands, valid, 8).to(tl.float32)
+                delta = tl.reshape((k - ko[None, :]) * (k - ko[None, :]), (4, 8, 16))
+                part = child + ww[:, None] * tl.sum(delta, 2)
+                member = left if side == 0 else right
+                m2 = tl.sum(tl.where(member[:, None], part, 0.0), 0)
+                tl.store(O[8] + (dest + side) * 8 + bands, m2, write)
         # Read each metadata field once and reduce both output segments from
         # registers; preserve the same four-row reduction order as K/V.
         for f in tl.static_range(3, 8):
@@ -270,6 +292,31 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, NS, NP, NV, NG,
             copy_value = _read(F[field], S[field], SI, GI, copy_index, NS, d, copy_live, copy_dim)
             tl.store(O[field] + (NP + copy_row[:, None]) * copy_dim + d[None, :], copy_value,
                      copy_live[:, None] & (d < copy_dim)[None, :])
+
+
+def shared_beta(block, cuts, mass_limit, cut_stats=None):
+    """Compact one contiguous private-ladder prefix, optionally consuming recorded cuts."""
+    from litgpt.beta_log_kv import make_layout
+    n, dk = block[0].shape
+    dv = block[1].size(-1)
+    indices = torch.arange(n, device=block[0].device)
+    layout = make_layout([n], indices.device)
+    replay = cuts is not None
+    if cuts is None:
+        cuts = torch.empty(len(layout), device=indices.device, dtype=torch.uint8)
+    elif cuts.shape != (len(layout),) or cuts.dtype != torch.uint8 or cuts.device != indices.device:
+        raise ValueError("recorded Beta cuts do not match the compaction layout")
+    columns = (*_FIELDS, 13) if len(block) == 14 else _FIELDS
+    inputs = tuple(block[i].contiguous() for i in columns)
+    out = tuple(x.new_empty((n // 2, *x.shape[1:]), dtype=torch.float32 if i < 2 else x.dtype)
+                for i, x in enumerate(inputs))
+    _beta_merge[(len(layout),)](inputs, inputs, out, indices, indices, indices, indices, layout, cuts, cuts if cut_stats is None else cut_stats,
+                                 n, n // 2, 0, len(layout), dk, dv, triton.next_power_of_2(max(dk, dv)),
+                                 replay, len(block) == 14, mass_limit, cut_stats is not None, num_warps=4, enable_fp_fusion=False)
+    result = [None] * len(block)
+    for i, tensor in zip(columns, out):
+        result[i] = tensor
+    return tuple(result), cuts
 
 
 def merge_scatter(fields, stage, si, gi, pi, vi, dst, clear, *, beta_lengths=None, beta_cuts=None,
@@ -305,7 +352,7 @@ def merge_scatter(fields, stage, si, gi, pi, vi, dst, clear, *, beta_lengths=Non
             raise ValueError("recorded Beta cuts do not match the compaction layout")
         if len(layout) or survivors:
             _beta_merge[(len(layout) + triton.cdiv(survivors, 8),)](
-                f, s, out, si, gi, pi, vi, layout, beta_cuts, si.numel(), pairs, survivors, len(layout),
+                f, s, out, si, gi, pi, vi, layout, beta_cuts, beta_cuts, si.numel(), pairs, survivors, len(layout),
                 dk, dv, bd, replay, num_warps=4, enable_fp_fusion=False)
     if survivors + clear.numel():
         _scatter[(triton.cdiv(survivors + clear.numel(), 8),)](
@@ -546,3 +593,123 @@ def alpha_partition(k, v, pos, indices, exact):
         g, dk, dv, 16, triton.next_power_of_2(max(dk, dv)), num_warps=4,
     )
     return ak, av, ap
+
+
+@triton.jit
+def _shared_tier(F, S, TAG, STEPS, BASE, NUM, CLUSTER, B: tl.constexpr, L: tl.constexpr,
+                 CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
+                 BD: tl.constexpr, BANDS: tl.constexpr, REPLAY: tl.constexpr):
+    slot = tl.arange(0, WIDTH)
+    phys = BASE + ((slot // B) * L + L - 1) * B + slot % B
+    tag = tl.load(TAG + slot, slot < CAP, -1).to(tl.int32)
+    w = tl.load(F[2] + phys, slot < CAP, 0).to(tl.float32)
+    age = tl.load(F[3] + phys, slot < CAP, 0).to(tl.int64)
+    d = tl.arange(0, BD)
+    for step in range(NUM):
+        if REPLAY:
+            left = tl.load(STEPS + step * 2)
+            dest = tl.load(STEPS + step * 2 + 1)
+        else:
+            dest = tl.min(tl.where((slot < CAP) & (tag < 0), slot, WIDTH), 0)
+            left = -1
+            if dest == WIDTH:
+                # Sort live slots by cluster and oldest original position. Physical slots stay fixed.
+                order_key = ((tag.to(tl.int64) << 55) | (age << 16) | slot.to(tl.int64))
+                ordered = tl.sort(tl.where(slot < CAP, order_key, 9223372036854775807), descending=False)
+                ids = (ordered & 65535).to(tl.int32)
+                ids = tl.where(slot < CAP, ids, 0)
+                right = tl.gather(ids, tl.minimum(slot + 1, WIDTH - 1), 0)
+                same = (slot + 1 < CAP) & (tl.gather(tag, ids, 0) == tl.gather(tag, right, 0))
+                mass = tl.gather(w, ids, 0) + tl.gather(w, right, 0)
+                smallest = tl.min(tl.where(same, mass, float("inf")), 0)
+                oldest = tl.min(tl.where(same & (mass == smallest), tl.gather(age, ids, 0),
+                                         9223372036854775807), 0)
+                left = tl.min(tl.where(same & (mass == smallest) & (tl.gather(age, ids, 0) == oldest), ids, WIDTH), 0)
+                dest = tl.sum(tl.where((ids == left) & same, right, 0), 0)
+            tl.store(STEPS + 2 * step, left)
+            tl.store(STEPS + 2 * step + 1, dest)
+        z = BASE + ((dest // B) * L + L - 1) * B + dest % B
+        if left >= 0:
+            a = BASE + ((left // B) * L + L - 1) * B + left % B
+            wa = tl.sum(tl.where(slot == left, w, 0.0), 0)
+            wz = tl.sum(tl.where(slot == dest, w, 0.0), 0)
+            total = wa + wz
+            alpha = tl.div_rn(wa, tl.maximum(total, 1.e-8))
+            for f in tl.static_range(2):
+                dim = DK if f == 0 else DV
+                x = tl.load(F[f] + a * dim + d, d < dim, 0).to(tl.float32)
+                y = tl.load(F[f] + z * dim + d, d < dim, 0).to(tl.float32)
+                if BANDS and f == 0:
+                    band = tl.arange(0, 8)
+                    ss = tl.sum(tl.reshape((x-y)*(x-y), (8, 16)), 1)
+                    m2 = tl.load(F[8] + a * 8 + band) + tl.load(F[8] + z * 8 + band)
+                    tl.store(F[8] + a * 8 + band, m2 + ss * tl.div_rn(wa * wz, tl.maximum(total, 1.0)))
+                tl.store(F[f] + a * dim + d, alpha*x + (1.-alpha)*y, d < dim)
+            tl.store(F[2] + a, total)
+            for f in tl.static_range(3, 8):
+                x, y = tl.load(F[f] + a), tl.load(F[f] + z)
+                if f == 3 or f == 4:
+                    merged = tl.minimum(x, y) if f == 3 else tl.maximum(x, y)
+                    m = tl.where((wa > 0) & (wz > 0), merged, tl.where(wa > 0, x, y))
+                    if f == 3:
+                        age = tl.where(slot == left, m, age)
+                elif f == 5:
+                    m = x + y
+                else:
+                    m = tl.minimum(x.to(tl.int64), y.to(tl.int64))
+                tl.store(F[f] + a, m)
+            w = tl.where(slot == left, total, w)
+        tl.debug_barrier()
+        for f in tl.static_range(8):
+            dim = DK if f == 0 else DV if f == 1 else 1
+            val = tl.load(S[f] + step * dim + d, d < dim, 0)
+            tl.store(F[f] + z * dim + d, val, d < dim)
+        if BANDS:
+            band = tl.arange(0, 8)
+            tl.store(F[8] + z * 8 + band, tl.load(S[8] + step * 8 + band))
+        tag = tl.where(slot == dest, CLUSTER, tag)
+        age = tl.where(slot == dest, tl.load(S[3] + step), age)
+        w = tl.where(slot == dest, tl.load(S[2] + step), w)
+        tl.debug_barrier()
+    tl.store(TAG + slot, tag, slot < CAP)
+
+
+def shared_tier(cache, lane, block, steps=None):
+    b, g, c = lane
+    fields = cache._semantic_flat_level_fields()
+    columns = (*_FIELDS, 13) if cache.kvar_bands else _FIELDS
+    replay = steps is not None
+    if not replay:
+        steps = torch.empty((len(block[0]), 2), device=block[0].device, dtype=torch.int32)
+    elif steps.shape != (len(block[0]), 2) or steps.dtype != torch.int32 or steps.device != block[0].device:
+        raise ValueError("recorded shared tier steps do not match the insertion layout")
+    cap = cache.K_max * cache.B
+    if cap >= 65536 or cache.K_max > 128 or cache.max_seq_length >= 1 << 39:
+        raise ValueError("shared tier sort key exceeds its cluster, position or slot field")
+    _shared_tier[(1,)](tuple(fields[i] for i in columns), tuple(block[i].contiguous() for i in columns),
+                        cache.tier_cluster[b, g], steps, cache._semantic_lane_base(b, g, 0), len(block[0]), c,
+                        cache.B, cache.L_alloc, cap, triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
+                        triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), cache.kvar_bands, replay,
+                        num_warps=8, enable_fp_fusion=False)
+    return steps
+
+
+@triton.jit
+def _round_int8_groups(X, GROUPS, ROWS: tl.constexpr):
+    group = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    idx = group[:, None] * 32 + tl.arange(0, 32)[None, :]
+    live = group[:, None] < GROUPS
+    values = tl.load(X + idx, live, 0).to(tl.float32)
+    scale = tl.div_rn(tl.max(tl.abs(values), 1), 127.)
+    scaled = tl.div_rn(values, tl.where(scale > 0, scale, 1.)[:, None])
+    lower = tl.floor(scaled)
+    remainder = scaled - lower
+    up = (remainder > 0.5) | ((remainder == 0.5) & ((lower.to(tl.int32) & 1) != 0))
+    codes = tl.minimum(tl.maximum(lower + up.to(tl.float32), -127.), 127.)
+    tl.store(X + idx, codes * scale.to(tl.bfloat16).to(tl.float32)[:, None], live)
+
+
+def round_int8_groups(buffer):
+    groups = buffer.numel() // 32
+    if groups:
+        _round_int8_groups[(triton.cdiv(groups, 32),)](buffer, groups, 32, num_warps=4)

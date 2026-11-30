@@ -1,0 +1,126 @@
+"""Inspect packed blocks or generate the Base-model surprisal table for a CPT YAML."""
+import argparse
+import inspect
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from utils import expand_env_vars
+from demo import _coerce_yaml_sci_floats, _load_yaml_config, block_hash, build_train_dataset, indexed_insertion, surprisal_settings
+from litgpt.synthetic_retrieval import KINDS, RetrievalKit
+from litgpt.tokenizer import Tokenizer
+
+
+def evaluation_titles(tokenizer_dir):
+    from eval_tasks.long_ppl import long_ppl_utils as books
+    from eval_tasks.long_ppl.input_files import open_parquet, resolve_input
+    source = os.environ["LONG_PPL_BOOKS"]
+    if os.environ.get("LONG_PPL_CONCAT") == "1":
+        raise ValueError("title matching requires single-book evaluation rows")
+    kwargs = {"tokenizer": tokenizer_dir}
+    _, tokenizer = books._tokenizer(kwargs)
+    wanted = {length: {block_hash(row) for row in books._documents(kwargs, length, "LONG_PPL_BOOKS")}
+              for length in (books.LONGEST_256K, books.LONGEST_1M)}
+    titles = set()
+    def inspect_row(row):
+        text = next((row.get(k) for k in books.COLUMNS if row.get(k)), "")
+        lengths = [n for n, pending in wanted.items() if pending and len(text) >= n]
+        if not lengths:
+            return
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        for n in lengths:
+            if len(ids) >= n and (digest := block_hash(ids[:n])) in wanted[n]:
+                title = row.get("title") or row.get("short_book_title") or row.get("book_title")
+                if not title:
+                    raise ValueError("an evaluation book has no title; supply its source title manifest")
+                titles.add(" ".join(title.split()))
+                wanted[n].remove(digest)
+
+    for path in books._files(source):
+        if path.suffix == ".parquet":
+            with open_parquet(path) as pf:
+                for batch in pf.iter_batches(batch_size=8):
+                    for row in batch.to_pylist():
+                        inspect_row(row)
+        else:
+            with open(resolve_input(path), encoding="utf-8") as stream:
+                for line in stream:
+                    if line.strip():
+                        inspect_row(json.loads(line))
+        if not any(wanted.values()):
+            return sorted(titles)
+    raise ValueError("evaluation token selections could not all be matched to book titles")
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["titles", "packing", "precompute"])
+    parser.add_argument("config")
+    parser.add_argument("output", type=Path)
+    args = parser.parse_args()
+    cfg = _coerce_yaml_sci_floats(expand_env_vars(_load_yaml_config(args.config, "")))
+    length = cfg["context_length"]
+    seed = cfg.get("data_shuffle_seed", 42)
+    tok_dir = cfg.get("tokenizer_dir") or cfg["ckpt_dir"]
+    if args.action == "titles":
+        args.output.write_text("\n".join(evaluation_titles(tok_dir)) + "\n")
+        return
+    tokenizer = Tokenizer(tok_dir)
+    dataset = build_train_dataset(context_length=length, seed=seed, tok_dir=tok_dir, data_dir=cfg["data_dir"],
+                                  dataset_dir=cfg.get("dataset_dir", "data"), data_mix_yaml=cfg.get("data_mix_yaml"))
+    n = len(dataset)
+    if not n or cfg.get("data_mix_yaml"):
+        raise ValueError("expected a nonempty single-source block dataset")
+    if args.action == "packing":
+        if tokenizer.eos_id is None:
+            raise ValueError("packing inspection requires an EOS token")
+        sample = np.random.default_rng(seed).choice(n, min(200, n), replace=False)
+        records = []
+        for i in sample:
+            ids = np.asarray(dataset[int(i)])
+            ends = np.flatnonzero(ids == tokenizer.eos_id)
+            longest = int(np.diff(np.r_[-1, ends, len(ids)]).max() - 1)
+            records.append({"block": int(i), "longest_document_tokens": longest})
+        args.output.write_text(json.dumps(records, indent=2) + "\n")
+        return
+
+    from eval import LogKVLM
+    if cfg.get("log_kv_gamma_surprisal") != "word_first":
+        raise ValueError("precomputation requires word_first admission")
+    opts = {k: v for k, v in cfg.items() if k.startswith("log_kv_") and k in inspect.signature(LogKVLM).parameters}
+    lm = LogKVLM(cfg["ckpt_dir"], tokenizer_dir=tok_dir, arch_name=cfg["arch_name"],
+                 config_overrides={"block_size": length + 1, "rope_adjustments": cfg["rope_adjustments"]}, **opts)
+    prob = cfg.get("synthetic_retrieval_prob", 0)
+    kinds = cfg.get("synthetic_kinds")
+    kit = RetrievalKit.from_tokenizer(tokenizer, tuple(kinds.split(",")) if kinds else KINDS) if prob else None
+    target = args.output
+    if target.exists():
+        raise FileExistsError(target)
+    staging = target.with_name(target.name + ".partial")
+    staging.mkdir(parents=True)
+    bits = np.lib.format.open_memmap(staging / "bits.npy", mode="w+", dtype=np.float16, shape=(n, length + 1))
+    hashes = np.lib.format.open_memmap(staging / "hashes.npy", mode="w+", dtype="S64", shape=(n,))
+    for i in range(n):
+        row = torch.as_tensor(dataset[i]).reshape(1, -1)
+        row = indexed_insertion(row, [i], kit, prob, seed, cfg.get("synthetic_facts", "2,8"),
+                                cfg.get("synthetic_questions", "1,3"))
+        hashes[i] = block_hash(row.numpy())
+        lm._set_eval_cache()
+        chunk = lm.model.log_kv_surprisal_chunk
+        for start in range(0, length + 1, chunk):
+            x = row[:, start:start + chunk].to(lm._device, dtype=torch.long)
+            pos = torch.arange(start, start + x.size(1), device=x.device)
+            lm.model(x, input_pos=pos, lm_head_start=x.size(1) - 1)
+        bits[i] = lm.model.log_kv_surprisal_stream._rows[0]
+    (staging / "settings.json").write_text(json.dumps(surprisal_settings(cfg), indent=2) + "\n")
+    bits.flush()
+    hashes.flush()
+    staging.rename(target)
+
+
+if __name__ == "__main__":
+    main()

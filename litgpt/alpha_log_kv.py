@@ -767,7 +767,7 @@ def add_cue_values(cut, host_scores, stream, stops):
 
 
 def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width, budget, max_span,
-                 *, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None):
+                 *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None):
     """Indices refer to [padded old pool | current flush], shared across KV groups.
 
     A final unfinished span is mandatory until a boundary or the length cap.
@@ -776,7 +776,7 @@ def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width,
     ``cues`` is an optional ``(stream, stops)`` pair (Gamma cues and/or literals);
     ``retention`` an optional learned head (litgpt.retention).
     """
-    cut = cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span)
+    cut = cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens)
     if cut is None:
         return _empty_selection(len(ends))
     scores = score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids, centroid_valid=centroid_valid,
@@ -784,10 +784,10 @@ def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width,
     scores = scores.cpu().tolist()
     if cues is not None:
         scores = add_cue_values(cut, scores, *cues)
-    return choose_spans(cut, scores, budget)
+    return choose_spans(cut, scores, budget, sink_tokens)
 
 
-def cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span):
+def cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens=0):
     """Whole candidate spans per row (host only); None when there are none."""
     positions, token_rows, length_rows, old_rows, closed_rows = [], [], [], [], []
     for spans, old_pos, new_pos, boundaries in zip(old_spans, old_positions, new_positions, ends):
@@ -796,6 +796,8 @@ def cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span
         pool = np.asarray(spans, dtype=np.int64).reshape(-1, 2)
         sizes, done = pool[:, 0], pool[:, 1] != 0
         new_pos = np.asarray(new_pos, dtype=np.int64)  # Host rows are lists: convert once.
+        if sink_tokens:
+            boundaries = np.logical_or(boundaries, new_pos == sink_tokens - 1)
         all_pos = np.zeros(old_width + len(new_pos), dtype=np.int64)
         all_pos[:len(old_pos)] = old_pos
         all_pos[old_width:] = new_pos
@@ -903,7 +905,7 @@ def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid
     return scores
 
 
-def choose_spans(cut, host_scores, budget):
+def choose_spans(cut, host_scores, budget, sink_tokens=0):
     """Bounded whole-span greedy from host scores in candidate order."""
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
@@ -912,6 +914,9 @@ def choose_spans(cut, host_scores, budget):
         n = len(lengths)
         size, old, closed = lengths.tolist(), old_spans.tolist(), closed_spans.tolist()
         mandatory = {i for i in range(n) if not closed[i]}
+        if sink_tokens and n:
+            starts = np.cumsum(lengths) - lengths
+            mandatory.update(np.flatnonzero(positions[tokens[starts]] < sink_tokens).tolist())
         room = budget - sum(size[i] for i in mandatory)
         density = [score * 1.1 if pooled else score for score, pooled in zip(host_scores[offset:offset + n], old)]
         chosen = mandatory | {i for i in range(n) if old[i]}

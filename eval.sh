@@ -277,6 +277,15 @@ emit("LOG_KV_BETA_ADAPTIVE_MERGE", str(bool(value_or("log_kv_beta_adaptive_merge
 emit("LOG_KV_GAMMA_LEVEL0_REINSERT", str(bool(value_or("log_kv_gamma_level0_reinsert", True))).lower())
 emit("LOG_KV_GAMMA_TOP_MERGE", value_or("log_kv_gamma_top_merge", "lightest"))
 emit("LOG_KV_GAMMA_LEVEL_SLACK", int(value_or("log_kv_gamma_level_slack", 2)))
+emit("LOG_KV_SHARED_TIER", str(bool(value_or("log_kv_shared_tier", False))).lower())
+emit("LOG_KV_PRIVATE_CAP", value_or("log_kv_private_cap", 64))
+emit("LOG_KV_KVAR_BANDS", value_or("log_kv_kvar_bands", 0))
+emit("LOG_KV_KVAR_LAMBDA_PATH", cfg.get("log_kv_kvar_lambda_path") or "")
+emit("LOG_KV_GROUP_BUDGETS_PATH", cfg.get("log_kv_group_budgets_path") or "")
+emit("LOG_KV_SINK_TOKENS", int(value_or("log_kv_sink_tokens", 0)))
+emit("LOG_KV_STORAGE_BITS", int(value_or("log_kv_storage_bits", 0)))
+emit("LOG_KV_B_PRIME", int(value_or("log_kv_B_prime", 0)))
+emit("LOG_KV_BUDGET_MODE", str(value_or("log_kv_budget_mode", "classic")))
 # Gamma cues default on (64 opening tokens); YAML 0 keeps the K/V-only span scores.
 emit("LOG_KV_GAMMA_CUE_TOKENS", int(value_or("log_kv_gamma_cue_tokens", 64)))
 # Gamma literals default off; YAML true values first occurrences of random-looking literals.
@@ -483,6 +492,13 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_gamma_level0_reinsert "${LOG_KV_GAMMA_LEVEL0_REINSERT}"
         --log_kv_gamma_top_merge "${LOG_KV_GAMMA_TOP_MERGE}"
         --log_kv_gamma_level_slack "${LOG_KV_GAMMA_LEVEL_SLACK}"
+        --log_kv_shared_tier "${LOG_KV_SHARED_TIER}"
+        --log_kv_private_cap "${LOG_KV_PRIVATE_CAP}"
+        --log_kv_kvar_bands "${LOG_KV_KVAR_BANDS}"
+        --log_kv_sink_tokens "${LOG_KV_SINK_TOKENS}"
+        --log_kv_storage_bits "${LOG_KV_STORAGE_BITS}"
+        --log_kv_B_prime "${LOG_KV_B_PRIME}"
+        --log_kv_budget_mode "${LOG_KV_BUDGET_MODE}"
         --log_kv_gamma_cue_tokens "${LOG_KV_GAMMA_CUE_TOKENS}"
         --log_kv_gamma_literals "${LOG_KV_GAMMA_LITERALS}"
         --log_kv_gamma_cue_guard "${LOG_KV_GAMMA_CUE_GUARD}"
@@ -495,6 +511,12 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_seg_forget "${LOG_KV_SEG_FORGET}"
         --log_kv_semantic_flush_granularity "${LOG_KV_SEMANTIC_FLUSH_GRANULARITY}"
     )
+    if [ -n "${LOG_KV_KVAR_LAMBDA_PATH}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_kvar_lambda_path "${LOG_KV_KVAR_LAMBDA_PATH}")
+    fi
+    if [ -n "${LOG_KV_GROUP_BUDGETS_PATH}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_group_budgets_path "${LOG_KV_GROUP_BUDGETS_PATH}")
+    fi
     if [ -n "${LOG_KV_SEG_GAP_MAX}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_seg_gap_max "${LOG_KV_SEG_GAP_MAX}")
     fi

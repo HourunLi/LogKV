@@ -53,7 +53,8 @@ def cache_compression_snapshot(model, processed_tokens: int) -> dict:
             batch_groups = cache.batch_size * cache.n_groups
             # Odd tails are stored on attention until the next pair can commit.
             recent = (cache.recent_count + pending_len) * batch_groups
-            exact = sum(len(row) for row in cache._alpha_positions) * cache.n_groups if cache.alpha_exact_tokens else 0
+            groups_per_row = 1 if getattr(cache, "group_budgets", None) else cache.n_groups
+            exact = sum(map(len, cache._alpha_positions)) * groups_per_row if cache.alpha_exact_tokens else 0
             hierarchical = int((cache.level_w > 0).sum().item())
         else:
             batch_size, n_groups = cache.k.shape[:2]

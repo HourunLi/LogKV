@@ -175,7 +175,7 @@ echo "✅ 成功提取模型保存路径: ${SAVE_DIR}"
 # 从训练 YAML（跟随 'config:' 继承）提取注意力设置，
 # 让评测与训练使用相同的 dense 或 logKV 模式。
 # ==============================================================================
-read -r LOG_KV_B LOG_KV_RECENT LOG_KV_PREFILL LOG_KV_SECOND_ORDER_SCALE LOG_KV_DENSE_MODE LOG_KV_SEMANTIC LOG_KV_CLUSTER_K_MAX LOG_KV_CLUSTER_LAMBDA_REL LOG_KV_SEG_ETA LOG_KV_SEG_G0 LOG_KV_SEG_GAP_MAX LOG_KV_SEG_BLOCK_LEVEL LOG_KV_SEG_FORGET LOG_KV_SEMANTIC_S_H_PATH LOG_KV_SEMANTIC_FLUSH_GRANULARITY LOG_KV_SEMANTIC_CLUSTER_CHUNK_SIZE LOG_KV_SEMANTIC_CAPACITY_BETA LOG_KV_SEMANTIC_CAPACITY_HARD_CAP_MULT LOG_KV_SEMANTIC_LEGACY_ROUTE LOG_KV_SEMANTIC_UNIFIED_ROUTE LOG_KV_SEMANTIC_MERGE_PASSES LOG_KV_SEMANTIC_ANCHOR_MODE LOG_KV_SEMANTIC_PACK_BACKEND LOG_KV_SEMANTIC_CENTROID_BACKEND LOG_KV_SEMANTIC_REPLAY_UPDATES LOG_KV_ALPHA_EXACT_TOKENS LOG_KV_ALPHA_SPAN_MAX_TOKENS LOG_KV_BETA_NOVELTY LOG_KV_BETA_ADAPTIVE_MERGE LOG_KV_GAMMA_LEVEL0_REINSERT LOG_KV_GAMMA_TOP_MERGE LOG_KV_GAMMA_LEVEL_SLACK LOG_KV_GAMMA_CUE_TOKENS LOG_KV_GAMMA_LITERALS LOG_KV_GAMMA_CUE_GUARD LOG_KV_GAMMA_QUERY_CUE LOG_KV_RETENTION_HEADS ENABLE_TENSORBOARD TRAIN_L_ALLOC TRAIN_PERSISTENT TRAIN_S SAVE_CKPT MAX_STEPS NUM_EPOCHS TOKENIZER_CANDIDATES <<< "$(python - "${CONFIG_FILE}" <<'EOF'
+read -r LOG_KV_B LOG_KV_RECENT LOG_KV_PREFILL LOG_KV_SECOND_ORDER_SCALE LOG_KV_DENSE_MODE LOG_KV_SEMANTIC LOG_KV_CLUSTER_K_MAX LOG_KV_CLUSTER_LAMBDA_REL LOG_KV_SEG_ETA LOG_KV_SEG_G0 LOG_KV_SEG_GAP_MAX LOG_KV_SEG_BLOCK_LEVEL LOG_KV_SEG_FORGET LOG_KV_SEMANTIC_S_H_PATH LOG_KV_SEMANTIC_FLUSH_GRANULARITY LOG_KV_SEMANTIC_CLUSTER_CHUNK_SIZE LOG_KV_SEMANTIC_CAPACITY_BETA LOG_KV_SEMANTIC_CAPACITY_HARD_CAP_MULT LOG_KV_SEMANTIC_LEGACY_ROUTE LOG_KV_SEMANTIC_UNIFIED_ROUTE LOG_KV_SEMANTIC_MERGE_PASSES LOG_KV_SEMANTIC_ANCHOR_MODE LOG_KV_SEMANTIC_PACK_BACKEND LOG_KV_SEMANTIC_CENTROID_BACKEND LOG_KV_SEMANTIC_REPLAY_UPDATES LOG_KV_ALPHA_EXACT_TOKENS LOG_KV_ALPHA_SPAN_MAX_TOKENS LOG_KV_BETA_NOVELTY LOG_KV_BETA_ADAPTIVE_MERGE LOG_KV_GAMMA_LEVEL0_REINSERT LOG_KV_GAMMA_TOP_MERGE LOG_KV_GAMMA_LEVEL_SLACK LOG_KV_GAMMA_CUE_TOKENS LOG_KV_GAMMA_LITERALS LOG_KV_GAMMA_CUE_GUARD LOG_KV_GAMMA_QUERY_CUE LOG_KV_RETENTION_HEADS LOG_KV_V2_MODE LOG_KV_V2_B LOG_KV_BITS LOG_KV_SINK LOG_KV_SHARED LOG_KV_CAP LOG_KV_BANDS LOG_KV_LAMBDA LOG_KV_GROUPS LOG_KV_SURPRISAL ENABLE_TENSORBOARD TRAIN_L_ALLOC TRAIN_PERSISTENT TRAIN_S SAVE_CKPT MAX_STEPS NUM_EPOCHS TOKENIZER_CANDIDATES <<< "$(python - "${CONFIG_FILE}" <<'EOF'
 import math
 import os
 import sys
@@ -228,6 +228,16 @@ def semantic_budget(k_max, b_prime, n):
     k_max = max(int(k_max), 1)
     b_prime = max(int(b_prime), 1)
     l_alloc = max(2, math.ceil(math.log2(n / max(k_max * b_prime, 1) + 1.0)) + 2)
+    if cfg.get("log_kv_budget_mode") == "direct":
+        b_prime = int(cfg["log_kv_B_prime"])
+        l_alloc = max(1, math.ceil(math.log2(n / (k_max * b_prime) + 1)))
+        if cfg.get("log_kv_shared_tier"):
+            # Per-layer quotas can alter levels; the bound uses zero guaranteed exact occupancy.
+            archived = n - int(cfg.get("log_kv_recent_size", 0))
+            private = 1
+            while private < 6 and k_max * b_prime * (2**private - 1 + 2**(private - 1)) < archived:
+                private += 1
+            l_alloc = private + 1
     persistent = k_max * l_alloc * b_prime
     anchors = 1 if cfg.get("log_kv_semantic_anchor_mode") in ("mid", "post_rope_mean") else 3
     return l_alloc, persistent, persistent * anchors
@@ -281,6 +291,11 @@ print(
     str(bool(cfg.get("log_kv_gamma_query_cue") or False)).lower(),
     # niahLogKV learned retention heads (train_retention.py output); unset = off.
     cfg.get("log_kv_retention_heads") or "__none__",
+    cfg.get("log_kv_budget_mode", "classic"), cfg.get("log_kv_B_prime", 0),
+    cfg.get("log_kv_storage_bits", 0), cfg.get("log_kv_sink_tokens", 0),
+    str(bool(cfg.get("log_kv_shared_tier"))).lower(), cfg.get("log_kv_private_cap", 64),
+    cfg.get("log_kv_kvar_bands", 0), cfg.get("log_kv_kvar_lambda_path") or "__none__",
+    cfg.get("log_kv_group_budgets_path") or "__none__", cfg.get("log_kv_gamma_surprisal") or "__none__",
     str(True if cfg.get("enable_tensorboard") is None else bool(cfg["enable_tensorboard"])).lower(),
     train_l_alloc,
     train_persistent,
@@ -399,7 +414,7 @@ EOF
 # 流水线前置检查：eval 阶段固定评测 ${SAVE_DIR}，如果既没有现成权重、
 # 训练又不会保存（save_ckpt: false），训练完就会在 eval 的 tokenizer/权重
 # 加载处崩溃。在开训前拦截，避免白跑几小时。
-if [ "${SAVE_CKPT}" != "true" ] && ! checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
+if [ "${SAVE_CKPT}" != "true" ] && { [ "${BENCHMARKS:-}" != none ] || [ "${NIAH_BENCHMARKS:-}" != none ] || [ "${EVAL_LENGTHS:-}" != none ]; } && ! checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
     echo "❌ 致命错误：${CONFIG_FILE} 中 save_ckpt 未开启，且 ${SAVE_DIR} 下没有现成权重。"
     echo "   训练结束后将没有 checkpoint 可评测。请在 YAML 中设置 save_ckpt: true。"
     exit 1
@@ -434,6 +449,16 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
 fi
 
 EVAL_LOG_KV_ARGS="${LOG_KV_ARGS}"
+V2_EVAL_ARGS=()
+if [ "${LOG_KV_V2_MODE}" = direct ]; then
+    V2_EVAL_ARGS=(--log_kv_budget_mode direct --log_kv_B_prime "${LOG_KV_V2_B}"
+        --log_kv_storage_bits "${LOG_KV_BITS}" --log_kv_sink_tokens "${LOG_KV_SINK}"
+        --log_kv_shared_tier "${LOG_KV_SHARED}" --log_kv_private_cap "${LOG_KV_CAP}"
+        --log_kv_kvar_bands "${LOG_KV_BANDS}")
+    if [ "${LOG_KV_LAMBDA}" != __none__ ]; then V2_EVAL_ARGS+=(--log_kv_kvar_lambda_path "${LOG_KV_LAMBDA}"); fi
+    if [ "${LOG_KV_GROUPS}" != __none__ ]; then V2_EVAL_ARGS+=(--log_kv_group_budgets_path "${LOG_KV_GROUPS}"); fi
+    if [ "${LOG_KV_SURPRISAL}" != __none__ ]; then V2_EVAL_ARGS+=(--log_kv_gamma_surprisal "${LOG_KV_SURPRISAL}"); fi
+fi
 
 DIAG_ARGS=${DIAG_ARGS:-}
 # 打分头文件由 retention.sh 写出（训练与评测共用 eval_niah_*.yaml 里的同一路径）；缺失时在加载模型前停下。
@@ -704,7 +729,7 @@ if [ "${BENCHMARKS}" != "none" ] && [ -n "${BENCHMARKS}" ]; then
         --benchmark "${BENCHMARKS}" \
         --output_path "${EVAL_OUTPUT_DIR}" \
         "${MAIN_METADATA_ARGS[@]}" \
-        ${EVAL_LOG_KV_ARGS} \
+        ${EVAL_LOG_KV_ARGS} "${V2_EVAL_ARGS[@]}" \
         ${DIAG_ARGS} \
         ${TOKENIZER_ARGS}
 
@@ -729,7 +754,7 @@ if [ "${NIAH_BENCHMARKS}" != "none" ] && [ -n "${NIAH_BENCHMARKS}" ]; then
         --benchmark "${NIAH_BENCHMARKS}" \
         --metadata "${META}" \
         --output_path "${EVAL_OUTPUT_DIR}" \
-        ${EVAL_LOG_KV_ARGS} \
+        ${EVAL_LOG_KV_ARGS} "${V2_EVAL_ARGS[@]}" \
         ${DIAG_ARGS} \
         ${TOKENIZER_ARGS}
 
@@ -780,7 +805,7 @@ done = [t for t in main.split(",") if t and main != "none"]
 done += [f"{t}@{n}" for t in niah.split(",") if t and niah != "none" for n in lengths]
 values = dict(
     TRAIN_CONTEXT=int(float(cfg.get("context_length") or cfg.get("max_seq_length") or 32768)),
-    CONFIG_EVAL_LENGTHS=",".join(str(x) for x in (cfg.get("eval_lengths") or LENGTHS)),
+    CONFIG_EVAL_LENGTHS=",".join(str(x) for x in (LENGTHS if cfg.get("eval_lengths") is None else cfg["eval_lengths"])),
     CONFIG_LONG_PPL_DATA=cfg.get("long_ppl_data") or "",
     CONFIG_LONG_PPL_BOOKS=cfg.get("long_ppl_books") or "",
     CONFIG_BABILONG_DATASET=cfg.get("babilong_dataset") or "",
@@ -840,7 +865,7 @@ else
                 --output_path "${PASS_OUTPUT}" \
                 --config_overrides "${PASS_OVERRIDES}" \
                 --limit "${LONG_EVAL_LIMIT:-100}" \
-                ${EVAL_LOG_KV_ARGS} \
+                ${EVAL_LOG_KV_ARGS} "${V2_EVAL_ARGS[@]}" \
                 ${DIAG_ARGS} \
                 ${TOKENIZER_ARGS}
             EVAL_STATUS=$?

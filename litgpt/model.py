@@ -333,18 +333,16 @@ class GPT(nn.Module):
         keep_from = 0 if lm_head_start is None else lm_head_start
         kept = []
         self._surprisal_inner = True
+        prev = self._surprisal_last
         try:
             for a in range(0, T, chunk):
                 b = min(a + chunk, T)
                 x = idx[:, a:b]
                 logits = self.forward(x, input_pos=input_pos[..., a:b], lm_head_start=0)
-                bits = torch.full(x.shape, float("nan"), device=x.device)
-                last = self._surprisal_last
-                if last is not None and a == 0:
-                    first = last.log_softmax(-1).gather(-1, x[:, :1])[:, 0]
-                    bits[:, 0] = torch.where(rows[:, 0] > 0, -first, float("nan"))
-                elif a > 0:
-                    bits[:, 0] = -prev.log_softmax(-1).gather(-1, x[:, :1])[:, 0]
+                bits = torch.full(x.shape, float("nan"), device=x.device, dtype=torch.float32)
+                if prev is not None:
+                    first = -prev.log_softmax(-1).gather(-1, x[:, :1])[:, 0]
+                    bits[:, 0] = torch.where(rows[:, a] > 0, first, float("nan"))
                 for s in range(0, b - a - 1, 512):  # log-softmax in fp32, 512 positions at a time
                     e = min(s + 512, b - a - 1)
                     bits[:, s + 1:e + 1] = -logits[:, s:e].float().log_softmax(-1).gather(
@@ -592,6 +590,15 @@ class GPT(nn.Module):
         gamma_level0_reinsert: bool = False,
         gamma_top_merge: str = "fold",
         gamma_level_slack: int = 2,
+        budget_mode: str = "classic",
+        B_prime: int = 0,
+        storage_bits: int = 0,
+        sink_tokens: int = 0,
+        shared_tier: bool = False,
+        private_cap: int = 64,
+        kvar_bands: int = 0,
+        kvar_lambda_path: str | None = None,
+        group_budgets_path: str | None = None,
         gamma_cue_tokens: int = 0,
         gamma_literals: bool = False,
         gamma_cue_guard: bool = False,
@@ -697,6 +704,15 @@ class GPT(nn.Module):
                 gamma_level0_reinsert=gamma_level0_reinsert,
                 gamma_top_merge=gamma_top_merge,
                 gamma_level_slack=gamma_level_slack,
+                budget_mode=budget_mode,
+                B_prime=B_prime,
+                storage_bits=storage_bits,
+                sink_tokens=sink_tokens,
+                shared_tier=shared_tier,
+                private_cap=private_cap,
+                kvar_bands=kvar_bands,
+                kvar_lambda_path=kvar_lambda_path,
+                group_budgets_path=group_budgets_path,
                 gamma_cue_tokens=gamma_cue_tokens,
                 gamma_literals=gamma_literals,
                 gamma_cue_guard=gamma_cue_guard,
@@ -784,11 +800,21 @@ class GPT(nn.Module):
         gamma_level0_reinsert: bool = False,
         gamma_top_merge: str = "fold",
         gamma_level_slack: int = 2,
+        budget_mode: str = "classic",
+        B_prime: int = 0,
+        storage_bits: int = 0,
+        sink_tokens: int = 0,
+        shared_tier: bool = False,
+        private_cap: int = 64,
+        kvar_bands: int = 0,
+        kvar_lambda_path: str | None = None,
+        group_budgets_path: str | None = None,
         gamma_cue_tokens: int = 0,
         gamma_literals: bool = False,
         gamma_cue_guard: bool = False,
         gamma_query_cue: bool = False,
         retention_head: bool = False,
+        precomputed_surprisal_score: str | None = None,
     ) -> None:
         """Attach a LogStructuredKVCache to every attention layer and switch
         each layer into ``training_log_kv`` mode.
@@ -878,6 +904,15 @@ class GPT(nn.Module):
                 gamma_level0_reinsert=gamma_level0_reinsert,
                 gamma_top_merge=gamma_top_merge,
                 gamma_level_slack=gamma_level_slack,
+                budget_mode=budget_mode,
+                B_prime=B_prime,
+                storage_bits=storage_bits,
+                sink_tokens=sink_tokens,
+                shared_tier=shared_tier,
+                private_cap=private_cap,
+                kvar_bands=kvar_bands,
+                kvar_lambda_path=kvar_lambda_path,
+                group_budgets_path=group_budgets_path,
                 gamma_cue_tokens=gamma_cue_tokens,
                 gamma_literals=gamma_literals,
                 gamma_cue_guard=gamma_cue_guard,
@@ -890,6 +925,7 @@ class GPT(nn.Module):
             block.attn._log_kv_pending = None
             block.attn.log_kv_train_block = train_block
             block.attn.log_kv_second_order_scale = float(second_order_scale)
+        self._attach_surprisal_stream(precomputed_surprisal_score, alpha_exact_tokens, recent_size, semantic_flush_granularity)
         self._attach_gamma_streams(gamma_cue_tokens, gamma_literals, gamma_cue_guard, gamma_query_cue)
 
     def disable_log_kv_training(self) -> None:
@@ -1038,6 +1074,7 @@ class CausalSelfAttention(nn.Module):
         # duck-typed offline hook so the production path does not import the
         # analysis code or allocate anything unless a dump script attaches it.
         self._semantic_s0_recorder: Any | None = None
+        self.log_kv_calibration_hook = None
         self.apply_sliding_window_attention = False
         if config.sliding_window_size is not None and config.sliding_window_indices is not None:
             self.apply_sliding_window_attention = config.sliding_window_indices[block_idx]
@@ -1159,6 +1196,9 @@ class CausalSelfAttention(nn.Module):
             k_roped = apply_rope(k[..., :rope_n_elem], cos, sin)
         q = torch.cat((q_roped, q[..., rope_n_elem:]), dim=-1)  # (B, nh_q, T, hs)
         k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)  # (B, nh_k, T, hs)
+
+        if self.log_kv_calibration_hook is not None:
+            self.log_kv_calibration_hook(self.block_idx, q, k_raw, k)
 
         # LogKV training mode: simulate streaming compaction (C = t) so that
         # training attention matches inference decode semantics. Each chunk of
@@ -1719,6 +1759,15 @@ class CausalSelfAttention(nn.Module):
         gamma_level0_reinsert: bool = False,
         gamma_top_merge: str = "fold",
         gamma_level_slack: int = 2,
+        budget_mode: str = "classic",
+        B_prime: int = 0,
+        storage_bits: int = 0,
+        sink_tokens: int = 0,
+        shared_tier: bool = False,
+        private_cap: int = 64,
+        kvar_bands: int = 0,
+        kvar_lambda_path: str | None = None,
+        group_budgets_path: str | None = None,
         gamma_cue_tokens: int = 0,
         gamma_literals: bool = False,
         gamma_cue_guard: bool = False,
@@ -1764,7 +1813,7 @@ class CausalSelfAttention(nn.Module):
         )
 
         return LogStructuredKVCache(
-            k_shape, v_shape,
+            k_shape, v_shape, layer_idx=self.block_idx, n_layers=self.config.n_layer,
             B=B, recent_size=recent_size,
             device=device, dtype=dtype,
             importance_pooling=importance_pooling,
@@ -1797,6 +1846,15 @@ class CausalSelfAttention(nn.Module):
             gamma_level0_reinsert=gamma_level0_reinsert,
             gamma_top_merge=gamma_top_merge,
             gamma_level_slack=gamma_level_slack,
+            budget_mode=budget_mode,
+            B_prime=B_prime,
+            storage_bits=storage_bits,
+            sink_tokens=sink_tokens,
+            shared_tier=shared_tier,
+            private_cap=private_cap,
+            kvar_bands=kvar_bands,
+            kvar_lambda_path=kvar_lambda_path,
+            group_budgets_path=group_budgets_path,
             gamma_cue_tokens=gamma_cue_tokens,
             gamma_literals=gamma_literals,
             gamma_cue_guard=gamma_cue_guard,
@@ -2136,8 +2194,11 @@ def build_rope_cache(
             Shapes are `(seq_len, n_elem)`.
     """
 
+    target_device = torch.empty(0, device=device).device
+    if target_device.type == "mps":
+        device = torch.device("cpu")  # MPS does not support fp64 angle construction.
     # Compute the inverse frequencies theta
-    theta = 1.0 / (base ** (torch.arange(0, n_elem, 2, device=device).float() / n_elem))
+    theta = 1.0 / (base ** (torch.arange(0, n_elem, 2, device=device, dtype=torch.float64) / n_elem))
 
     # Initialize attention scaling factor (modified for YaRN)
     attention_scaling = 1.0
@@ -2164,7 +2225,7 @@ def build_rope_cache(
                 attention_scaling = yarn_get_mscale(factor, 1.0)
 
             # Create two frequency sets: extrapolation (unscaled) and interpolation (scaled)
-            pos_freqs = base ** (torch.arange(0, n_elem, 2, device=device).float() / n_elem)
+            pos_freqs = theta.reciprocal()
             theta_extrapolation = 1.0 / pos_freqs
             theta_interpolation = 1.0 / (factor * pos_freqs)
 
@@ -2185,7 +2246,7 @@ def build_rope_cache(
             high_dim = min(high_dim, n_elem - 1)
 
             # Create linear ramp factor for blending
-            dim_range = torch.arange(n_elem // 2, device=device, dtype=torch.float32)
+            dim_range = torch.arange(n_elem // 2, device=device, dtype=torch.float64)
             if low_dim == high_dim:
                 high_dim += 0.001  # Prevent singularity
 
@@ -2220,7 +2281,7 @@ def build_rope_cache(
             theta = theta / factor
 
     # Create position indices `[0, 1, ..., seq_len - 1]`
-    seq_idx = torch.arange(seq_len, device=device).float() / condense_ratio
+    seq_idx = torch.arange(seq_len, device=device, dtype=torch.float64) / condense_ratio
 
     # Calculate the product of position index and $\theta_i$
     idx_theta = torch.outer(seq_idx, theta).repeat(1, 2)
@@ -2237,7 +2298,7 @@ def build_rope_cache(
     # if rope_local_base_freq is given, have a separate rope value for local embedding
     # For now, we use default RoPE for local embedding
     if rope_local_base_freq is not None:
-        local_theta = 1.0 / (rope_local_base_freq ** (torch.arange(0, n_elem, 2, device=device).float() / n_elem))
+        local_theta = 1.0 / (rope_local_base_freq ** (torch.arange(0, n_elem, 2, device=device, dtype=torch.float64) / n_elem))
         local_idx_theta = torch.outer(seq_idx, local_theta)
         local_idx_theta = local_idx_theta.repeat(1, 2)
         if local_idx_theta.shape[-1] > n_elem > 1:
@@ -2245,8 +2306,8 @@ def build_rope_cache(
 
         idx_theta = torch.stack((idx_theta, local_idx_theta), dim=-1)
 
-    cos = torch.cos(idx_theta) * attention_scaling
-    sin = torch.sin(idx_theta) * attention_scaling
+    cos = (torch.cos(idx_theta) * attention_scaling).to(target_device, torch.float32)
+    sin = (torch.sin(idx_theta) * attention_scaling).to(target_device, torch.float32)
     return cos, sin
 
 

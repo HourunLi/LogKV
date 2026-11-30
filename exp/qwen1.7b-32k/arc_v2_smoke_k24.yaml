@@ -1,0 +1,7 @@
+config: arc_v2_256k_k24.yaml
+expid: qwen1.7b-256k-v2-k24-smoke
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen1.7b-256k-v2-k24-smoke
+auto_resume: false
+save_ckpt: false
+enable_tensorboard: false
+max_steps: 1
