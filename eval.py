@@ -1565,9 +1565,16 @@ class LogKVLM(LM):
                                  swa_window_size=self.swa_window_size)
         first = self.model.transformer.h[0].attn.kv_cache
         if getattr(first, "storage_bits", 0) == 8 and hasattr(first, "alpha_budget_bytes"):
-            self.cache_budget.update(simulated_persistent_bytes_per_layer=[b.attn.kv_cache.alpha_budget_bytes[1]
-                                                                          for b in self.model.transformer.h],
+            real = getattr(first, "real_int8", False)
+            field = "target_persistent_bytes_per_layer" if real else "simulated_persistent_bytes_per_layer"
+            self.cache_budget[field] = [b.attn.kv_cache.alpha_budget_bytes[1] for b in self.model.transformer.h]
+            self.cache_budget.update(kv_storage="int8_group32" if real else "simulated_int8",
                                      expanded_budget_per_layer=first.alpha_budget_bytes[0])
+            if real:
+                self.cache_budget["ladder_and_pool_bytes_per_layer"] = [
+                    sum(x.numel() * x.element_size() for name, x in b.attn.kv_cache.named_buffers()
+                        if name.startswith(("level_", "alpha_")) or name in ("pad_mask", "tier_cluster", "pool_offsets"))
+                    for b in self.model.transformer.h]
             if hasattr(first, "group_metadata_reserve_bytes"):
                 reserve = first.group_metadata_reserve_bytes
                 self.cache_budget.update(classic_reference_bytes_per_layer=first.alpha_budget_bytes[0] - reserve,

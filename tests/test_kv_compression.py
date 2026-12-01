@@ -56,7 +56,7 @@ def test_log_cache_uses_committed_tokens_and_all_layers(token_count):
     snapshot = cache_compression_snapshot(model_with(*caches), processed_tokens=999)
     assert snapshot["processed_tokens"] == token_count
     assert snapshot["dense_slots"] == token_count * 12
-    assert snapshot["retained_slots"] == sum(cache.total_slots * 6 for cache in caches)
+    assert snapshot["retained_slots"] == sum(cache.total_slots for cache in caches)
     assert snapshot["kv_compression_factor"] == snapshot["dense_slots"] / snapshot["retained_slots"]
     if token_count == 4:
         assert snapshot["kv_retention_ratio"] == 1

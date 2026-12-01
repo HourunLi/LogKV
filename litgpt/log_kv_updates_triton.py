@@ -4,6 +4,7 @@ Merge reads finish before survivor writes launch: an in-place cross-CTA merge
 would race with readers of the old slots. No atomics or host readbacks are used.
 """
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -294,13 +295,13 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, CUT_STATS, NS, NP, NV, NG
                      copy_live[:, None] & (d < copy_dim)[None, :])
 
 
-def shared_beta(block, cuts, mass_limit, cut_stats=None):
+def shared_beta(block, cuts, mass_limit, cut_stats=None, lengths=None):
     """Compact one contiguous private-ladder prefix, optionally consuming recorded cuts."""
     from litgpt.beta_log_kv import make_layout
     n, dk = block[0].shape
     dv = block[1].size(-1)
     indices = torch.arange(n, device=block[0].device)
-    layout = make_layout([n], indices.device)
+    layout = make_layout([n] if lengths is None else lengths, indices.device)
     replay = cuts is not None
     if cuts is None:
         cuts = torch.empty(len(layout), device=indices.device, dtype=torch.uint8)
@@ -596,16 +597,49 @@ def alpha_partition(k, v, pos, indices, exact):
 
 
 @triton.jit
-def _shared_tier(F, S, TAG, STEPS, BASE, NUM, CLUSTER, B: tl.constexpr, L: tl.constexpr,
+def _store_group32(C, S, row, d, value, D: tl.constexpr):
+    grouped = tl.reshape(value.to(tl.float32), (D // 32, 32))
+    scale = tl.div_rn(tl.max(tl.abs(grouped), 1), 127.)
+    units = tl.div_rn(grouped, tl.where(scale > 0, scale, 1.)[:, None])
+    lower = tl.floor(units)
+    part = units - lower
+    up = (part > .5) | ((part == .5) & ((lower.to(tl.int32) & 1) != 0))
+    codes = tl.minimum(tl.maximum(lower + up.to(tl.float32), -127.), 127.)
+    tl.store(C + row * D + d, tl.reshape(codes, (D,)).to(tl.int8))
+    tl.store(S + row * (D // 32) + tl.arange(0, D // 32), scale)
+
+
+@triton.jit
+def _shared_tier(F, S, SCALES, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
-                 BD: tl.constexpr, BANDS: tl.constexpr, REPLAY: tl.constexpr):
+                 BD: tl.constexpr, BANDS: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr):
+    program = tl.program_id(0)
+    lane = tl.load(GROUP + program).to(tl.int64)
+    BASE = lane * K * L * B
+    TAG += lane * CAP
+    begin = tl.load(OFFSETS + program)
+    end = tl.load(OFFSETS + program + 1)
     slot = tl.arange(0, WIDTH)
     phys = BASE + ((slot // B) * L + L - 1) * B + slot % B
     tag = tl.load(TAG + slot, slot < CAP, -1).to(tl.int32)
     w = tl.load(F[2] + phys, slot < CAP, 0).to(tl.float32)
     age = tl.load(F[3] + phys, slot < CAP, 0).to(tl.int64)
     d = tl.arange(0, BD)
-    for step in range(NUM):
+    if not REPLAY:
+        # Rebuild register-local links once per occupied group, without persistent metadata.
+        key = (tag.to(tl.int64) << 55) | (age << 16) | slot.to(tl.int64)
+        ordered = tl.sort(tl.where((slot < CAP) & (tag >= 0), key, 9223372036854710272 | slot.to(tl.int64)))
+        ids = (ordered & 65535).to(tl.int32)
+        right = tl.gather(ids, tl.minimum(slot + 1, WIDTH - 1), 0)
+        tag_order = tl.gather(tag, ids, 0)
+        same = (slot + 1 < WIDTH) & (tag_order >= 0) & (tag_order == tl.gather(tag, right, 0))
+        by_slot = tl.sort((ids.to(tl.int64) << 16) | tl.where(same, right, 65535).to(tl.int64))
+        links = (by_slot & 65535).to(tl.int32)
+    for i in range(begin, end):
+        step = tl.load(ORDER + i)
+        cluster = tl.load(CLUSTERS + step)
+        new_age = tl.load(S[3] + step).to(tl.int64)
+
         if REPLAY:
             left = tl.load(STEPS + step * 2)
             dest = tl.load(STEPS + step * 2 + 1)
@@ -613,19 +647,23 @@ def _shared_tier(F, S, TAG, STEPS, BASE, NUM, CLUSTER, B: tl.constexpr, L: tl.co
             dest = tl.min(tl.where((slot < CAP) & (tag < 0), slot, WIDTH), 0)
             left = -1
             if dest == WIDTH:
-                # Sort live slots by cluster and oldest original position. Physical slots stay fixed.
-                order_key = ((tag.to(tl.int64) << 55) | (age << 16) | slot.to(tl.int64))
-                ordered = tl.sort(tl.where(slot < CAP, order_key, 9223372036854775807), descending=False)
-                ids = (ordered & 65535).to(tl.int32)
-                ids = tl.where(slot < CAP, ids, 0)
-                right = tl.gather(ids, tl.minimum(slot + 1, WIDTH - 1), 0)
-                same = (slot + 1 < CAP) & (tl.gather(tag, ids, 0) == tl.gather(tag, right, 0))
-                mass = tl.gather(w, ids, 0) + tl.gather(w, right, 0)
-                smallest = tl.min(tl.where(same, mass, float("inf")), 0)
-                oldest = tl.min(tl.where(same & (mass == smallest), tl.gather(age, ids, 0),
-                                         9223372036854775807), 0)
-                left = tl.min(tl.where(same & (mass == smallest) & (tl.gather(age, ids, 0) == oldest), ids, WIDTH), 0)
-                dest = tl.sum(tl.where((ids == left) & same, right, 0), 0)
+                live = links < CAP
+                right = tl.minimum(links, WIDTH - 1)
+                mass = w + tl.gather(w, right, 0)
+                smallest = tl.min(tl.where(live, mass, float("inf")), 0)
+                oldest = tl.min(tl.where(live & (mass == smallest), age, 9223372036854775807), 0)
+                left = tl.min(tl.where(live & (mass == smallest) & (age == oldest), slot, WIDTH), 0)
+                dest = tl.sum(tl.where(slot == left, links, 0), 0)
+                successor = tl.sum(tl.where(slot == dest, links, 0), 0)
+                links = tl.where(slot == left, successor, links)
+            # Delayed Alpha evictions may precede existing entries in this cluster.
+            member = (slot < CAP) & (slot != dest) & (tag == cluster)
+            age_key = (age << 16) | slot.to(tl.int64)
+            insert_key = (new_age << 16) | dest.to(tl.int64)
+            pred = tl.max(tl.where(member & (age_key < insert_key), age_key, -1), 0)
+            succ = tl.min(tl.where(member & (age_key > insert_key), age_key, 9223372036854775807), 0)
+            links = tl.where((pred >= 0) & (slot == (pred & 65535)), dest, links)
+            links = tl.where(slot == dest, (succ & 65535).to(tl.int32), links)
             tl.store(STEPS + 2 * step, left)
             tl.store(STEPS + 2 * step + 1, dest)
         z = BASE + ((dest // B) * L + L - 1) * B + dest % B
@@ -639,12 +677,19 @@ def _shared_tier(F, S, TAG, STEPS, BASE, NUM, CLUSTER, B: tl.constexpr, L: tl.co
                 dim = DK if f == 0 else DV
                 x = tl.load(F[f] + a * dim + d, d < dim, 0).to(tl.float32)
                 y = tl.load(F[f] + z * dim + d, d < dim, 0).to(tl.float32)
+                if INT8:
+                    x *= tl.load(SCALES[f] + a * (dim // 32) + d // 32).to(tl.float32)
+                    y *= tl.load(SCALES[f] + z * (dim // 32) + d // 32).to(tl.float32)
                 if BANDS and f == 0:
                     band = tl.arange(0, 8)
                     ss = tl.sum(tl.reshape((x-y)*(x-y), (8, 16)), 1)
-                    m2 = tl.load(F[8] + a * 8 + band) + tl.load(F[8] + z * 8 + band)
+                    m2 = tl.load(F[8] + a * 8 + band).to(tl.float32) + tl.load(F[8] + z * 8 + band).to(tl.float32)
                     tl.store(F[8] + a * 8 + band, m2 + ss * tl.div_rn(wa * wz, tl.maximum(total, 1.0)))
-                tl.store(F[f] + a * dim + d, alpha*x + (1.-alpha)*y, d < dim)
+                combined = alpha*x + (1.-alpha)*y
+                if INT8:
+                    _store_group32(F[f], SCALES[f], a, d, combined, dim)
+                else:
+                    tl.store(F[f] + a * dim + d, combined, d < dim)
             tl.store(F[2] + a, total)
             for f in tl.static_range(3, 8):
                 x, y = tl.load(F[f] + a), tl.load(F[f] + z)
@@ -663,35 +708,52 @@ def _shared_tier(F, S, TAG, STEPS, BASE, NUM, CLUSTER, B: tl.constexpr, L: tl.co
         for f in tl.static_range(8):
             dim = DK if f == 0 else DV if f == 1 else 1
             val = tl.load(S[f] + step * dim + d, d < dim, 0)
-            tl.store(F[f] + z * dim + d, val, d < dim)
+            if INT8 and f < 2:
+                _store_group32(F[f], SCALES[f], z, d, val, dim)
+            else:
+                tl.store(F[f] + z * dim + d, val, d < dim)
         if BANDS:
             band = tl.arange(0, 8)
             tl.store(F[8] + z * 8 + band, tl.load(S[8] + step * 8 + band))
-        tag = tl.where(slot == dest, CLUSTER, tag)
-        age = tl.where(slot == dest, tl.load(S[3] + step), age)
+        tag = tl.where(slot == dest, cluster.to(tl.int32), tag)
+        age = tl.where(slot == dest, new_age, age)
         w = tl.where(slot == dest, tl.load(S[2] + step), w)
         tl.debug_barrier()
     tl.store(TAG + slot, tag, slot < CAP)
 
 
-def shared_tier(cache, lane, block, steps=None):
-    b, g, c = lane
+def shared_tier_batch(cache, jobs):
+    """One program per (batch, KV group); stable order preserves the serial insertion plan."""
+    from litgpt.log_kv_cache import _upload
     fields = cache._semantic_flat_level_fields()
     columns = (*_FIELDS, 13) if cache.kvar_bands else _FIELDS
-    replay = steps is not None
-    if not replay:
-        steps = torch.empty((len(block[0]), 2), device=block[0].device, dtype=torch.int32)
-    elif steps.shape != (len(block[0]), 2) or steps.dtype != torch.int32 or steps.device != block[0].device:
+    payload = tuple(torch.cat([block[i] for _, _, block, _, _ in jobs]).contiguous() for i in columns)
+    sizes = [len(block[0]) for _, _, block, _, _ in jobs]
+    replay = jobs[0][-1]
+    parts = [steps for _, _, _, steps, _ in jobs]
+    device = payload[0].device
+    if any(x.shape != (n, 2) or x.dtype != torch.int32 or x.device != device for x, n in zip(parts, sizes)):
         raise ValueError("recorded shared tier steps do not match the insertion layout")
+    steps = torch.cat(parts) if replay else torch.empty((sum(sizes), 2), dtype=torch.int32, device=device)
+    lanes = np.concatenate([np.repeat(np.asarray(lane), counts, axis=0) for lane, counts, _, _, _ in jobs])
+    groups = lanes[:, 0] * cache.n_groups + lanes[:, 1]
+    unique, counts = np.unique(groups, return_counts=True)
+    offsets = np.r_[0, counts.cumsum()]
+    order = np.argsort(groups, kind="stable")
+    meta = _upload(np.concatenate((unique, offsets, order, lanes[:, 2])).astype(np.int32), device)
+    group, offsets, order, clusters = meta.split([len(unique), len(offsets), len(order), len(order)])
     cap = cache.K_max * cache.B
     if cap >= 65536 or cache.K_max > 128 or cache.max_seq_length >= 1 << 39:
         raise ValueError("shared tier sort key exceeds its cluster, position or slot field")
-    _shared_tier[(1,)](tuple(fields[i] for i in columns), tuple(block[i].contiguous() for i in columns),
-                        cache.tier_cluster[b, g], steps, cache._semantic_lane_base(b, g, 0), len(block[0]), c,
-                        cache.B, cache.L_alloc, cap, triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
-                        triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), cache.kvar_bands, replay,
-                        num_warps=8, enable_fp_fusion=False)
-    return steps
+    scales = (cache.level_k_scale, cache.level_v_scale) if cache.real_int8 else (fields[2], fields[2])
+    _shared_tier[(len(unique),)](tuple(fields[i] for i in columns), payload, scales, cache.tier_cluster, steps,
+                                 group, offsets, order, clusters, cache.K_max, cache.B, cache.L_alloc, cap,
+                                 triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
+                                 triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), cache.kvar_bands, replay, cache.real_int8,
+                                 num_warps=8, enable_fp_fusion=False)
+    if not replay:
+        for dest, source in zip(parts, steps.split(sizes)):
+            dest.copy_(source)
 
 
 @triton.jit

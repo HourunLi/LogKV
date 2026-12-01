@@ -1109,14 +1109,37 @@ def main(
     else:
         fabric.print(f"[Rank {fabric.global_rank}] Training data: StreamingDataset (single source)")
     fabric.barrier()
-    dataloader = StreamingDataLoader(
-        train_dataset,
-        batch_size=micro_batch_size,
-        pin_memory=True,
-        num_workers=num_workers,
-        drop_last=True,
-    )
-    dataloader = fabric.setup_dataloaders(dataloader)
+    loaded_global_step = state.get("global_step", 0) or 0
+    if isinstance(loaded_global_step, torch.Tensor):
+        loaded_global_step = loaded_global_step.item()
+    global_step = int(loaded_global_step)
+    subset_digest = None
+    subset_slots = None
+    if log_kv_surprisal_precomputed:
+        root = Path(log_kv_surprisal_precomputed)
+        settings = json.loads((root / "settings.json").read_text())
+        subset_digest = settings.pop("block_ids_sha256", None)
+        if settings != surprisal_settings(_yaml):
+            raise ValueError("precomputed cache, calibration or insertion settings differ from the CPT YAML")
+    if subset_digest is not None:
+        from torch.utils.data import DataLoader, Subset
+
+        block_ids = np.load(root / "block_ids.npy", allow_pickle=False)
+        if block_hash(block_ids) != subset_digest:
+            raise ValueError("precomputed block selection differs from its settings manifest")
+        subset_slots = {int(block): slot for slot, block in enumerate(block_ids)}
+        if block_ids.ndim != 1 or len(subset_slots) != len(block_ids) or len(block_ids) < max_steps * global_batch_size:
+            raise ValueError("precomputed subset must cover every CPT sample with a distinct block")
+        # Resume at the next optimizer step. The manifest order already is a seeded shuffle.
+        remaining = block_ids[global_step * global_batch_size:max_steps * global_batch_size]
+        local_ids = remaining[fabric.global_rank::fabric.world_size].tolist()
+        dataloader = DataLoader(Subset(train_dataset, local_ids), batch_size=micro_batch_size,
+                                pin_memory=True, num_workers=num_workers, drop_last=True)
+        dataloader = fabric.setup_dataloaders(dataloader, use_distributed_sampler=False)
+    else:
+        dataloader = StreamingDataLoader(train_dataset, batch_size=micro_batch_size, pin_memory=True,
+                                         num_workers=num_workers, drop_last=True)
+        dataloader = fabric.setup_dataloaders(dataloader)
 
     def _save_training_checkpoint(
         checkpoint_dir_path: str | os.PathLike,
@@ -1184,10 +1207,6 @@ def main(
     fabric.print("Starting Continue Pretraining...")
     model.train()
 
-    loaded_global_step = state.get("global_step", 0) or 0
-    if isinstance(loaded_global_step, torch.Tensor):
-        loaded_global_step = loaded_global_step.item()
-    global_step = int(loaded_global_step)
     if log_kv_dense_mode:
         model.disable_log_kv_training()
         fabric.print("Dense CPT ENABLED: full causal attention; no LogKV compression or training KV cache.")
@@ -1351,13 +1370,12 @@ def main(
             Tokenizer(tok_dir), tuple(synthetic_kinds.split(",")) if synthetic_kinds else KINDS)
 
     if log_kv_surprisal_precomputed:
-        root = Path(log_kv_surprisal_precomputed)
-        if json.loads((root / "settings.json").read_text()) != surprisal_settings(_yaml):
-            raise ValueError("precomputed cache, calibration or insertion settings differ from the CPT YAML")
         bits = np.load(root / "bits.npy", mmap_mode="r", allow_pickle=False)
         hashes = np.load(root / "hashes.npy", mmap_mode="r", allow_pickle=False)
         if bits.dtype != np.float16 or bits.shape[1:] != (context_length + 1,) or hashes.shape != bits.shape[:1]:
             raise ValueError("invalid precomputed block bits or hash table")
+        if subset_slots is not None and len(bits) != len(subset_slots):
+            raise ValueError("surprisal rows do not match block_ids.npy")
         stream = model.log_kv_surprisal_stream
 
     while global_step < max_steps and not training_finished:
@@ -1379,9 +1397,10 @@ def main(
                     train_data = indexed_insertion(train_data, indices.tolist(), synthetic_kit, synthetic_retrieval_prob,
                                                   data_shuffle_seed, synthetic_facts, synthetic_questions)
                     for row, (index, ids) in enumerate(zip(indices.tolist(), train_data.cpu().numpy())):
-                        if block_hash(ids) != hashes[index].decode():
+                        slot = subset_slots[index] if subset_slots is not None else index
+                        if block_hash(ids) != hashes[slot].decode():
                             raise ValueError(f"precomputed token hash mismatch for block {index}")
-                        stream.add(row, 0, bits[index, :-1], ids[:-1])
+                        stream.add(row, 0, bits[slot, :-1], ids[:-1])
                 elif synthetic_kit is not None:
                     train_data = _with_synthetic_facts(train_data, synthetic_kit, synthetic_retrieval_prob,
                                                        [data_shuffle_seed, fabric.global_rank, data_epoch,

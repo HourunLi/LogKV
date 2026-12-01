@@ -173,3 +173,9 @@ XLSX 导出依赖 pandas 和可用的 Excel writer；导出失败会告警，不
 
 这些小检查用于核对计数与汇总，不替代 GPU 上的真实速度验证。外部对照的选择与成本边界见
 [Baseline 选型记录](baselines.md)。
+
+Phase 3 的 `cache_budget.kv_storage=int8_group32` 表示阶梯与精确池使用实体 int8。
+`target_persistent_bytes_per_layer` 沿用对应模拟配置的逻辑预算；
+`ladder_and_pool_bytes_per_layer` 按各层实际分配的阶梯、共享槽标签、精确池及其偏移张量计数。
+`persistent_cache_bytes` 还覆盖近期窗口等已注册缓存，跨层按底层存储去重并排除共用的 RoPE 表。
+运行期间的临时分配由 CUDA 峰值体现。

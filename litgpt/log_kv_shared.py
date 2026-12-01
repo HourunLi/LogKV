@@ -1,7 +1,9 @@
 """Private Beta ladders and a fixed-capacity top tier shared by the clusters of each KV group."""
+import numpy as np
 import torch
 
 from litgpt.beta_log_kv import merge_blocks
+from litgpt.log_kv_int8 import ladder_rows, store_rows
 
 
 def _cat(a, b):
@@ -33,13 +35,6 @@ def _tier_plan(tags, weights, ages, cluster, new_weights, new_ages):
 
 
 def _tier(cache, lane, rows, plans, replay):
-    from litgpt.log_kv_cache import _triton_updates, _fused_on
-    fused = _triton_updates() if _fused_on(rows[0]) else None
-    if fused is not None:
-        steps = fused.shared_tier(cache, lane, rows, None if replay is None else next(replay))
-        if replay is None:
-            plans.append(steps)
-        return
     b, g, c = lane
     fields = cache._semantic_flat_level_fields()
     device = rows[0].device
@@ -65,19 +60,15 @@ def _tier(cache, lane, rows, plans, replay):
         if i > start:
             slots = [slot for _, slot in steps[start:i]]
             dst = torch.tensor([physical(s) for s in slots], device=device)
-            for f, x in zip(fields, rows):
-                if f is not None:
-                    f[dst] = x[start:i].to(f.dtype)
+            store_rows(cache, fields, dst, _take(rows, slice(start, i)))
             cache.tier_cluster[b, g, slots] = c
         if i < len(steps):
             left, slot = steps[i]
             a, z = physical(left), physical(slot)
-            pair = _take(fields, [a, z])
+            pair = ladder_rows(cache, fields, [a, z])
             merged = cache._semantic_merge_block_pairs(pair)
-            for field, combined, source in zip(fields, merged, rows):
-                if field is not None:
-                    field[a] = combined[0]
-                    field[z] = source[i]
+            store_rows(cache, fields, torch.tensor([a], device=device), merged)
+            store_rows(cache, fields, torch.tensor([z], device=device), _take(rows, slice(i, i+1)))
             cache.tier_cluster[b, g, slot] = c
         start = i + 1
 
@@ -97,44 +88,80 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     from litgpt.log_kv_cache import _fused_on, _triton_updates
     fused = _triton_updates() if _fused_on(block[0]) else None
     fields = cache._semantic_flat_level_fields()
-    offset = 0
-    for lane, count in zip(lanes, counts):
-        stage = _take(block, slice(offset, offset + count))
-        offset += count
-        base = cache._semantic_lane_base(*lane)
-        for ell in range(cache.L_alloc - 1):
-            if not len(stage[0]):
-                break
-            filled = cache._semantic_level_count(*lane, ell)
-            first = base + ell * cache.B
-            if filled + len(stage[0]) <= cache.B:
-                for field, value in zip(fields, stage):
-                    if field is not None:
-                        field[first + filled:first + filled + len(value)].copy_(value)
-                cache._set_semantic_level_count(*lane, ell, filled + len(stage[0]))
-                break
-            pool = _cat(_take(fields, slice(first, first + filled)), stage)
-            overflow = len(pool[0]) - cache.B
-            if ell == cache.L_alloc - 2:
-                _tier(cache, lane, _take(pool, slice(0, overflow)), decisions, replay)
-                keep, stage = _take(pool, slice(overflow, None)), _take(pool, slice(0, 0))
+    from litgpt.log_kv_cache import _upload
+
+    stage = block
+    active = np.flatnonzero(counts)
+    lengths = np.asarray(counts, dtype=np.int64)[active]
+    bases = np.asarray([cache._semantic_lane_base(*lane) for lane in lanes], dtype=np.int64)
+    for ell in range(cache.L_alloc - 1):
+        if not len(active):
+            break
+        top = ell == cache.L_alloc - 2
+        first = bases[active] + ell * cache.B
+        filled = np.array([cache._semantic_level_count(*lanes[i], ell) for i in active])
+        excess = np.maximum(0, filled + lengths - cache.B)
+        carry = excess if top else 2 * ((excess + 1) // 2)
+        # Only overflowing lanes need old storage. Other lanes append straight to the tail.
+        old = np.where(excess > 0, filled, 0)
+        pool_len = lengths + old
+        start = np.cumsum(pool_len) - pool_len
+        kept = pool_len - carry
+        dst = first + filled - old
+        def spans(lo, size):
+            return np.stack((lo, lo + size), axis=1)
+        stored, take, survive, write, clear = cache._semantic_index_tensors(
+            stage[0].device, spans(first, old), spans(start, carry), spans(start + carry, kept),
+            spans(dst, kept), spans(dst + kept, np.maximum(0, first + filled - dst - kept)))
+        if stored.numel():
+            # Address the concatenation [all old rows | all new rows] in lane order.
+            owner = np.repeat(np.arange(len(active)), pool_len)
+            within = np.arange(pool_len.sum()) - start[owner]
+            order = np.where(within < old[owner], (np.cumsum(old)-old)[owner] + within,
+                             stored.numel() + (np.cumsum(lengths)-lengths)[owner] + within - old[owner])
+            pool = _take(_cat(ladder_rows(cache, fields, stored), stage), _upload(order, stage[0].device))
+        else:
+            pool = stage
+        store_rows(cache, fields, write, _take(pool, survive))
+        if clear.numel():
+            for target in fields:
+                if target is not None:
+                    target.index_fill_(0, clear, 0)
+        cache._set_semantic_level_counts(lanes, active, ell, filled + lengths - carry)
+        if not take.numel():
+            break
+        compact = _take(pool, take)
+        over = carry > 0
+        active, lengths = active[over], carry[over]
+        if top:
+            tier_lanes = [lanes[i] for i in active]
+            if fused is None:
+                offset = 0
+                for lane, size in zip(tier_lanes, lengths):
+                    _tier(cache, lane, _take(compact, slice(offset, offset + size)), decisions, replay)
+                    offset += size
             else:
-                pairs = 2 * ((overflow + 1) // 2)
-                inputs = _take(pool, slice(0, pairs))
-                cuts = None if replay is None else next(replay)
-                mass_limit = 2 ** (ell + 2)
-                stats = getattr(cache, "beta_cut_stats", None)
-                stage, cuts = (fused.shared_beta(inputs, cuts, mass_limit, stats) if fused else
-                               merge_blocks(inputs, [pairs], cuts=cuts, mass_limit=mass_limit, cut_stats=stats))
-                if replay is None:
-                    decisions.append(cuts)
-                keep = _take(pool, slice(pairs, None))
-            for field, value in zip(fields, keep):
-                if field is not None:
-                    field[first:first + len(value)].copy_(value)
-                    if len(value) < filled:
-                        field[first + len(value):first + filled].zero_()
-            cache._set_semantic_level_count(*lane, ell, len(keep[0]))
+                steps = None if replay is None else next(replay)
+                pending = getattr(cache, "_shared_tier_queue", None)
+                if steps is None:
+                    steps = torch.empty((len(compact[0]), 2), dtype=torch.int32, device=take.device)
+                    decisions.append(steps)
+                job = (tier_lanes, lengths, compact, steps, replay is not None)
+                if pending is None:
+                    fused.shared_tier_batch(cache, [job])
+                else:
+                    pending.append(job)
+            break
+        cuts = None if replay is None else next(replay)
+        stats = getattr(cache, "beta_cut_stats", None)
+        limit = 2 ** (ell + 2)
+        if fused is None:
+            stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats)
+        else:
+            stage, cuts = fused.shared_beta(compact, cuts, limit, stats, lengths)
+        if replay is None:
+            decisions.append(cuts)
+        lengths = lengths // 2
     if record:
         refs = [cache._active_updates.save(x, owned=True) if torch.is_tensor(x) else x for x in decisions]
         cache._update_actions.append(("shared", (tuple(lanes), tuple(counts), refs), saved))

@@ -176,6 +176,7 @@ echo "✅ 成功提取模型保存路径: ${SAVE_DIR}"
 # 让评测与训练使用相同的 dense 或 logKV 模式。
 # ==============================================================================
 read -r LOG_KV_B LOG_KV_RECENT LOG_KV_PREFILL LOG_KV_SECOND_ORDER_SCALE LOG_KV_DENSE_MODE LOG_KV_SEMANTIC LOG_KV_CLUSTER_K_MAX LOG_KV_CLUSTER_LAMBDA_REL LOG_KV_SEG_ETA LOG_KV_SEG_G0 LOG_KV_SEG_GAP_MAX LOG_KV_SEG_BLOCK_LEVEL LOG_KV_SEG_FORGET LOG_KV_SEMANTIC_S_H_PATH LOG_KV_SEMANTIC_FLUSH_GRANULARITY LOG_KV_SEMANTIC_CLUSTER_CHUNK_SIZE LOG_KV_SEMANTIC_CAPACITY_BETA LOG_KV_SEMANTIC_CAPACITY_HARD_CAP_MULT LOG_KV_SEMANTIC_LEGACY_ROUTE LOG_KV_SEMANTIC_UNIFIED_ROUTE LOG_KV_SEMANTIC_MERGE_PASSES LOG_KV_SEMANTIC_ANCHOR_MODE LOG_KV_SEMANTIC_PACK_BACKEND LOG_KV_SEMANTIC_CENTROID_BACKEND LOG_KV_SEMANTIC_REPLAY_UPDATES LOG_KV_ALPHA_EXACT_TOKENS LOG_KV_ALPHA_SPAN_MAX_TOKENS LOG_KV_BETA_NOVELTY LOG_KV_BETA_ADAPTIVE_MERGE LOG_KV_GAMMA_LEVEL0_REINSERT LOG_KV_GAMMA_TOP_MERGE LOG_KV_GAMMA_LEVEL_SLACK LOG_KV_GAMMA_CUE_TOKENS LOG_KV_GAMMA_LITERALS LOG_KV_GAMMA_CUE_GUARD LOG_KV_GAMMA_QUERY_CUE LOG_KV_RETENTION_HEADS LOG_KV_V2_MODE LOG_KV_V2_B LOG_KV_BITS LOG_KV_SINK LOG_KV_SHARED LOG_KV_CAP LOG_KV_BANDS LOG_KV_LAMBDA LOG_KV_GROUPS LOG_KV_SURPRISAL ENABLE_TENSORBOARD TRAIN_L_ALLOC TRAIN_PERSISTENT TRAIN_S SAVE_CKPT MAX_STEPS NUM_EPOCHS TOKENIZER_CANDIDATES <<< "$(python - "${CONFIG_FILE}" <<'EOF'
+import json
 import math
 import os
 import sys
@@ -228,12 +229,18 @@ def semantic_budget(k_max, b_prime, n):
     k_max = max(int(k_max), 1)
     b_prime = max(int(b_prime), 1)
     l_alloc = max(2, math.ceil(math.log2(n / max(k_max * b_prime, 1) + 1.0)) + 2)
-    if cfg.get("log_kv_budget_mode") == "direct":
+    if cfg.get("log_kv_budget_mode") in ("direct", "direct_int8"):
         b_prime = int(cfg["log_kv_B_prime"])
         l_alloc = max(1, math.ceil(math.log2(n / (k_max * b_prime) + 1)))
         if cfg.get("log_kv_shared_tier"):
-            # Per-layer quotas can alter levels; the bound uses zero guaranteed exact occupancy.
-            archived = n - int(cfg.get("log_kv_recent_size", 0))
+            exact = int(cfg.get("log_kv_alpha_exact_tokens", 0))
+            quotas = cfg.get("log_kv_group_budgets_path")
+            if quotas:
+                if not os.path.isfile(quotas):
+                    return ("pending-quota",) * 3
+                with open(quotas, encoding="utf-8") as f:
+                    exact = min(min(layer) for layer in json.load(f))
+            archived = n - int(cfg.get("log_kv_recent_size", 0)) - exact
             private = 1
             while private < 6 and k_max * b_prime * (2**private - 1 + 2**(private - 1)) < archived:
                 private += 1
@@ -450,8 +457,8 @@ fi
 
 EVAL_LOG_KV_ARGS="${LOG_KV_ARGS}"
 V2_EVAL_ARGS=()
-if [ "${LOG_KV_V2_MODE}" = direct ]; then
-    V2_EVAL_ARGS=(--log_kv_budget_mode direct --log_kv_B_prime "${LOG_KV_V2_B}"
+if [[ "${LOG_KV_V2_MODE}" == direct || "${LOG_KV_V2_MODE}" == direct_int8 ]]; then
+    V2_EVAL_ARGS=(--log_kv_budget_mode "${LOG_KV_V2_MODE}" --log_kv_B_prime "${LOG_KV_V2_B}"
         --log_kv_storage_bits "${LOG_KV_BITS}" --log_kv_sink_tokens "${LOG_KV_SINK}"
         --log_kv_shared_tier "${LOG_KV_SHARED}" --log_kv_private_cap "${LOG_KV_CAP}"
         --log_kv_kvar_bands "${LOG_KV_BANDS}")
@@ -490,7 +497,7 @@ if [ "${LOG_KV_DENSE_MODE}" = "true" ]; then
     echo "🧩 dense train/eval: 普通因果注意力，评测使用完整 KV"
 else
     echo "🧩 logKV train config: B=${LOG_KV_B}, recent_size=${LOG_KV_RECENT}, prefill_block=${LOG_KV_PREFILL}, second_order_scale=${LOG_KV_SECOND_ORDER_SCALE}, semantic=${LOG_KV_SEMANTIC} (K=${LOG_KV_CLUSTER_K_MAX}, g_max=${LOG_KV_SEG_GAP_MAX}, l_block=${LOG_KV_SEG_BLOCK_LEVEL}, flush=${LOG_KV_SEMANTIC_FLUSH_GRANULARITY}, tree_chunk=${LOG_KV_SEMANTIC_CLUSTER_CHUNK_SIZE}, capacity_beta=${LOG_KV_SEMANTIC_CAPACITY_BETA}, hard_cap_mult=${LOG_KV_SEMANTIC_CAPACITY_HARD_CAP_MULT}, legacy_route=${LOG_KV_SEMANTIC_LEGACY_ROUTE}, anchors=${LOG_KV_SEMANTIC_ANCHOR_MODE}, pack=${LOG_KV_SEMANTIC_PACK_BACKEND}, centroid=${LOG_KV_SEMANTIC_CENTROID_BACKEND}, replay_updates=${LOG_KV_SEMANTIC_REPLAY_UPDATES})"
-    echo "🧮 semantic budget: K=${LOG_KV_CLUSTER_K_MAX},B=${LOG_KV_B} -> L_alloc=${TRAIN_L_ALLOC}, persistent_entries=${TRAIN_PERSISTENT}, readout_S=${TRAIN_S}"
+    echo "🧮 semantic budget: K=${LOG_KV_CLUSTER_K_MAX},B=${LOG_KV_B},B_prime=${LOG_KV_V2_B} -> max_layer_L_alloc=${TRAIN_L_ALLOC}, persistent_entries=${TRAIN_PERSISTENT}, readout_S=${TRAIN_S}"
 fi
 if [ -n "${DIAG_ARGS}" ]; then
     echo "🧪 extra eval args: ${DIAG_ARGS}"

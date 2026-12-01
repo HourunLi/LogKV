@@ -186,3 +186,48 @@ def test_shared_beta_mass_constraint_variance_and_replay(device):
             if first is not None:
                 torch.testing.assert_close(first, second)
                 torch.testing.assert_close(second, third, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_batched_tier_matches_ordered_reference_and_replay():
+    from litgpt.log_kv_cache import LogStructuredKVCache
+    from litgpt.log_kv_shared import _tier
+    from litgpt.log_kv_updates_triton import shared_tier_batch
+
+    def cache():
+        shape = (1, 2, 32, 32)
+        return LogStructuredKVCache(shape, shape, B=128, B_prime=2, recent_size=16, semantic_flush_granularity=16,
+                                    semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+                                    device="cuda", dtype=torch.float32, cos_cache=torch.ones(32, 32, device="cuda"),
+                                    sin_cache=torch.zeros(32, 32, device="cuda"), rope_n_elem=32,
+                                    allocate_second_order=False, alpha_exact_tokens=8, alpha_span_max_tokens=2,
+                                    beta_adaptive_merge=True, gamma_level0_reinsert=True, gamma_level_slack=0,
+                                    storage_bits=8, budget_mode="direct", shared_tier=True)
+
+    ref, batched, replay = cache(), cache(), cache()
+    jobs = []
+    # Fill both groups, then force mass/age ties and insert out of age order.
+    for clusters, sizes, ages in [
+        ([(0, 0, 1), (0, 1, 0), (0, 0, 0)], [3, 4, 2], [8, 6, 4, 3, 1, 7, 5, 9, 2]),
+        ([(0, 1, 1), (0, 0, 1)], [4, 4], [2, 6, 4, 8, 3, 7, 5, 1]),
+    ]:
+        block = list(entry_block(ages, [1.] * len(ages), "cuda"))
+        block[0], block[1] = (x.repeat(1, 4) for x in block[:2])
+        block[8] = block[9] = block[10] = torch.tensor(ages, device="cuda")
+        decisions = []
+        offset = 0
+        for lane, n in zip(clusters, sizes):
+            _tier(ref, lane, tuple(x[offset:offset+n] if x is not None else None for x in block), decisions, None)
+            offset += n
+        expected = torch.tensor([step for part in decisions for step in part], device="cuda", dtype=torch.int32)
+        steps = torch.empty_like(expected)
+        jobs.append((clusters, sizes, block, steps, expected))
+    shared_tier_batch(batched, [(*job[:4], False) for job in jobs])
+    for _, _, _, steps, expected in jobs:
+        torch.testing.assert_close(steps, expected)
+    shared_tier_batch(replay, [(*job[:4], True) for job in jobs])
+    for candidate in (batched, replay):
+        torch.testing.assert_close(candidate.tier_cluster, ref.tier_cluster)
+        for x, y in zip(candidate._semantic_flat_level_fields(), ref._semantic_flat_level_fields()):
+            if x is not None:
+                torch.testing.assert_close(x, y)

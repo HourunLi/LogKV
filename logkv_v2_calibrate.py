@@ -126,10 +126,10 @@ def main():
                 hs = slice(g * heads, (g + 1) * heads)
                 queries = q[0, hs, -tail:]
                 if probe:
-                    logits = queries.float() @ k[0, g].float().T
-                    pos = torch.arange(tail, device=k.device)
+                    logits = queries[:, :-1].float() @ k[0, g].float().T
+                    pos = torch.arange(tail - 1, device=k.device)
                     logits.masked_fill_(torch.arange(n, device=k.device) > (n - tail + pos[:, None]), -torch.inf)
-                    accum[layer, hs] += (logits.argmax(-1) == source + pos).sum(-1).cpu().numpy()
+                    accum[layer, hs] += (logits.argmax(-1) == source + pos + 1).sum(-1).cpu().numpy()
                 else:
                     accum[layer] += fit_group(raw[0, g], k[0, g], queries, args.width, args.clusters, scale)
 
@@ -141,7 +141,7 @@ def main():
         (args.output / "manifest.json").write_text(json.dumps(meta) + "\n")
         return
     if probe:
-        result = (accum.reshape(cfg.n_layer, cfg.n_query_groups, heads).max(-1) / (50 * tail))
+        result = (accum.reshape(cfg.n_layer, cfg.n_query_groups, heads).max(-1) / (50 * (tail - 1)))
     else:
         write_lambda(args.output, accum)
         return

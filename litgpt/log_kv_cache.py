@@ -976,7 +976,7 @@ class LogStructuredKVCache(nn.Module):
         self.kvar_bands = kvar_bands
         self.kvar_lambda = float(calibration(kvar_lambda_path)) if kvar_lambda_path else 0.0
         self.group_budgets = calibration(group_budgets_path) if group_budgets_path else None
-        if shared_tier and (budget_mode != "direct" or not gamma_level0_reinsert or semantic_unified_route
+        if shared_tier and (budget_mode not in ("direct", "direct_int8") or not gamma_level0_reinsert or semantic_unified_route
                             or not beta_adaptive_merge or private_cap != 64 or semantic_anchor_mode != "post_rope_mean"):
             raise ValueError("shared tier requires the direct, post-RoPE attach ladder with adaptive Beta and cap 64")
         if kvar_bands or kvar_lambda_path:
@@ -987,6 +987,12 @@ class LogStructuredKVCache(nn.Module):
                     or any(type(v) != int or v < sink_tokens + alpha_span_max_tokens for v in self.group_budgets)
                     or sum(self.group_budgets) != n_groups * alpha_exact_tokens or gamma_query_pool_tokens or retention_head):
                 raise ValueError("invalid group quotas or unsupported exact pool mode")
+        self.real_int8 = budget_mode == "direct_int8"
+        if self.real_int8:
+            if not (shared_tier and self.group_budgets and kvar_bands == 8 and v_dim == k_dim == 128):
+                raise ValueError("direct_int8 requires the calibrated 128-dimensional v2 group cache")
+            if max_seq_length * (B_prime + 1) >= 2**31:
+                raise ValueError("int32 arrival order could overflow during level-0 reinsertion")
         self.storage_bits = storage_bits
         self.sink_tokens = sink_tokens
         if storage_bits not in (0, 8) or (storage_bits and (k_dim % 32 or v_dim % 32)):
@@ -994,7 +1000,7 @@ class LogStructuredKVCache(nn.Module):
         if sink_tokens and (sink_tokens < 0 or sink_tokens + self.alpha_span_max_tokens > self.alpha_exact_tokens
                             or self.gamma_query_pool_tokens):
             raise ValueError("sink tokens need room for the pinned prefix and an unfinished Alpha span")
-        if budget_mode == "direct":
+        if budget_mode in ("direct", "direct_int8"):
             if not self.semantic_clusters or B_prime < 2 or slack or storage_bits != 8:
                 raise ValueError("direct budget requires a semantic int8 ladder, explicit width and zero slack")
             # All K candidates share the same classic K=12 reference at this length.
@@ -1054,7 +1060,7 @@ class LogStructuredKVCache(nn.Module):
                                                            dtype=torch.int16, device=device), persistent=False)
         if self.kvar_bands:
             shape = (batch_size, n_groups, self.K_max, self.L_alloc, B, self.kvar_bands)
-            self.register_buffer("level_kvar", torch.zeros(shape, device=device, dtype=torch.float32), persistent=False)
+            self.register_buffer("level_kvar", torch.zeros(shape, device=device, dtype=torch.bfloat16 if self.real_int8 else torch.float32), persistent=False)
         self.recent_capacity = self.recent_size * 2 if self.semantic_clusters else self.recent_size
 
         # Total tokens ever committed (scalar bookkeeping only — replaces the
@@ -1090,8 +1096,15 @@ class LogStructuredKVCache(nn.Module):
         if self.alpha_exact_tokens:
             P = max(self.group_budgets) if self.group_budgets else self.alpha_exact_tokens
             pos_shape = (batch_size, n_groups, P) if self.group_budgets else (batch_size, P)
-            self.register_buffer("alpha_k_raw", torch.zeros(batch_size, n_groups, P, k_dim, device=device, dtype=dtype), persistent=False)
-            self.register_buffer("alpha_v", torch.zeros(batch_size, n_groups, P, v_dim, device=device, dtype=dtype), persistent=False)
+            if self.real_int8:
+                self.exact_offsets = tuple(np.r_[0, np.cumsum(self.group_budgets)].tolist())
+                self.register_buffer("pool_offsets", torch.tensor(self.exact_offsets, dtype=torch.int32, device=device),
+                                     persistent=False)
+                pos_shape = (batch_size, self.exact_offsets[-1])
+            kv_shape = pos_shape if self.real_int8 else (batch_size, n_groups, P)
+            kv_dtype = torch.int8 if self.real_int8 else dtype
+            self.register_buffer("alpha_k_raw", torch.zeros(*kv_shape, k_dim, device=device, dtype=kv_dtype), persistent=False)
+            self.register_buffer("alpha_v", torch.zeros(*kv_shape, v_dim, device=device, dtype=kv_dtype), persistent=False)
             self.register_buffer("alpha_pos", torch.zeros(pos_shape, device=device, dtype=torch.int64), persistent=False)
             self.register_buffer("alpha_valid", torch.zeros(pos_shape, device=device, dtype=torch.bool), persistent=False)
             self._alpha_spans = [[] for _ in range(batch_size * (n_groups if self.group_budgets else 1))]
@@ -1107,12 +1120,12 @@ class LogStructuredKVCache(nn.Module):
         # Stage 1 storage contract that later semantic routing will populate.
         self.register_buffer(
             "level_k",
-            torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, k_dim, device=device, dtype=dtype),
+            torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, k_dim, device=device, dtype=torch.int8 if self.real_int8 else dtype),
             persistent=False,
         )
         self.register_buffer(
             "level_v",
-            torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, v_dim, device=device, dtype=dtype),
+            torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, v_dim, device=device, dtype=torch.int8 if self.real_int8 else dtype),
             persistent=False,
         )
         self.register_buffer(
@@ -1122,9 +1135,14 @@ class LogStructuredKVCache(nn.Module):
         )
         self.register_buffer(
             "level_imp",
-            torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, device=device, dtype=torch.float32),
+            None if self.real_int8 else torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, device=device, dtype=torch.float32),
             persistent=False,
         )
+        if self.real_int8:
+            for name in ("level_k", "level_v", "alpha_k_raw", "alpha_v"):
+                codes = getattr(self, name)
+                self.register_buffer(name + "_scale", torch.zeros(*codes.shape[:-1], codes.size(-1) // 32,
+                                     dtype=torch.bfloat16, device=device), persistent=False)
         # Rank-1 key covariance:
         #   Sigma_s ~= sigma2_s * sigma_u_s sigma_u_s^T
         self.register_buffer(
@@ -1201,15 +1219,16 @@ class LogStructuredKVCache(nn.Module):
                 [True] * n_groups for _ in range(batch_size)
             ]
         if self.semantic_clusters:
-            i64max = torch.iinfo(torch.int64).max
+            index_dtype = torch.int32 if self.real_int8 else torch.int64
+            index_max = torch.iinfo(index_dtype).max
             self.register_buffer(
                 "level_p_lo",
-                torch.full((batch_size, n_groups, self.K_max, self.L_alloc, B), i64max, dtype=torch.int64, device=device),
+                torch.full((batch_size, n_groups, self.K_max, self.L_alloc, B), index_max, dtype=index_dtype, device=device),
                 persistent=False,
             )
             self.register_buffer(
                 "level_p_hi",
-                torch.full((batch_size, n_groups, self.K_max, self.L_alloc, B), -1, dtype=torch.int64, device=device),
+                torch.full((batch_size, n_groups, self.K_max, self.L_alloc, B), -1, dtype=index_dtype, device=device),
                 persistent=False,
             )
             self.register_buffer(
@@ -1219,7 +1238,7 @@ class LogStructuredKVCache(nn.Module):
             )
             self.register_buffer(
                 "level_order",
-                torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, dtype=torch.int64, device=device),
+                torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, dtype=index_dtype, device=device),
                 persistent=False,
             )
             self.register_buffer(
@@ -1399,10 +1418,16 @@ class LogStructuredKVCache(nn.Module):
     @contextlib.contextmanager
     def _semantic_deferred_scalars(self):
         outer = getattr(self, "_semantic_defer_scalars", False)
+        if not outer and self.shared_tier:
+            self._shared_tier_queue = []
         self._semantic_defer_scalars = True
         try:
             yield
+            if not outer and self.shared_tier and self._shared_tier_queue:
+                _triton_updates().shared_tier_batch(self, self._shared_tier_queue)
         finally:
+            if not outer and self.shared_tier:
+                self._shared_tier_queue = None
             self._semantic_defer_scalars = outer
             if not outer:
                 self._semantic_sync_device_scalars()
@@ -2820,7 +2845,9 @@ class LogStructuredKVCache(nn.Module):
         if self.kvar_bands:
             fields.append("level_kvar")
         for name in fields:
-            getattr(self, name).flatten(0, 3).index_fill_(0, rows, 0)
+            field = getattr(self, name)
+            if field is not None:
+                field.flatten(0, 3).index_fill_(0, rows, 0)
 
     def _semantic_clear_clusters(self, lanes):
         """Clear independent clusters: every entry field, their Ward costs and host mirrors."""
@@ -2991,6 +3018,12 @@ class LogStructuredKVCache(nn.Module):
                 self.ward_cost[b, g, live_idx, keep] = cost
             self.ward_cost[b, g, keep, keep] = float("inf")
 
+    @staticmethod
+    def _attach_lanes(tensor, keys, group_start):
+        if group_start is None:  # Group-local archives become independent rows of one batched plan.
+            return tensor.reshape(-1, 1, *tensor.shape[2:])
+        return tensor[:keys.size(0), group_start:group_start + keys.size(1)]
+
     def _semantic_existing_assignments(
         self,
         k_raw: torch.Tensor,
@@ -2998,32 +3031,33 @@ class LogStructuredKVCache(nn.Module):
         group_start: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         self._semantic_sync_device_scalars()
-        groups = slice(group_start, group_start + k_raw.size(1))
-        live = self.alive[: k_raw.size(0), groups]
+        def lanes(tensor):
+            return self._attach_lanes(tensor, k_raw, group_start)
+        live = lanes(self.alive)
         x = k_raw.float()
-        mu = self.centroid[: x.size(0), groups]
+        mu = lanes(self.centroid)
         x_norm2 = x.square().sum(dim=-1)
         mu_norm2 = mu.square().sum(dim=-1)
         cross = torch.matmul(x, mu.transpose(-1, -2))
         semantic = (x_norm2.unsqueeze(-1) + mu_norm2.unsqueeze(-2) - 2.0 * cross).clamp_min(0.0)
-        gap = (positions[:, None, :, None].to(self.p_hi_c.dtype) - self.p_hi_c[: k_raw.size(0), groups].unsqueeze(2))
+        gap = (positions[:, None, :, None].to(self.p_hi_c.dtype) - lanes(self.p_hi_c).unsqueeze(2))
         gap = gap.float().clamp_min(0.0)
         temporal = self.seg_eta * (gap / (gap + self.seg_g0))
         cost = semantic + temporal
         if self.semantic_capacity_beta > 0.0:
             target = self._semantic_capacity_target()
-            load = self.n_total[: k_raw.size(0), groups].float() / target
+            load = lanes(self.n_total).float() / target
             over = (load - 1.0).clamp_min(0.0)
-            penalty = self.semantic_capacity_beta * self.s_h[: k_raw.size(0), groups].unsqueeze(-1) * over.square()
+            penalty = self.semantic_capacity_beta * lanes(self.s_h).unsqueeze(-1) * over.square()
             cost = cost + penalty.unsqueeze(2)
         cost = cost.masked_fill(~live.unsqueeze(2), float("inf"))
         winner = cost.argmin(dim=-1)
         s_winner = semantic.gather(-1, winner.unsqueeze(-1)).squeeze(-1)
         has_alive = live.any(dim=-1).unsqueeze(-1)
-        direct = has_alive & (s_winner <= self.cluster_lambda_rel * self.s_h[: k_raw.size(0), groups].unsqueeze(-1))
+        direct = has_alive & (s_winner <= self.cluster_lambda_rel * lanes(self.s_h).unsqueeze(-1))
         cap = self._semantic_hard_cap()
         if cap != math.inf:
-            n_winner = self.n_total[: k_raw.size(0), groups].gather(-1, winner).float()
+            n_winner = lanes(self.n_total).gather(-1, winner).float()
             direct = direct & ((n_winner + 1.0) <= cap)
         return winner, s_winner, direct
 
@@ -4121,9 +4155,11 @@ class LogStructuredKVCache(nn.Module):
             nv = v[bi, gi, ti]
             new = (self._ladder_token_keys(nk, np_), nv, self.level_w.new_ones(n_new), *self._empty_stats(nk, nv),
                    np_, np_, np_, self.level_order.new_zeros(n_new), self.pad_mask.new_zeros(n_new))
-            for i, (out, field, value) in enumerate(zip(block, fields, new)):
+            from litgpt.log_kv_int8 import ladder_rows
+            old = ladder_rows(self, fields, src_t)
+            for i, (out, field, value) in enumerate(zip(block, old, new)):
                 if out is not None:
-                    source, index = (phase_t, None) if i == 11 else (torch.cat((field[src_t], value), 0), order)
+                    source, index = (phase_t, None) if i == 11 else (torch.cat((field, value), 0), order)
                     self._semantic_tail_rows(source, index, out[n_head:])
         new_start = np.cumsum(new_len) - new_len
         highs = np.maximum(p_hi[late], np.maximum.reduceat(new_pos, new_start)).tolist()
@@ -4180,6 +4216,9 @@ class LogStructuredKVCache(nn.Module):
         Each dtype holds both a stored entry and a fresh token of that field
         exactly, as concatenating them would promote.
         """
+        if self.real_int8:
+            # Reinsert decoded ladder rows without an intermediate activation-precision cast.
+            k_dtype = v_dtype = torch.float32
         token = (k_dtype, v_dtype, None, k_dtype, k_dtype, k_dtype, v_dtype, k_dtype,
                  torch.int64, torch.int64, torch.int64, torch.int64, None)
         if self.kvar_bands:
@@ -4345,21 +4384,36 @@ class LogStructuredKVCache(nn.Module):
         return stream, [flushed[-1] + 1 if len(flushed) else 0 for flushed in positions_host]
 
     def _group_pool_flush(self, k, v, positions, positions_host, ends, record):
-        from litgpt.alpha_log_kv import select_spans
+        from litgpt.alpha_log_kv import SpanCut, add_cue_values, choose_spans, cut_spans, score_spans
 
         width = self.alpha_count
         max_kept = 0
         cues = self._gamma_cues(positions_host) if any((self.gamma_surprisal, self.gamma_cue_tokens,
                                                       self.gamma_query_cue, self.gamma_literals)) else None
+        batch, groups = k.shape[:2]
+        from litgpt.log_kv_int8 import encode, exact_group, exact_prefix
+        old_k, old_v, old_pos, _ = exact_prefix(self, width)
+        keys_all = torch.cat((old_k, k), 2)
+        values_all = torch.cat((old_v, v), 2)
+        cut = cut_spans(self._alpha_spans, self._alpha_positions,
+                        [row for row in positions_host for _ in range(groups)],
+                        [row for row in ends for _ in range(groups)], width, self.alpha_span_max_tokens, self.sink_tokens)
+        if cut is None:
+            return
+        scores = score_spans(keys_all.flatten(0, 1).unsqueeze(1), values_all.flatten(0, 1).unsqueeze(1),
+                             cut, beta_novelty=self.beta_novelty, centroids=self.centroid.flatten(0, 1).unsqueeze(1),
+                             centroid_valid=self.alive.flatten(0, 1).unsqueeze(1)).cpu().numpy()
+        lengths = [len(row) for row in cut.length_rows]
+        score_rows = np.split(scores, np.cumsum(lengths)[:-1])
+        archives = []
         for g, budget in enumerate(self.group_budgets):
-            keys = torch.cat((self.alpha_k_raw[:, g:g+1, :width], k[:, g:g+1]), dim=2)
-            values = torch.cat((self.alpha_v[:, g:g+1, :width], v[:, g:g+1]), dim=2)
-            pos = torch.cat((self.alpha_pos[:, g, :width], positions), dim=1)
-            selection = select_spans(keys, values, self._alpha_spans[g::self.n_groups],
-                                     self._alpha_positions[g::self.n_groups], positions_host, ends,
-                                     width, budget, self.alpha_span_max_tokens, sink_tokens=self.sink_tokens,
-                                     beta_novelty=self.beta_novelty, centroids=self.centroid[:, g:g+1].contiguous(),
-                                     centroid_valid=self.alive[:, g:g+1].contiguous(), cues=cues)
+            keys, values = keys_all[:, g:g+1], values_all[:, g:g+1]
+            pos = torch.cat((old_pos[:, g], positions), dim=1)
+            group_cut = SpanCut(*(getattr(cut, name)[g::groups] for name in cut.__dataclass_fields__))
+            group_scores = np.concatenate(score_rows[g::groups])
+            if cues is not None:
+                group_scores = add_cue_values(group_cut, group_scores, *cues)
+            selection = choose_spans(group_cut, group_scores, budget, self.sink_tokens)
             self._alpha_spans[g::self.n_groups] = selection.spans
             self._alpha_positions[g::self.n_groups] = selection.positions
             counts = list(map(len, selection.archive))
@@ -4367,27 +4421,48 @@ class LogStructuredKVCache(nn.Module):
             ak = k.new_zeros(self.batch_size, 1, archived, self.k_dim)
             av = v.new_zeros(self.batch_size, 1, archived, self.v_dim)
             host = np.zeros((self.batch_size, archived), dtype=np.int64)
-            self.alpha_valid[:, g].zero_()
+            group = exact_group(self, g) if self.real_int8 else g
+            self.alpha_valid[:, group].zero_()
             for b, (keep, archive) in enumerate(zip(selection.keep, selection.archive)):
                 n = len(keep)
                 max_kept = max(max_kept, n)
                 keep_idx = _upload(np.asarray(keep, dtype=np.int64), k.device)
-                self.alpha_k_raw[b, g, :n] = keys[b, 0, keep_idx]
-                self.alpha_v[b, g, :n] = values[b, 0, keep_idx]
-                self.alpha_pos[b, g, :n] = pos[b, keep_idx]
-                self.alpha_valid[b, g, :n] = True
+                key, value = keys[b, 0, keep_idx], values[b, 0, keep_idx]
+                if self.real_int8:
+                    dst = (b, slice(group.start, group.start + n))
+                    key, self.alpha_k_raw_scale[dst] = encode(key)
+                    value, self.alpha_v_scale[dst] = encode(value)
+                else:
+                    dst = (b, g, slice(0, n))
+                self.alpha_k_raw[dst], self.alpha_v[dst] = key, value
+                self.alpha_pos[dst] = pos[b, keep_idx]
+                self.alpha_valid[dst] = True
                 if len(archive):
                     idx = _upload(np.asarray(archive, dtype=np.int64), k.device)
                     ak[b, 0, :len(archive)] = keys[b, 0, idx]
                     av[b, 0, :len(archive)] = values[b, 0, idx]
                     host[b, :len(archive)] = selection.archive_positions[b]
-            if archived:
-                # Reuse the attach planner's existing lane geometry. Only g is committed.
-                ap = _upload(host, k.device)
-                assign, order, n = self._semantic_attach_decide(ak, ap, host, counts, g)
-                ak = ak.expand(-1, self.n_groups, -1, -1)
-                av = av.expand(-1, self.n_groups, -1, -1)
-                self._semantic_attach_commit(assign, order, n, ak, av, ap, host, record=record, group=g)
+            archives.append((ak, av, host, counts))
+        longest = max(item[2].shape[1] for item in archives)
+        if longest:
+            ak = k.new_zeros(batch, groups, longest, self.k_dim)
+            host = np.zeros((batch, groups, longest), dtype=np.int64)
+            counts = np.empty((batch, groups), dtype=np.int64)
+            for g, (keys, _, positions_g, counts_g) in enumerate(archives):
+                n = positions_g.shape[1]
+                ak[:, g, :n] = keys[:, 0]
+                host[:, g, :n] = positions_g
+                counts[:, g] = counts_g
+            host = host.reshape(batch * groups, longest)
+            device_pos = _upload(host, k.device)
+            assign, order, _ = self._semantic_attach_decide(ak.reshape(-1, 1, longest, self.k_dim),
+                                                             device_pos, host, counts.ravel(), None)
+            for g, (keys, values, positions_g, counts_g) in enumerate(archives):
+                if positions_g.shape[1]:
+                    # Padding sorts after live entries. Commit in the original group order.
+                    self._semantic_attach_commit(assign[g::groups], order[g::groups], np.asarray(counts_g),
+                                                 keys.expand(-1, groups, -1, -1), values.expand(-1, groups, -1, -1),
+                                                 device_pos[g::groups, :positions_g.shape[1]], positions_g, record=record, group=g)
         self.alpha_count = max_kept
 
     @torch.no_grad()
@@ -4828,9 +4903,9 @@ class LogStructuredKVCache(nn.Module):
                 block_w = self.level_w.new_ones(total)
                 block_pad = self.pad_mask.new_zeros(total)
             else:
-                block_k = self.level_k.new_zeros(total, self.k_dim).index_copy_(0, at, k_sel)
-                block_v = self.level_v.new_zeros(total, self.v_dim).index_copy_(0, at, v_sel)
-                block_p = self.level_p_lo.new_zeros(total).index_copy_(0, at, p_sel)
+                block_k = k_sel.new_zeros(total, self.k_dim).index_copy_(0, at, self._ladder_token_keys(k_sel, p_sel))
+                block_v = v_sel.new_zeros(total, self.v_dim).index_copy_(0, at, v_sel)
+                block_p = p_sel.new_zeros(total).index_copy_(0, at, p_sel)
                 block_w = self.level_w.new_zeros(total).index_fill_(0, at, 1.0)
                 block_pad = self.pad_mask.new_ones(total).index_fill_(0, at, False)
             block = (
@@ -5116,7 +5191,8 @@ class LogStructuredKVCache(nn.Module):
     def _semantic_attach_decide(self, k_raw, positions, positions_host, token_counts, group_start=0):
         """Final cluster per token in position order (host int8), the order and the counts."""
         n_batch, n_groups, tokens, dim = k_raw.shape
-        groups = slice(group_start, group_start + n_groups)
+        def lanes(tensor):
+            return self._attach_lanes(tensor, k_raw, group_start)
         dev = k_raw.device
         counts = (np.full(n_batch, tokens, dtype=np.int64) if token_counts is None
                   else np.asarray(token_counts, dtype=np.int64))
@@ -5125,7 +5201,7 @@ class LogStructuredKVCache(nn.Module):
         valid_host = np.arange(tokens)[None, :] < counts[:, None]
         order = np.argsort(np.where(valid_host, host_pos, np.iinfo(np.int64).max), axis=1, kind="stable")
         # Free clusters per lane in index order, padded with K_max.
-        alive = np.asarray(self._semantic_alive, dtype=bool)[:n_batch, groups]
+        alive = lanes(np.asarray(self._semantic_alive, dtype=bool))
         n_free = (~alive).sum(-1).astype(np.int64)
         n_seed = int(n_free.max(initial=0))
         width = max(n_seed, 1)
@@ -5137,25 +5213,36 @@ class LogStructuredKVCache(nn.Module):
         counts_t, slots_t = metadata[cut[0]:cut[1]], metadata[cut[1]:cut[2]].view(slots.shape)
         n_free_t = metadata[cut[2]:].view(n_batch, n_groups)
 
-        fused = (_triton_route() if _fused_on(dev) and not n_seed and self.semantic_capacity_beta == 0.0
+        fused = (_triton_route() if _fused_on(dev) and self.semantic_capacity_beta == 0.0
                  and k_raw.dtype in (torch.float16, torch.bfloat16, torch.float32) else None)
-        if fused is not None:
-            # Every cluster is alive (no seeds): one kernel evaluates the frozen
-            # joins and the orphans' nearest live cluster for all lanes.
+        assign = None
+        if n_seed or fused is None:
+            assign = self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
+                                                      n_free_t, n_seed, group_start, device_result=True)
+        # During partial seeding, keep the fused assignment arithmetic for groups already full in every row.
+        full = np.asarray(self._semantic_alive, dtype=bool).all(axis=(0, 2)) if group_start is None else None
+        if fused is not None and (not n_seed or (full is not None and full.any())):
             self._semantic_sync_device_scalars()
-            assign = fused.attach_assign(
-                k_raw.detach(), positions, order_t, counts_t, self.centroid[:n_batch, groups],
-                self.alive[:n_batch, groups], self.p_hi_c[:n_batch, groups], self.s_h[:n_batch, groups],
+            indices = None if not n_seed else _upload(np.flatnonzero(np.tile(full, self.batch_size)), dev)
+            def active(tensor):
+                return tensor if indices is None else tensor.index_select(0, indices)
+            fast = fused.attach_assign(
+                active(k_raw.detach()), active(positions), active(order_t), active(counts_t), active(lanes(self.centroid)),
+                active(lanes(self.alive)), active(lanes(self.p_hi_c)), active(lanes(self.s_h)),
                 self.seg_eta, self.seg_g0, self.cluster_lambda_rel,
-            ).cpu().numpy()
-        else:
-            assign = self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed, group_start)
-        return assign, order, counts
+            )
+            if indices is None:
+                assign = fast
+            else:
+                assign.index_copy_(0, indices, fast)
+        return assign.cpu().numpy(), order, counts
 
-    def _semantic_attach_plan_torch(self, k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed, group_start=0):
+    def _semantic_attach_plan_torch(self, k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed,
+                                    group_start=0, *, device_result=False):
         """Reference/seeding form of the attach decisions (int8 [B, G, T], position order)."""
         n_batch, n_groups, tokens, dim = k_raw.shape
-        groups = slice(group_start, group_start + n_groups)
+        def lanes(tensor):
+            return self._attach_lanes(tensor, k_raw, group_start)
         dev = k_raw.device
         winner, s_winner, direct = self._semantic_existing_assignments(k_raw, positions, group_start)
         perm = order_t[:, None, :].expand(-1, n_groups, -1)
@@ -5165,8 +5252,8 @@ class LogStructuredKVCache(nn.Module):
         assign = winner.gather(2, perm).masked_fill(~direct, -1)
         x = k_raw.detach().gather(2, perm[..., None].expand(-1, -1, -1, dim)).float()
         # One spare row per lane takes the writes of unused seed slots.
-        mu = torch.cat((self.centroid[:n_batch, groups].float(), x.new_zeros(n_batch, n_groups, 1, dim)), 2)
-        candidates = torch.cat((self.alive[:n_batch, groups], self.alive.new_zeros(n_batch, n_groups, 1)), 2)
+        mu = torch.cat((lanes(self.centroid).float(), x.new_zeros(n_batch, n_groups, 1, dim)), 2)
+        candidates = torch.cat((lanes(self.alive), self.alive.new_zeros(n_batch, n_groups, 1)), 2)
         if n_seed:
             def distance_to(t):
                 return (x - x.gather(2, t[..., None, None].expand(-1, -1, 1, dim))).square().sum(-1)
@@ -5197,7 +5284,8 @@ class LogStructuredKVCache(nn.Module):
             assign = torch.cat((assign, assign.new_zeros(n_batch, n_groups, 1)), 2)
             assign.scatter_(2, torch.where(used, picked, tokens), slots_t[..., :n_seed])
             assign = assign[..., :tokens]
-        return assign.to(torch.int8).cpu().numpy()
+        assign = assign.to(torch.int8)
+        return assign if device_result else assign.cpu().numpy()
 
     def _semantic_attach_commit(self, assign, order, counts, k_raw, v, positions, positions_host, *, record, group=None):
         """Commit attach decisions: one stable sort gives the (lane, cluster, position) plan."""
@@ -5470,7 +5558,7 @@ class LogStructuredKVCache(nn.Module):
 
     def route_and_flush_batch(self, *args, **kwargs) -> None:
         self._flush_with_replay(*args, **kwargs)
-        if self.storage_bits == 8:
+        if self.storage_bits == 8 and not self.real_int8:
             with torch.no_grad():
                 for name in ("level_k", "level_v", "alpha_k_raw", "alpha_v"):
                     buf = getattr(self, name, None)
@@ -5489,7 +5577,7 @@ class LogStructuredKVCache(nn.Module):
     @property
     def v2_replay_config(self):
         return (self.B, self.L_alloc, self.shared_tier, self.private_cap, self.storage_bits, self.sink_tokens,
-                self.kvar_bands, self.kvar_lambda, tuple(self.group_budgets or ()))
+                self.kvar_bands, self.kvar_lambda, tuple(self.group_budgets or ()), self.real_int8)
 
     def _flush_with_replay(self, *args, **kwargs) -> None:
         self._mid_decode_state = None
@@ -6584,8 +6672,9 @@ class LogStructuredKVCache(nn.Module):
             return torch.gather(x.reshape_as(entry_w), 2, physical_idx)
 
         if pooled_slots:
-            slot_k = self._ladder_read_keys(gather_entry(self.level_k), anchor_sel)
-            slot_v = gather_entry(self.level_v)
+            from litgpt.log_kv_int8 import read_ladder
+            raw, slot_v = read_ladder(self, gather_entry)
+            slot_k = self._ladder_read_keys(raw, anchor_sel)
             slot_w = gather_scalar(entry_w)
         else:
             slot_k = self.recent_k[:, :, :0, :]
@@ -6597,12 +6686,12 @@ class LogStructuredKVCache(nn.Module):
         w_parts: list[torch.Tensor] = [slot_w]
         if self.alpha_count:
             count = self.alpha_count
-            valid = (self.alpha_valid if self.group_budgets else self.alpha_valid[:, None])[..., :count].expand(-1, self.n_groups, -1)
-            anchors = (self.alpha_pos if self.group_budgets else self.alpha_pos[:, None])[..., :count, None].expand(-1, self.n_groups, -1, -1)
-            keys = materialize_anchor_keys(self.alpha_k_raw[:, :, :count], anchors,
-                                          self.cos_cache, self.sin_cache, self.rope_n_elem).squeeze(-2)
+            from litgpt.log_kv_int8 import exact_prefix
+            raw, values, positions, valid = exact_prefix(self, count)
+            keys = materialize_anchor_keys(raw, positions[..., None], self.cos_cache, self.sin_cache,
+                                           self.rope_n_elem).squeeze(-2)
             k_parts.append(keys.masked_fill(~valid[..., None], 0))
-            v_parts.append(self.alpha_v[:, :, :count])
+            v_parts.append(values)
             w_parts.append(valid.float())
             slot_valid = torch.cat((slot_valid, valid), dim=-1)
             M_s = torch.cat((M_s, torch.ones_like(valid, dtype=M_s.dtype)), dim=-1)
@@ -6817,6 +6906,8 @@ class LogStructuredKVCache(nn.Module):
         self.recent_v = self.recent_v.to(dtype)
         if self.semantic_clusters:
             self.recent_k_raw = self.recent_k_raw.to(dtype)
+        if self.real_int8:
+            return
         if self.alpha_exact_tokens:
             self.alpha_k_raw = self.alpha_k_raw.to(dtype)
             self.alpha_v = self.alpha_v.to(dtype)
@@ -6854,7 +6945,8 @@ class LogStructuredKVCache(nn.Module):
         self.level_k.zero_()
         self.level_v.zero_()
         self.level_w.zero_()
-        self.level_imp.zero_()
+        if self.level_imp is not None:
+            self.level_imp.zero_()
         if self.shared_tier:
             self.tier_cluster.fill_(-1)
         if self.kvar_bands:
@@ -6902,18 +6994,12 @@ class LogStructuredKVCache(nn.Module):
 
     @property
     def total_slots(self) -> int:
-        if hasattr(self, "_counts"):
-            return self.recent_count + sum(self._counts)
-        if self.shared_tier:
-            exact = len(self._alpha_positions[0]) if self.alpha_exact_tokens else 0
-            return self.recent_count + exact + int(self.level_w[0, 0].count_nonzero().item())
-        if hasattr(self, "_semantic_counts"):
-            return self.recent_count + self.alpha_count + sum(
-                count
-                for c_counts in self._semantic_counts[0][0]
-                for count in c_counts
-            )
-        return self.recent_count + int(self.level_count[0, 0].sum().item())
+        """Occupied cache entries summed across all batch rows and KV groups."""
+        recent = self.recent_count * self.batch_size * self.n_groups
+        exact = 0
+        if self.alpha_exact_tokens:
+            exact = sum(map(len, self._alpha_positions)) * (1 if self.group_budgets else self.n_groups)
+        return recent + exact + int(self.level_w.count_nonzero().item())
 
     @property
     def total_tokens_covered(self) -> int:
@@ -7354,6 +7440,12 @@ def _rope_cache_key(tensor):
 
 
 def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix):
+    if (cache.real_int8 and plan is None and not torch.is_grad_enabled() and q.is_cuda
+            and cache.semantic_pack_backend != "torch" and cache.slot_k_dim == cache.k_dim
+            and cache.cos_cache.dtype in (q.dtype, torch.float32) and cache.sin_cache.dtype == cache.cos_cache.dtype
+            and (cache.semantic_pack_backend == "triton" or _triton_updates() is not None)):
+        from litgpt.log_kv_int8_attention import attention
+        return attention(cache, q, k, v, scale, causal_tail)
     flash = _mid_flash_supported(cache, q, k, v, scale)
     if not flash and not cache.kvar_bands:
         return None
@@ -7362,7 +7454,7 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
     dim = ((max(q.size(-1) + 1 + cache.kvar_bands, v.size(-1)) + 7) // 8) * 8
     buffers, skip_pooled, recent_start = None, False, 0
     # A mutable workspace is safe only for immediate inference consumption.
-    reuse = reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2 and not k.requires_grad and not v.requires_grad
+    reuse = plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2 and not k.requires_grad and not v.requires_grad
     if reuse:
         key = (k.device, k.dtype, dim, cache.semantic_pack_backend,
                _rope_cache_key(cache.cos_cache), _rope_cache_key(cache.sin_cache))

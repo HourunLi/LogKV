@@ -843,6 +843,8 @@ class GPT(nn.Module):
         likewise plain scalars (no new learnable params) -- see
         ``set_log_kv_cache``.
         """
+        if budget_mode == "direct_int8":
+            raise ValueError("direct_int8 is an inference configuration; CPT uses the direct budget and packed attention")
         if semantic_clusters:
             if self.config.rope_interleave:
                 raise ValueError("semantic LogKV requires rope_interleave=False")
@@ -1604,19 +1606,15 @@ class CausalSelfAttention(nn.Module):
                         span_ends=[row[start:commit_end] for row in span_ends] if span_ends is not None else None,
                     )
                 if defer_tail:
+                    # A detached slice would pin the full prefill projection until the next decode.
+                    pending = (k[:, :, commit_end:block_end].detach().clone(),
+                               v[:, :, commit_end:block_end].detach().clone())
                     if cache.semantic_clusters:
-                        self._log_kv_pending = (
-                            k[:, :, commit_end:block_end, :].detach(),
-                            v[:, :, commit_end:block_end, :].detach(),
-                            k_raw[:, :, commit_end:block_end, :].detach(),
-                            _pos_slice(commit_end, block_end),
-                            [row[commit_end:block_end] for row in span_ends] if span_ends is not None else None,
-                        )
-                    else:
-                        self._log_kv_pending = (
-                            k[:, :, commit_end:block_end, :].detach(),
-                            v[:, :, commit_end:block_end, :].detach(),
-                        )
+                        pos = _pos_slice(commit_end, block_end)
+                        pending += (k_raw[:, :, commit_end:block_end].detach().clone(),
+                                    pos.clone() if pos is not None else None,
+                                    [row[commit_end:block_end] for row in span_ends] if span_ends is not None else None)
+                    self._log_kv_pending = pending
                 start = block_end
 
         while start < T:

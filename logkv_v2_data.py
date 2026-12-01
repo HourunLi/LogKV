@@ -3,6 +3,8 @@ import argparse
 import inspect
 import json
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -61,6 +63,8 @@ def main():
     parser.add_argument("action", choices=["titles", "packing", "precompute"])
     parser.add_argument("config")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--gpus", type=int, default=1, help="number of local visible GPUs for precomputation")
+    parser.add_argument("--local-dir", type=Path, help="local scratch directory for the table before copying to OBS")
     args = parser.parse_args()
     cfg = _coerce_yaml_sci_floats(expand_env_vars(_load_yaml_config(args.config, "")))
     length = cfg["context_length"]
@@ -88,7 +92,42 @@ def main():
         args.output.write_text(json.dumps(records, indent=2) + "\n")
         return
 
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    size = cfg["max_steps"] * cfg["global_batch_size"]
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    if not 1 <= args.gpus <= min(size, torch.cuda.device_count()):
+        raise ValueError("--gpus must fit the visible GPUs and selected block count")
+    if size > n:
+        raise ValueError(f"CPT requests {size} distinct blocks but the dataset has {n}")
+    ids = np.random.default_rng(seed).choice(n, size=size, replace=False)
+    with tempfile.TemporaryDirectory(dir=args.local_dir) as tmp:
+        staging = Path(tmp)
+        np.save(staging / "block_ids.npy", ids)
+        for name, dtype, shape in (("bits", np.float16, (size, length + 1)), ("hashes", "S64", (size,))):
+            table = np.lib.format.open_memmap(staging / f"{name}.npy", mode="w+", dtype=dtype, shape=shape)
+            del table
+        torch.multiprocessing.spawn(precompute_shard, (args.gpus, cfg, staging), nprocs=args.gpus, join=True)
+        # OBS supports copying regular files. Publish the completion marker last.
+        args.output.mkdir()
+        for name in ("block_ids.npy", "bits.npy", "hashes.npy"):
+            shutil.copyfile(staging / name, args.output / name)
+        settings = dict(surprisal_settings(cfg), block_ids_sha256=block_hash(ids))
+        (staging / "settings.json").write_text(json.dumps(settings, indent=2) + "\n")
+        shutil.copyfile(staging / "settings.json", args.output / "settings.json")
+
+
+@torch.inference_mode()
+def precompute_shard(rank, workers, cfg, staging):
     from eval import LogKVLM
+
+    torch.cuda.set_device(rank)
+    length = cfg["context_length"]
+    seed = cfg.get("data_shuffle_seed", 42)
+    tok_dir = cfg.get("tokenizer_dir") or cfg["ckpt_dir"]
+    tokenizer = Tokenizer(tok_dir)
+    dataset = build_train_dataset(context_length=length, seed=seed, tok_dir=tok_dir, data_dir=cfg["data_dir"],
+                                  dataset_dir=cfg.get("dataset_dir", "data"), data_mix_yaml=None)
     if cfg.get("log_kv_gamma_surprisal") != "word_first":
         raise ValueError("precomputation requires word_first admission")
     opts = {k: v for k, v in cfg.items() if k.startswith("log_kv_") and k in inspect.signature(LogKVLM).parameters}
@@ -97,29 +136,24 @@ def main():
     prob = cfg.get("synthetic_retrieval_prob", 0)
     kinds = cfg.get("synthetic_kinds")
     kit = RetrievalKit.from_tokenizer(tokenizer, tuple(kinds.split(",")) if kinds else KINDS) if prob else None
-    target = args.output
-    if target.exists():
-        raise FileExistsError(target)
-    staging = target.with_name(target.name + ".partial")
-    staging.mkdir(parents=True)
-    bits = np.lib.format.open_memmap(staging / "bits.npy", mode="w+", dtype=np.float16, shape=(n, length + 1))
-    hashes = np.lib.format.open_memmap(staging / "hashes.npy", mode="w+", dtype="S64", shape=(n,))
-    for i in range(n):
+    block_ids = np.load(staging / "block_ids.npy", mmap_mode="r")
+    bits = np.load(staging / "bits.npy", mmap_mode="r+")
+    hashes = np.load(staging / "hashes.npy", mmap_mode="r+")
+    for slot in range(rank, len(block_ids), workers):
+        i = int(block_ids[slot])
         row = torch.as_tensor(dataset[i]).reshape(1, -1)
         row = indexed_insertion(row, [i], kit, prob, seed, cfg.get("synthetic_facts", "2,8"),
                                 cfg.get("synthetic_questions", "1,3"))
-        hashes[i] = block_hash(row.numpy())
+        hashes[slot] = block_hash(row.numpy())
         lm._set_eval_cache()
         chunk = lm.model.log_kv_surprisal_chunk
         for start in range(0, length + 1, chunk):
             x = row[:, start:start + chunk].to(lm._device, dtype=torch.long)
             pos = torch.arange(start, start + x.size(1), device=x.device)
             lm.model(x, input_pos=pos, lm_head_start=x.size(1) - 1)
-        bits[i] = lm.model.log_kv_surprisal_stream._rows[0]
-    (staging / "settings.json").write_text(json.dumps(surprisal_settings(cfg), indent=2) + "\n")
+        bits[slot] = lm.model.log_kv_surprisal_stream._rows[0]
     bits.flush()
     hashes.flush()
-    staging.rename(target)
 
 
 if __name__ == "__main__":

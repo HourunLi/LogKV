@@ -102,7 +102,7 @@ def apply_cuts(block, layout, cuts):
                 value = (rows | ~mask).all(-1)
             else:
                 raise ValueError("Beta compaction only supports first-order entries")
-            out[f][dst] = value[active]
+            out[f][dst] = value[active].to(out[f].dtype)
     return out
 
 

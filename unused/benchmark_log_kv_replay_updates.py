@@ -104,7 +104,7 @@ def main():
                 del cache, current
             print(json.dumps({'variant': label, 'phase': phase, 'median_ms': round(statistics.median(times), 3),
                               'peak_extra_MiB': round(max(peaks), 2), 'saved_update_MiB_per_flush': round(payload_mib, 3),
-                              'entries_lane0': expected.total_slots, 'exact_replay_state': True,
+                              'entries_all_lanes': expected.total_slots, 'exact_replay_state': True,
                               'checked_iterations': 3 + args.iters}), flush=True)
 
 

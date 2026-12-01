@@ -12,6 +12,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from litgpt.log_kv_cache import _fused_on
+from litgpt.log_kv_int8 import exact_prefix, read_ladder
 from litgpt.log_kv_position import materialize_anchor_keys
 
 
@@ -43,23 +44,23 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
                 x = x.flatten(2, 4)
                 return x.gather(2, indices[..., None].expand(*indices.shape, x.size(-1)))
 
-            keys = cache._ladder_read_keys(gather(cache.level_k), anchors)
+            raw, values = read_ladder(cache, gather)
+            keys = cache._ladder_read_keys(raw, anchors)
             ka[:, :, :pooled, :k.size(-1)] = keys.masked_fill(~valid[..., None], 0)
-            va[:, :, :pooled, :v.size(-1)] = gather(cache.level_v).masked_fill(~valid[..., None], 0)
+            va[:, :, :pooled, :v.size(-1)] = values.masked_fill(~valid[..., None], 0)
             weights = cache.level_w.flatten(2).gather(2, indices)
             ka[:, :, :pooled, k.size(-1)] = weights.clamp_min(1).log().masked_fill(~valid, -10000).to(k.dtype)
             if cache.kvar_bands:
                 m2 = gather(cache.level_kvar)
                 ka[:, :, :pooled, k.size(-1)+1:k.size(-1)+9] = (m2 / (16 * weights.clamp_min(1)[..., None])).masked_fill(~valid[..., None], 0)
         if exact:
-            valid_exact = (cache.alpha_valid if cache.group_budgets else cache.alpha_valid[:, None])[..., :exact].expand(-1, cache.n_groups, -1)
-            anchors_exact = (cache.alpha_pos if cache.group_budgets else cache.alpha_pos[:, None])[..., :exact, None].expand(-1, cache.n_groups, -1, -1)
-            keys = materialize_anchor_keys(cache.alpha_k_raw[:, :, :exact], anchors_exact,
-                                           cache.cos_cache, cache.sin_cache, cache.rope_n_elem).squeeze(-2)
+            raw, values, positions, valid_exact = exact_prefix(cache, exact)
+            keys = materialize_anchor_keys(raw, positions[..., None], cache.cos_cache,
+                                           cache.sin_cache, cache.rope_n_elem).squeeze(-2)
             ka[:, :, pooled:pooled + exact].zero_()
             va[:, :, pooled:pooled + exact].zero_()
             ka[:, :, pooled:pooled + exact, :k.size(-1)] = keys.masked_fill(~valid_exact[..., None], 0)
-            va[:, :, pooled:pooled + exact, :v.size(-1)] = cache.alpha_v[:, :, :exact].masked_fill(~valid_exact[..., None], 0)
+            va[:, :, pooled:pooled + exact, :v.size(-1)] = values.masked_fill(~valid_exact[..., None], 0)
             ka[:, :, pooled:pooled + exact, k.size(-1)] = (~valid_exact).to(k.dtype) * -10000
     pooled += exact
     # Write each source directly into the final allocation. No prefix cat or pad.
@@ -105,6 +106,8 @@ def _warn_missing_triton():
 def pack_mid_kv(cache, plan, k, v, dim, *, backend=None, buffers=None, skip_pooled=False, recent_start=0):
     """Return final padded K/V; K's extra coordinate stores log mass / masking."""
     backend = cache.semantic_pack_backend if backend is None else backend
+    if cache.real_int8:
+        backend = "torch"  # Packed reference also serves differentiable current K/V.
     if backend not in ("auto", "torch", "triton"):
         raise ValueError("packing backend must be 'auto', 'torch' or 'triton'")
     if cache.semantic_anchor_mode == "multi":
@@ -113,7 +116,7 @@ def pack_mid_kv(cache, plan, k, v, dim, *, backend=None, buffers=None, skip_pool
             or k.shape[:2] != (cache.batch_size, cache.n_groups)
             or k.size(-1) != cache.k_dim or v.size(-1) != cache.v_dim
             or k.device != cache.level_k.device or v.device != k.device
-            or k.dtype != cache.level_k.dtype or v.dtype != k.dtype):
+            or k.dtype != cache.recent_k.dtype or v.dtype != k.dtype):
         raise ValueError("K/V shape, device and dtype must match the cache")
     if (len(plan) != 4 or plan[0].ndim != 3 or plan[0].shape[:2] != k.shape[:2]
             or any(x.shape != plan[0].shape or x.device != k.device for x in plan)):

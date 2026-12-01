@@ -1066,7 +1066,7 @@ class TestIngest:
         assert level_count(c, 0) == 1
         assert c.token_count == 2
         assert c.recent_count == 0
-        assert c.total_slots == 1  # level 0 only
+        assert c.total_slots == G  # one entry per group
         assert c.total_tokens_covered == 2
 
     def test_ingest_fills_accumulator_and_carries(self, small_cache):
@@ -1082,7 +1082,7 @@ class TestIngest:
         assert level_count(c, 1) > 0
         assert level_count(c, 2) == 0
         assert c.token_count == c.B * 2  # 4 * 2 = 8
-        assert c.total_slots == c.B  # level 1 has B slots
+        assert c.total_slots == G * c.B  # B entries per group
 
     def test_ingest_triggers_binary_carry(self):
         """Ingesting enough chunks to fill multiple levels."""
@@ -2648,6 +2648,8 @@ class TestAttentionStreamingBoundaries:
         assert cache.token_count == 2
         assert cache.recent_count == 2
         assert attn._log_kv_pending is not None
+        for token in attn._log_kv_pending[:2]:
+            assert token.untyped_storage().nbytes() == token.numel() * token.element_size()
 
         q, k, v = self._random_qkv(attn, T=1)
         out = attn._log_kv_training_forward(q, k, v, B=1, T=1, reset_cache=False, defer_last_single=True)

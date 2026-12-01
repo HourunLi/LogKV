@@ -14,7 +14,7 @@
 
 所有 K 使用同一逐长度上限。基准取原 K=12、B=128 阶梯的 bf16 阶梯及可复用 pack 预算，另预留每层 `9·4096·(G−1)` 字节，供分组精确池的独立位置和有效标志使用。对 Qwen 的 8 组，这一项是 252 KiB。v2 逻辑预算按每组阶梯槽 314 字节、每组精确 KV 272 字节计，并另计位置和有效标志。模拟阶段的实际 buffer 包括浮点 K/V、fp32 M2 和精确池 padding。评测分别输出模拟字节和实际持久 buffer 字节。CUDA 峰值包含临时工作区。
 
-下表按 batch=1、每层 8 个 KV 组、4096 个精确 token 的平均组配额计算。每档评测窗口取 N+1024。三组配置在 32K、64K、128K、256K、512K、1M 的私有层数依次为 2、3、4、5、6、6，各另有一层共享槽。512K 的预算余量最小，该档共同上限为 148,539,456 字节，已含 258,048 字节元数据预留。
+下表按 batch=1、每层 8 个 KV 组、4096 个精确 token 的平均组配额计算。每档评测窗口取 N+1024。三组配置在 32K、64K、128K、256K、512K、1M 的私有层数依次为 2、3、4、5、6、6，各另有一层共享槽。512K 的预算余量最小，该档共同上限为 148,539,456 字节，已含 258,048 字节元数据预留。该档上限相对指南 D2 的 148,281,408 字节增加 0.174%，K=12 的逻辑用量相对 D2 增加 0.130%。其他档位用各自的 D2 作分母。
 
 | K | B′ | 每组共享槽数 | 512K 逻辑用量（字节/层） | 512K 余量（字节/层） |
 |---:|---:|---:|---:|---:|
@@ -24,7 +24,7 @@
 
 私有层数按窗口、精确池和 B′ 计算，最多 6 层。从第 ℓ 层向上合并时，每个 Beta 输出质量上限为 `2^(ℓ+2)`。2|2 总可行，1|3、3|1 只在两侧都满足上限时参与误差比较。因此最高私有层单条最多覆盖 64 token。最高私有层溢出的原条目直接进入每 KV 组的 K·B′ 个共享槽。槽满时合并同簇按年龄相邻、质量和最小的一对，平局优先原位置更早者；共享槽允许质量超过 64。首个达到 1M 附近的请求输出逐层四进二次数、受质量上限影响而改变的切分次数，以及共享槽质量的均值和最大值。反向使用前向记录的切点、共享槽合并位置、归档写入和精确池状态。
 
-每条阶梯记录保存 8 个 16 维频带的加权平方离差和。注意力 logit 加上 `½·scale²·λ·Σ_b ‖q_b‖² M2_b/(16w)`。λ 按层校准。精确池配额文件为整数矩阵 `[layer][kv_group]`，每层总和 32768。每组要容纳 4 个 sink 和一个未闭合片段。
+每条阶梯记录保存 按通道顺序连续分块的 8 个 16 维频带的加权平方离差和。注意力 logit 加上 `½·scale²·λ·Σ_b ‖q_b‖² M2_b/(16w)`。校准、合并和读出均使用维度 0–15、16–31 直至 112–127；RoPE 配对的 j 与 j+64 落在不同块中。λ 按层校准。精确池配额文件为整数矩阵 `[layer][kv_group]`，每层总和 32768。每组要容纳 4 个 sink 和一个未闭合片段。
 
 ## Phase 1
 
@@ -37,7 +37,7 @@ python logkv_v2_calibrate.py lambda "$CURRENT" calibration/v2/current/lambda.jso
 python logkv_v2_calibrate.py probe "$CURRENT" calibration/v2/current/head_scores.json --tokenizer-dir "$BASE"
 ```
 
-probe 对 50 条 16K 随机序列逐头统计重复片段的注意力命中率，每组取其查询头最大值。依据这些分数确定角色配额，保存到 `calibration/v2/current/group_budgets.json`。训练前和训练后均须使用对应权重重新校准。Step 1.4 和 K 比较使用同一份当前 checkpoint 校准文件。
+probe 对 50 条 16K 随机序列逐头统计重复片段的注意力命中率。重复 64 个 token 时，只计前 63 个查询。查询位置 n−64+i 的注意力峰值命中原段的 source+i+1 才得一分，共 3150 个预测。每组取其查询头最大值。依据这些分数确定角色配额，保存到 `calibration/v2/current/group_budgets.json`。训练前和训练后均须使用对应权重重新校准。Step 1.4 和 K 比较使用同一份当前 checkpoint 校准文件。
 
 ```bash
 EVAL_MAIN=0 EVAL_LENGTHS=128k,1m EVAL_SUITES=ruler,babilong,books,turns,longbench2 LIMIT=50 \
@@ -52,7 +52,7 @@ EVAL_MAIN=0 EVAL_LENGTHS=128k,1m EVAL_SUITES=ruler,babilong,books,turns,longbenc
 
 1. 设置 `LONG_PPL_BOOKS`、`LONG_PPL_DOCS` 与正式评测一致，从真实选书生成排除清单。使用完整原始语料和书名元数据生成独立的 256K LitData 目录。为要检查的已有 LitData 指定一份指向其数据根目录的 YAML；也可先检查去污染版本。
 2. 检查随机抽取的 200 块（总块数不足时全查）的最长单文档连续长度。若主要是短文档拼接，重建长文档部分时向 `data.py` 传入 `--min_document_tokens 262144`，并使用新的输出目录。重新抽查后再预计算。
-3. 按块索引预计算 Base surprisal。完整输出目录包含 float16 的 `bits.npy`、SHA-256 的 `hashes.npy` 和设置清单。训练按相同的索引重建插入，逐块检查实际 token 哈希。
+3. 用正式 CPT 配置和 data_shuffle_seed 无放回抽取 600 × 8 = 4800 个物理块。多张本机 GPU 分摊同一份有序 block_ids.npy，在本地临时目录写 bits.npy 和 hashes.npy（约 2.35 GiB），全部成功后复制到新的 OBS 输出目录，最后发布 settings.json。训练按同一清单分配数据并逐块核对实际 token 哈希，续训从已完成步数对应的位置继续。单步 smoke 复用正式清单的前 8 块。
 
 ```bash
 CFG="$D/arc_v2_256k.yaml"
@@ -60,7 +60,7 @@ python logkv_v2_data.py titles "$CFG" eval_book_titles.txt
 python data.py --tokenizer_dir "$BASE" --data_dir "$RAW_PROLONG" --output_root "$FILTERED_ROOT" \
     --context_length 262144 --exclude_titles_file eval_book_titles.txt
 python logkv_v2_data.py packing "$CFG" packing.json
-python logkv_v2_data.py precompute "$CFG" "$SURPRISAL_DIR"
+python logkv_v2_data.py precompute "$CFG" "$SURPRISAL_DIR" --gpus 8 --local-dir "$LOCAL_SCRATCH"
 ```
 
 `FILTERED_ROOT`、`SURPRISAL_DIR` 分别对应 YAML 的 `data_dir`、`log_kv_surprisal_precomputed`。书名匹配需要可溯源的 PG19 原始数据；只有无标题正文的混合语料不能据此证明去污染。
@@ -74,3 +74,35 @@ BENCHMARKS=none NIAH_BENCHMARKS=none EVAL_LENGTHS=none bash majob.sh "$CFG"
 单步配置使用独立日志目录，关闭 checkpoint 写入。先读该步峰值及回放测试结果，再决定是否启动 600 步。如需卸载 Block checkpoint 输入，将 `checkpoint_input_offload: true` 加到对应训练配置，并重做单步检查。
 
 训练结束后，用新权重重新生成 λ、probe 分数和角色配额，写入 `calibration/v2/final/k12/`。运行 `bash eval.sh "$D/eval_v2_final.yaml"`。对 dense CPT 用 `EVAL_MAIN=0 EVAL_LENGTHS=256k,512k,1m bash eval.sh "$D/eval_full_cpt_dense.yaml"` 重跑高长度。最终对照按 dense CPT、旧 checkpoint 旧缓存、旧 checkpoint 新缓存、新 CPT 新缓存四行汇总，并注明旧结果使用的 RoPE 精度。
+
+## Phase 3 · 实体 int8 推理
+
+三组 (K, B′) 沿用上表。已有 checkpoint 对应 `eval_v2_current_int8_k{12,24,48}.yaml`，各自训练后的 checkpoint 对应 `eval_v2_final_int8_k{12,24,48}.yaml`。每份配置继承对应模拟配置的权重路径、λ、组配额和窗口，并使用独立的结果目录。训练仍使用 Phase 2 配置。
+
+阶梯与精确池的 K/V 每连续 32 维保存 32 个 int8 码和一个 bf16 scale。两条摘要合并时解码为 fp32，按质量加权，再编码写回。八个频带的 M2 用 bf16 持久存储。阶梯位置边界与顺序用 int32，加权位置和用 int64。精确池按各组配额之和分配，通过偏移定位每组。近期窗口保持激活精度。
+
+下表给出每层阶梯与精确池**按张量形状和 dtype 分配的字节数**。batch=1，G=8，窗口为标称长度加 1024。每个阶梯槽为 313 字节（KV 及 scale 272、M2 16、质量 4、三个 int32 12、位置和 8、pad 1）。令 L 为含共享层的层数，总数为 `8·K·L·(313·B′+2) + 2·8·K·B′ + 32768·281 + 36`。其中第一项含各层计数，第二项是共享槽的簇标签，最后 36 字节是九个组偏移。
+
+| 标称长度 | L | K=12，B′=660 | K=24，B′=329 | K=48，B′=164 |
+|---|---:|---:|---:|---:|
+| 32K | 3 | 68,830,180 | 68,650,084 | 68,470,564 |
+| 64K | 4 | 88,662,052 | 88,422,052 | 88,182,820 |
+| 128K | 5 | 108,493,924 | 108,194,020 | 107,895,076 |
+| 256K | 6 | 128,325,796 | 127,965,988 | 127,607,332 |
+| 512K / 1M | 7 | 148,157,668 | 147,737,956 | 147,319,588 |
+
+计入 bf16 近期窗口（含 raw K 和位置）、质心、Ward 矩阵及其他路由张量，每层另加 `4096·(3·8·128·2+8) + 8·(537·K+4·K²+4)` 字节。512K / 1M 三组每层已注册缓存因此分别为 **173,412,452、173,058,116、172,798,148** 字节，排除共享 RoPE 表。这是按布局计算的容量。待提交 token、解码临时工作区、诊断计数器和分配器开销另计，运行显存以 CUDA 峰值为准。
+
+CUDA 无梯度推理通过 Triton 在线累加各段注意力，读取阶梯时加入质量与方差修正，读取精确槽时按原位置旋转 K。短查询对长前缀分段归并。显式选择 torch 后端可用解码后打包的路径做数值对照。
+
+以下为 K=12、Phase 2 权重的配对评测；K=24/48 将第一项换为对应的 `eval_v2_final_k24` 或 `eval_v2_final_k48`，第二项替换相同 K。两次使用同一设备、样本和校准产物。
+
+```bash
+D=exp/qwen1.7b-32k
+for cfg in eval_v2_final eval_v2_final_int8_k12; do
+    EVAL_MAIN=0 EVAL_LENGTHS=128k,1m EVAL_SUITES=ruler,babilong,books,turns,longbench2 LIMIT=50 \
+        bash eval.sh "$D/$cfg.yaml"
+done
+```
+
+逐套件比较质量，同时记录 cache_budget、CUDA 实际峰值、首 token 时间和每个解码 token 耗时。实体 int8 的质量差异和速度收益以配对实测为准。
