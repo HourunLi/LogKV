@@ -7698,7 +7698,8 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
         )
         checkpoint_log = checkpoint_route_replay(cache, signature)
         updates = (_SemanticReplayUpdates() if checkpoint_log is None else checkpoint_log[4]) if cache.semantic_replay_updates else None
-        outputs: list[torch.Tensor] = []
+        # Token-major backing lets the output projection flatten heads as a view.
+        output = None
         attention_plans = []
         # Explicit no_grad: the memory guarantee of this whole scheme rests on
         # this pass recording nothing (Function.forward already runs detached;
@@ -7731,15 +7732,14 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
                 if cache.semantic_clusters:
                     plan = cache._semantic_attention_plan()
                 attention_plans.append(plan)
-                outputs.append(
-                    log_kv_chunk_attention(
-                        cache,
-                        q[:, :, start:end], k[:, :, start:end], v[:, :, start:end],
-                        scale,
-                        second_order_scale,
-                        attention_plan=plan,
-                    )
+                part = log_kv_chunk_attention(
+                    cache, q[:, :, start:end], k[:, :, start:end], v[:, :, start:end],
+                    scale, second_order_scale, attention_plan=plan,
                 )
+                if output is None:
+                    output = part.new_empty((part.size(0), T, part.size(1), part.size(3)))
+                output[:, start:end].copy_(part.transpose(1, 2))
+                del part
                 with cache._semantic_update_context(updates, replay=checkpoint_log is not None):
                     cache.add_recent(
                         k[:, :, start:end],
@@ -7789,7 +7789,7 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
         ctx.op_log_len = op_log_len
         ctx.op_log_host = op_log_host
         ctx.replay_plans = replay_plans
-        return torch.cat(outputs, dim=2)  # (B, nh, T, v_dim)
+        return output.transpose(1, 2)  # (B, nh, T, v_dim)
 
     @staticmethod
     @once_differentiable

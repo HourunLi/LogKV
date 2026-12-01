@@ -1,0 +1,2 @@
+config: arc_v2_smoke_k24.yaml
+log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_base_k24_surprisal_smoke16

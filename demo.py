@@ -313,6 +313,8 @@ def cuda_preflight() -> None:
     try:
         if not torch.cuda.is_available():
             raise RuntimeError("torch.cuda.is_available() returned False")
+        if "LOCAL_RANK" in os.environ:
+            torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
         torch.zeros(1, device="cuda")  # forces torch._C._cuda_init
     except BaseException as e:  # noqa: BLE001 - want the raw reason for the report
         err = e

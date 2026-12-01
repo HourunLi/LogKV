@@ -188,16 +188,22 @@ python logkv_v2_data.py prepare exp/qwen8b-32k/arc_v2_256k.yaml
 python logkv_v2_data.py packing exp/qwen8b-32k/arc_v2_256k.yaml
 ```
 
+先预计算独立的 16 块 smoke 表。若已有正式表，可直接用 arc_v2_smoke.yaml 跑一步，跳过小表。
+
+```bash
+python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_smoke_mini.yaml
+```
+
+验证一个完整 optimizer step。
+
+```bash
+bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini.yaml
+```
+
 8 卡预计算 9600 个不同块，本地 /tmp 需有超过 5.04 GB 空间
 
 ```bash
 python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_256k.yaml
-```
-
-训练一步，检查 GPU 与主存峰值
-
-```bash
-bash majob.sh exp/qwen8b-32k/arc_v2_smoke.yaml
 ```
 
 正式训练 600 步，每步 16 块
@@ -274,16 +280,22 @@ python logkv_v2_data.py prepare exp/qwen8b-32k/arc_v2_256k_k24.yaml
 python logkv_v2_data.py packing exp/qwen8b-32k/arc_v2_256k_k24.yaml
 ```
 
+先预计算独立的 16 块 smoke 表。若已有正式表，可直接用 arc_v2_smoke_k24.yaml 跑一步，跳过小表。
+
+```bash
+python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_smoke_mini_k24.yaml
+```
+
+验证一个完整 optimizer step。
+
+```bash
+bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini_k24.yaml
+```
+
 8 卡预计算 9600 个不同块，本地 /tmp 需有超过 5.04 GB 空间
 
 ```bash
 python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_256k_k24.yaml
-```
-
-训练一步，检查 GPU 与主存峰值
-
-```bash
-bash majob.sh exp/qwen8b-32k/arc_v2_smoke_k24.yaml
 ```
 
 正式训练 600 步，每步 16 块
@@ -360,16 +372,22 @@ python logkv_v2_data.py prepare exp/qwen8b-32k/arc_v2_256k_k48.yaml
 python logkv_v2_data.py packing exp/qwen8b-32k/arc_v2_256k_k48.yaml
 ```
 
+先预计算独立的 16 块 smoke 表。若已有正式表，可直接用 arc_v2_smoke_k48.yaml 跑一步，跳过小表。
+
+```bash
+python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_smoke_mini_k48.yaml
+```
+
+验证一个完整 optimizer step。
+
+```bash
+bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini_k48.yaml
+```
+
 8 卡预计算 9600 个不同块，本地 /tmp 需有超过 5.04 GB 空间
 
 ```bash
 python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_256k_k48.yaml
-```
-
-训练一步，检查 GPU 与主存峰值
-
-```bash
-bash majob.sh exp/qwen8b-32k/arc_v2_smoke_k48.yaml
 ```
 
 正式训练 600 步，每步 16 块
