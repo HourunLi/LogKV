@@ -3,3 +3,4 @@ eval_tag: v2_s5_k24
 log_kv_cluster_k_max: 24
 log_kv_B_prime: 329
 log_kv_kvar_lambda_path: calibration/v2/8b/current/lambda_k24.json
+lambda_gpu: 2

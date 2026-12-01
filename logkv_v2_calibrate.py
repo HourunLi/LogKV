@@ -3,6 +3,9 @@ import argparse
 import json
 import os
 import hashlib
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -114,6 +117,48 @@ def pg19_books(tokenizer, length):
 
 
 @torch.inference_mode()
+def fit_layers(rank, workers, folder, meta, configs):
+    from threadpoolctl import threadpool_limits
+
+    torch.cuda.set_device(rank)
+    threads = max(1, len(os.sched_getaffinity(0)) // workers) if hasattr(os, "sched_getaffinity") else 1
+    rows = np.zeros((len(configs), meta["layers"], 2))
+    with threadpool_limits(limits=threads):
+        for layer in range(rank, meta["layers"], workers):
+            for sample in range(2):
+                raw, keys, queries = torch.load(folder / f"{sample}-{layer}.pt", weights_only=True)
+                for g in range(len(raw)):
+                    k, q = keys[g].cuda(), queries[g].cuda()
+                    for i, cfg in enumerate(configs):
+                        rows[i, layer] += fit_group(raw[g], k, q, cfg["log_kv_B_prime"],
+                                                    cfg["log_kv_cluster_k_max"], meta["scale"])
+            print(f"cuda:{rank} completed layer {layer + 1}/{meta['layers']}", flush=True)
+    np.save(folder / f"fit-{rank}.npy", rows)
+
+
+def parallel_lambda(paths):
+    configs = [_load_yaml_config(str(path), "") for path in paths]
+    sources = {(cfg["save_path"] if Path(path).name.startswith("eval_") else cfg["ckpt_dir"],
+                cfg.get("tokenizer_dir") or cfg["ckpt_dir"], cfg["arch_name"]) for cfg, path in zip(configs, paths)}
+    if len(sources) != 1:
+        raise ValueError("shared calibration requires the same checkpoint, tokenizer and architecture")
+    workers = torch.cuda.device_count()
+    if not workers:
+        raise ValueError("parallel calibration requires visible CUDA devices")
+    checkpoint, tokenizer, arch = sources.pop()
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "dump"
+        subprocess.run([sys.executable, __file__, "dump", checkpoint, str(folder),
+                        "--tokenizer-dir", tokenizer, "--arch", arch], check=True)
+        meta = json.loads((folder / "manifest.json").read_text())
+        workers = min(workers, meta["layers"])
+        torch.multiprocessing.spawn(fit_layers, (workers, folder, meta, configs), nprocs=workers, join=True)
+        rows = sum(np.load(folder / f"fit-{r}.npy") for r in range(workers))
+        for cfg, accum in zip(configs, rows):
+            write_lambda(Path(cfg["log_kv_kvar_lambda_path"]), accum)
+
+
+@torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["probe", "lambda", "dump", "fit"])
@@ -131,6 +176,13 @@ def main():
         if args.mode not in ("lambda", "probe") or not args.checkpoint.endswith(".yaml"):
             parser.error("provide a checkpoint and output, or lambda/probe followed by an experiment YAML")
         cfg = _load_yaml_config(args.checkpoint, "")
+        if args.mode == "lambda" and "lambda_gpu" in cfg:
+            visible = torch.cuda.device_count()
+            gpu = 0 if visible == 1 else cfg["lambda_gpu"]
+            if not 0 <= gpu < visible:
+                parser.error(f"lambda_gpu={gpu} requires a visible CUDA device at that index (found {visible})")
+            torch.cuda.set_device(gpu)
+            print(f"Calibrating K={cfg['log_kv_cluster_k_max']} on cuda:{gpu}", flush=True)
         args.checkpoint = cfg["save_path"] if Path(args.checkpoint).name.startswith("eval_") else cfg["ckpt_dir"]
         args.arch = cfg["arch_name"]
         args.tokenizer_dir = cfg.get("tokenizer_dir") or cfg["ckpt_dir"]
@@ -220,4 +272,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["lambda-parallel"] and len(sys.argv) >= 3:
+        parallel_lambda(sys.argv[2:])
+    else:
+        main()

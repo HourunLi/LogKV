@@ -6,3 +6,6 @@ niah_benchmark: none
 raw_prolong_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data
 precompute_gpus: 1
 precompute_local_dir: /tmp
+
+# Keep 256K block checkpoint inputs in host memory during the training step.
+checkpoint_input_offload: true

@@ -74,6 +74,14 @@ bash majob.sh exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
 
 ## 1．8B 旧权重比较
 
+单节点多卡可用下面一条命令替代后面三条单卡 λ 命令。各书的 128K 前向只运行一次；拟合按层分给所有可见 GPU。临时盘预留至少 40 GiB，等待此命令结束后再使用三个 λ 文件。
+
+```bash
+python logkv_v2_calibrate.py lambda-parallel exp/qwen8b-32k/eval_v2_s4.yaml exp/qwen8b-32k/eval_v2_s5_k24.yaml exp/qwen8b-32k/eval_v2_s5_k48.yaml
+```
+
+同一 8 卡作业中，以下三项分别使用可见 GPU 1、2、3。先用 `nvidia-smi` 确认三张卡空闲；每项独占一张。若平台每个作业只暴露一张卡，则使用该作业的逻辑 GPU 0。
+
 K=12 拟合 λ
 
 ```bash
