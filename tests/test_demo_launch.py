@@ -93,6 +93,24 @@ def test_checkpoint_loader_accepts_training_state(tmp_path, strategy, wrapped):
         assert fabric.load_raw.call_count == int(not wrapped)
 
 
+def test_resave_tokenizer_from_latest_checkpoint(tmp_path):
+    import glob
+    import shutil
+
+    base, latest = tmp_path / "base", tmp_path / "latest"
+    base.mkdir()
+    latest.mkdir()
+    (base / "config.json").write_text("{}")
+    (latest / "tokenizer.json").write_text("resumed tokenizer")
+    tree = ast.parse((ROOT / "demo.py").read_text())
+    node = next(n for n in tree.body if getattr(n, "name", "") == "_copy_tokenizer_and_configs")
+    scope = dict(os=os, glob=glob, shutil=shutil, Path=Path)
+    exec(compile(ast.Module([node], []), "demo.py", "exec"), scope)
+    scope["_copy_tokenizer_and_configs"]([str(base), str(latest)], str(latest))
+    assert (latest / "tokenizer.json").read_text() == "resumed tokenizer"
+    assert (latest / "config.json").read_text() == "{}"
+
+
 def test_semantic_fast_enables_auto_resume():
     config = yaml.safe_load((ROOT / 'exp/qwen1.7b-32k/arc_semantic_fast.yaml').read_text())
     assert config['auto_resume'] is True

@@ -131,6 +131,13 @@ def test_v2_checkpoint_and_calibration_follow_selected_k(k, width):
     assert smoke["max_steps"] == 1 and not smoke["save_ckpt"]
     assert smoke["log_kv_surprisal_precomputed"] == train["log_kv_surprisal_precomputed"]
     assert final["save_path"] == train["save_path"] != smoke["save_path"]
+    mini = resolve(EXP / "qwen1.7b-32k/arc_v2_smoke_mini.yaml")
+    assert mini["max_steps"] * mini["global_batch_size"] == 8
+    assert Path(mini["data_dir"]).name == "smoke1b_data"
+    assert Path(train["data_dir"]).name == "8b_filtered"
+    assert Path(mini["log_kv_surprisal_precomputed"]).name == "smoke1b_surprisal"
+    assert Path(train["log_kv_surprisal_precomputed"]).name == f"8b_base_k{k}_surprisal"
+    assert current["log_kv_group_budgets_path"] == "calibration/v2/8b/current/group_budgets.json"
     assert current["save_path"] == SAVE_8B
     assert current["log_kv_kvar_lambda_path"] == f"calibration/v2/8b/current/lambda{suffix}.json"
     for cfg, stage in ((train, "base"), (final, "final")):

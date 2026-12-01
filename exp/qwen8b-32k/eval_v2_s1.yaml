@@ -10,3 +10,4 @@ log_kv_storage_bits: 8
 log_kv_sink_tokens: 4
 log_kv_gamma_cue_tokens: 0
 log_kv_gamma_query_cue: false
+long_ppl_books: /home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache/long_ppl_books_1m/emozilla--pg19

@@ -1,0 +1,7 @@
+config: eval_full_word_first.yaml
+eval_tag: eval_full_word_first_subset
+eval_main: false
+eval_lengths: [128k, 1m]
+eval_suites: [ruler, babilong, books, turns, longbench2]
+long_limit: 50
+long_ppl_books: /home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache/long_ppl_books_1m/emozilla--pg19

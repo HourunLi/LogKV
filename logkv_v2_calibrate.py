@@ -1,12 +1,14 @@
 """Dense Qwen head probe and attention-weighted variance calibration."""
 import argparse
 import json
+import os
+import hashlib
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from eval import LogKVLM
+from eval import LogKVLM, _load_yaml_config
 
 
 def fit_group(raw, keys, queries, width, clusters, scale):
@@ -80,12 +82,43 @@ def group_budgets(scores):
     return layers
 
 
+def pg19_books(tokenizer, length):
+    from eval_tasks.long_ppl import long_ppl_utils as books
+
+    root = Path(os.environ.get("HF_HOME", "/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache"))
+    source = root / "hub/datasets--emozilla--pg19-test/snapshots/c5e39bf32e33f9111323aa68d7d9000d22722035"
+    if os.environ.get("LONG_PPL_CONCAT") == "1":
+        raise ValueError("automatic calibration requires single-book evaluation rows")
+    excluded = set()
+    def fingerprint(text):
+        return hashlib.sha256(text.strip().encode()).hexdigest()
+    # The general PPL suite also accepts 128K books. Exclude its source if enabled.
+    if os.environ.get("LONG_PPL_DATA"):
+        for path in books._files(os.environ["LONG_PPL_DATA"]):
+            excluded.update(fingerprint(text) for text in books._texts(path))
+    selected = []
+    for path in books._files(str(source)):
+        for row, text in enumerate(books._texts(path)):
+            key = fingerprint(text)
+            if key in excluded:
+                continue
+            ids = tokenizer.encode(text, bos=False, eos=False)
+            # All formal long_ppl_books tasks require a source book of at least 256K.
+            if length <= len(ids) < books.LONGEST_256K:
+                print(f"Calibration book: {path}, row={row}, tokens={len(ids)}, sha256={key}", flush=True)
+                selected.append(ids[:length].clone())
+                excluded.add(key)
+                if len(selected) == 2:
+                    return selected
+    raise ValueError(f"fewer than two distinct eligible PG19 books in {source}")
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["probe", "lambda", "dump", "fit"])
     parser.add_argument("checkpoint")
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, nargs="?")
     parser.add_argument("--group-budgets-out", type=Path, help="also save per-group exact quotas in probe mode")
     parser.add_argument("--arch", default="Qwen/Qwen3-1.7B-Base")
     parser.add_argument("--tokenizer-dir")
@@ -94,6 +127,18 @@ def main():
     parser.add_argument("--width", type=int, default=660)
     parser.add_argument("--clusters", type=int, default=12)
     args = parser.parse_args()
+    if args.output is None:
+        if args.mode not in ("lambda", "probe") or not args.checkpoint.endswith(".yaml"):
+            parser.error("provide a checkpoint and output, or lambda/probe followed by an experiment YAML")
+        cfg = _load_yaml_config(args.checkpoint, "")
+        args.checkpoint = cfg["save_path"] if Path(args.checkpoint).name.startswith("eval_") else cfg["ckpt_dir"]
+        args.arch = cfg["arch_name"]
+        args.tokenizer_dir = cfg.get("tokenizer_dir") or cfg["ckpt_dir"]
+        args.output = Path(cfg["log_kv_kvar_lambda_path"])
+        if args.mode == "probe":
+            args.group_budgets_out = Path(cfg["log_kv_group_budgets_path"])
+            args.output = args.group_budgets_out.with_name("head_scores.json")
+        args.clusters, args.width = cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"]
     probe = args.mode == "probe"
     if args.group_budgets_out and not probe:
         parser.error("--group-budgets-out requires probe mode")
@@ -126,14 +171,15 @@ def main():
     accum = np.zeros((cfg.n_layer, cfg.n_head if probe else 2))
     heads = cfg.n_head // cfg.n_query_groups
     rng = np.random.default_rng(42)
+    automatic = pg19_books(lm.tokenizer, n) if not probe and not args.books else None
     for sample in range(50 if probe else 2):
         if probe:
             ids = rng.integers(lm.tokenizer.vocab_size, size=n)
             source = int(rng.integers(0, n - 2 * tail))
             ids[-tail:] = ids[source:source + tail]
+        elif automatic is not None:
+            ids = automatic[sample]
         else:
-            if not args.books:
-                parser.error("lambda calibration requires --books")
             ids = lm.tokenizer.encode(args.books[sample].read_text(), bos=False, eos=False)[:n]
             if len(ids) != n:
                 raise ValueError(f"book too short: {args.books[sample]}")

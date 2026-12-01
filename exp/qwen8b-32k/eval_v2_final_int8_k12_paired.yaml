@@ -1,0 +1,7 @@
+config: eval_v2_final_int8_k12.yaml
+eval_tag: eval_v2_final_int8_k12_paired
+eval_main: false
+eval_lengths: [128k, 1m]
+eval_suites: [ruler, babilong, books, turns, longbench2]
+long_limit: 50
+logkv_route_overlap: true

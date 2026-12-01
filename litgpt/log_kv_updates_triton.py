@@ -696,7 +696,7 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                     tl.store(F[8] + a * 8 + band, m2 + ss * tl.div_rn(wa * wz, tl.maximum(total, 1.0)))
                 combined = alpha*x + (1.-alpha)*y
                 if INT8:
-                    _store_group32(F[f], SCALES[f], a, d, combined, dim)
+                    _store_group32(F[f], SCALES[f], a, d, combined, BD)
                 else:
                     tl.store(F[f] + a * dim + d, combined, d < dim)
             tl.store(F[2] + a, total)
@@ -718,7 +718,7 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
             dim = DK if f == 0 else DV if f == 1 else 1
             val = tl.load(S[f] + step * dim + d, d < dim, 0)
             if INT8 and f < 2:
-                _store_group32(F[f], SCALES[f], z, d, val, dim)
+                _store_group32(F[f], SCALES[f], z, d, val, BD)
             else:
                 tl.store(F[f] + z * dim + d, val, d < dim)
         if BANDS:

@@ -89,7 +89,7 @@ export NCCL_NET_PLUGIN=none
 export NCCL_IB_TIMEOUT=22
 # LogKV 路由决策与注意力重叠（侧流）。先在目标 GPU 上运行
 # python unused/check_route_overlap.py，输出 bitwise_equal=true 后再设为 1。
-export LOGKV_ROUTE_OVERLAP=${LOGKV_ROUTE_OVERLAP:-0}
+# Resolve the overlap policy after reading the experiment YAML.
 export NCCL_NET_GDR_LEVEL=2
 export NCCL_MIN_NCHANNELS=4
 
@@ -323,6 +323,7 @@ emit("CONFIG_OVERRIDES", json.dumps(overrides) if overrides else "")
 emit("EVAL_LIMIT", cfg.get("limit") or "")  # samples per task (lm-eval's --limit), every stage
 # Data of the repository's long-context tasks (eval_tasks/long_ppl, eval_tasks/babilong_long).
 emit("CONFIG_LONG_PPL_DATA", cfg.get("long_ppl_data") or "")
+emit("CONFIG_ROUTE_OVERLAP", int(bool(cfg.get("logkv_route_overlap", False))))
 emit("CONFIG_LONG_PPL_BOOKS", cfg.get("long_ppl_books") or "")  # long_ppl_books_<L>: books of >= 256K tokens
 # Several lengths in one job (long_eval_plan.py): a list such as [32k, 64k, 128k, 256k].
 emit("CONFIG_EVAL_LENGTHS", ",".join(str(x) for x in (cfg.get("eval_lengths") or [])))
@@ -340,6 +341,7 @@ if [ ${CONFIG_STATUS} -ne 0 ]; then
     exit ${CONFIG_STATUS}
 fi
 eval "${CONFIG_EXPORTS}"
+export LOGKV_ROUTE_OVERLAP=${LOGKV_ROUTE_OVERLAP:-${CONFIG_ROUTE_OVERLAP}}
 # An environment variable wins over the YAML; eval.py's tasks read these.
 LONG_PPL_DATA=${LONG_PPL_DATA:-${CONFIG_LONG_PPL_DATA}}
 LONG_PPL_BOOKS=${LONG_PPL_BOOKS:-${CONFIG_LONG_PPL_BOOKS}}

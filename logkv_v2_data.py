@@ -60,17 +60,38 @@ def evaluation_titles(tokenizer_dir):
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["titles", "packing", "precompute"])
+    parser.add_argument("action", choices=["titles", "prepare", "packing", "precompute"])
     parser.add_argument("config")
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--gpus", type=int, default=1, help="number of local visible GPUs for precomputation")
+    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--gpus", type=int, help="number of local visible GPUs for precomputation")
     parser.add_argument("--local-dir", type=Path, help="local scratch directory for the table before copying to OBS")
     args = parser.parse_args()
     cfg = _coerce_yaml_sci_floats(expand_env_vars(_load_yaml_config(args.config, "")))
     length = cfg["context_length"]
     seed = cfg.get("data_shuffle_seed", 42)
     tok_dir = cfg.get("tokenizer_dir") or cfg["ckpt_dir"]
+    titles = Path(cfg["data_dir"]).parent / "eval_book_titles.txt"
+    if args.action == "prepare":
+        from data import prepare_tokenized_data
+        raw = cfg["raw_prolong_dir"]
+        if not Path(raw).is_dir():
+            raise FileNotFoundError(raw)
+        smoke = cfg.get("max_steps") == 1 and not cfg.get("long_ppl_books")
+        prepare_tokenized_data(cfg.get("dataset_dir", "data"), "prolong", tok_dir, raw, length,
+                               output_root=cfg["data_dir"], exclude_titles_file=None if smoke else str(titles),
+                               smoke_tokens=(length + 1) * cfg["global_batch_size"] if smoke else 0)
+        return
+    if args.output is None:
+        if args.action == "precompute":
+            args.output = Path(cfg["log_kv_surprisal_precomputed"])
+        else:
+            args.output = titles if args.action == "titles" else titles.with_name("packing.json")
+    args.gpus = args.gpus if args.gpus is not None else cfg.get("precompute_gpus", 1)
+    args.local_dir = args.local_dir or cfg.get("precompute_local_dir")
     if args.action == "titles":
+        if cfg.get("long_ppl_books"):
+            os.environ.setdefault("LONG_PPL_BOOKS", cfg["long_ppl_books"])
+        args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text("\n".join(evaluation_titles(tok_dir)) + "\n")
         return
     tokenizer = Tokenizer(tok_dir)

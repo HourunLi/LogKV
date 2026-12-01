@@ -34,3 +34,9 @@ log_kv_gamma_cue_tokens: 0
 log_kv_gamma_query_cue: false
 # Final evaluation uses the recalibrated eval_v2_final YAML.
 eval_lengths: []
+benchmark: none
+niah_benchmark: none
+raw_prolong_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data
+precompute_gpus: 8
+precompute_local_dir: /tmp
+long_ppl_books: /home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache/long_ppl_books_1m/emozilla--pg19

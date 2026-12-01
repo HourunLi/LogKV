@@ -20,7 +20,7 @@ def _eval_arguments(config, script):
         start = source.index('LOG_KV_ARGS="')
         stop = source.index('\nDIAG_ARGS=', start)
         build_args = source[start:stop]
-        print_args = "printf '%s\\n' ${EVAL_LOG_KV_ARGS}"
+        print_args = """printf '%s\\n' ${EVAL_LOG_KV_ARGS} "${V2_EVAL_ARGS[@]}" """
     else:
         start = source.index('CONFIG_EXPORTS=$("${PYTHON_BIN}" ')
         stop = source.index('eval "${CONFIG_EXPORTS}"', start) + len('eval "${CONFIG_EXPORTS}"')
@@ -183,3 +183,16 @@ def test_launchers_stop_on_missing_heads_and_name_the_yaml_that_trains_them(tmp_
     heads.unlink()
     run.write_text(cfg + "log_kv_alpha_exact_tokens: 0\n" + f"log_kv_retention_heads: {heads}\n")
     assert _heads_check(run, script).stdout.strip().endswith("ok")
+
+
+@pytest.mark.parametrize("k,width", [(12, 660), (24, 329), (48, 164)])
+def test_8b_v2_launchers_forward_selected_calibration(k, width):
+    suffix = "" if k == 12 else f"_k{k}"
+    folder = Path(__file__).resolve().parents[1] / "exp/qwen8b-32k"
+    for script, name, stage in (("majob.sh", f"arc_v2_256k{suffix}", "base"),
+                                ("eval.sh", f"eval_v2_final_int8_k{k}", "final")):
+        args = _eval_arguments(folder / f"{name}.yaml", script)
+        for key, value in (("log_kv_cluster_k_max", str(k)), ("log_kv_B_prime", str(width)),
+                           ("log_kv_kvar_lambda_path", f"calibration/v2/8b/{stage}/k{k}/lambda.json"),
+                           ("log_kv_group_budgets_path", f"calibration/v2/8b/{stage}/k{k}/group_budgets.json")):
+            assert args[args.index("--" + key) + 1] == value

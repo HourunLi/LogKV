@@ -210,6 +210,17 @@ def _validate_tokenizer(tokenizer: Tokenizer | None) -> None:
         raise ValueError("Tokenizer 为 None，请传入有效的 tokenizer_dir。")
 
 
+def _smoke_tokens(files, tokenizer, count):
+    for path in files:
+        for tokens in tokenize_source_file(path, tokenizer):
+            take = min(count, len(tokens))
+            yield tokens[:take]
+            count -= take
+            if not count:
+                return
+    raise ValueError(f"smoke source is short by {count} tokens")
+
+
 def prepare_tokenized_data(
     dataset_dir: str,
     dataset_name: str,
@@ -221,6 +232,7 @@ def prepare_tokenized_data(
     exclude_titles_file: str | None = None,
     output_root: str | None = None,
     min_document_tokens: int = 0,
+    smoke_tokens: int = 0,
 ) -> str:
     """
     使用 litdata.optimize 将数据编译为流式 chunks。
@@ -282,11 +294,11 @@ def prepare_tokenized_data(
     optimize(
         # parquet_format=None → tokenize_source_file 按每个文件自身路径推断格式，
         # 避免混合语料（tulu + 普通 text parquet）被统一成错误 schema。
-        fn=partial(tokenize_source_file, tokenizer=tokenizer, excluded_titles=excluded,
+        fn=partial(_smoke_tokens, tokenizer=tokenizer, count=smoke_tokens) if smoke_tokens else partial(tokenize_source_file, tokenizer=tokenizer, excluded_titles=excluded,
                    min_document_tokens=min_document_tokens),
-        inputs=all_files,
+        inputs=[all_files] if smoke_tokens else all_files,
         output_dir=out_dir,
-        num_workers=use_workers,
+        num_workers=1 if smoke_tokens else use_workers,
         chunk_bytes=chunk_bytes,
         item_loader=TokensLoader(block_size=block_size),
     )

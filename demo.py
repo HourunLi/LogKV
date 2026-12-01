@@ -258,7 +258,9 @@ def _copy_tokenizer_and_configs(src_dirs: list[str], dst: str) -> None:
             "directory that contains the tokenizer files."
         )
     for p in files.values():
-        shutil.copy(p, dst)
+        target = Path(dst) / os.path.basename(p)
+        if not target.exists() or not target.samefile(p):
+            shutil.copy(p, target)
 
 
 def _distributed_looks_multi_node() -> bool:

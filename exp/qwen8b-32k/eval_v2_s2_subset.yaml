@@ -1,0 +1,6 @@
+config: eval_v2_s2.yaml
+eval_tag: eval_v2_s2_subset
+eval_main: false
+eval_lengths: [128k, 1m]
+eval_suites: [ruler, babilong, books, turns, longbench2]
+long_limit: 50
