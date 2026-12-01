@@ -3,7 +3,7 @@
 The checkpoint frame owns the records, not a layer-global queue. It retains no
 full Q/K/V or ladder snapshots; op-log tensors are shared with the original
 context, together with CPU replay schedules. When enabled, a fifth record owns
-input entries and routing-state updates on their original device. Recompute contexts can
+input entries and routing-state updates, offloaded with checkpoint inputs when enabled. Recompute contexts can
 be entered again for retain_graph backward.
 """
 
@@ -16,6 +16,7 @@ from torch.utils.checkpoint import checkpoint
 
 
 _route_pass = ContextVar("logkv_checkpoint_route_pass", default=None)
+_offload_routes = ContextVar("logkv_offload_routes", default=False)
 
 
 class _RouteContext:
@@ -60,6 +61,10 @@ def checkpoint_route_replay(cache, signature):
     if any(part is None for part in log):
         raise RuntimeError("LogKV checkpoint routing record is incomplete")
     state[2] += 1
+    if len(log) == 5 and log[0].is_cuda:
+        updates = log[4]
+        if updates.tensors and updates.tensors[0].device.type == "cpu":
+            log = (*log[:4], type(updates)(updates.flushes, [t.to(log[0].device) for t in updates.tensors]))
     return log
 
 
@@ -68,13 +73,21 @@ def checkpoint_record_routes(cache, signature, log):
     if state is not None and not state[1]:
         if any(part is None for part in log):
             raise RuntimeError("LogKV checkpoint forward did not produce a complete routing record")
+        if _offload_routes.get() and len(log) == 5 and log[0].is_cuda:
+            updates = log[4]
+            updates.wait(log[0].device)
+            log = (*log[:4], type(updates)(updates.flushes, [t.cpu() for t in updates.tensors]))
         state[0].append((weakref.ref(cache), signature, log))
 
 
 def _offload_checkpoint_inputs(fn, *args, **kwargs):
     from torch.autograd.graph import save_on_cpu
-    with save_on_cpu(pin_memory=True):
-        return fn(*args, **kwargs)
+    token = _offload_routes.set(True)
+    try:
+        with save_on_cpu(pin_memory=True):
+            return fn(*args, **kwargs)
+    finally:
+        _offload_routes.reset(token)
 
 
 def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False):
