@@ -1059,6 +1059,14 @@ class Block(nn.Module):
             x = attention_output + x
             x_normed = self.norm_2(x)
 
+        chunk = self.config.train_mlp_chunk_size
+        if self.training and chunk > 0 and x.size(1) > chunk:
+            from torch.utils.checkpoint import checkpoint
+
+            # Recompute each token-local MLP tile independently during backward.
+            tiles = [checkpoint(self.mlp, part, use_reentrant=False)
+                     for part in x_normed.split(chunk, dim=1)]
+            return self.post_mlp_norm(torch.cat(tiles, dim=1)) + x
         return self.post_mlp_norm(self.mlp(x_normed)) + x
 
 

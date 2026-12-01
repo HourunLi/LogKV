@@ -92,6 +92,7 @@ class Config:
     mlp_class_name: Literal["GptNeoxMLP", "LLaMAMLP", "GemmaMLP", "LLaMAMoE"] = "GptNeoxMLP"
     gelu_approximate: str = "none"
     # Token-wise norm/MLP/residual chunks in eval + no-grad only; 0 preserves the original forward.
+    train_mlp_chunk_size: int = 0
     inference_mlp_chunk_size: int = 0
     n_expert: int = 0
     n_shared_expert: int | None = None

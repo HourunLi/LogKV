@@ -678,6 +678,7 @@ def main(
     log_kv_profile_steps: list[int] | None = None,
     activation_checkpointing: bool = True,
     checkpoint_input_offload: bool = False,
+    train_mlp_chunk_size: int = 0,
     # Reshard parameters/gradients promptly and avoid AdamW's tensor-list workspace.
     fsdp_low_memory: bool = False,
     # ── Eval ──
@@ -880,6 +881,7 @@ def main(
 
     # 2. Fabric setup
     config_obj = Config.from_name(arch_name)
+    config_obj.train_mlp_chunk_size = int(_o("train_mlp_chunk_size", train_mlp_chunk_size))
     config_obj.block_size = context_length
     rope_adjustments = _o("rope_adjustments", rope_adjustments)
     if rope_adjustments is not None:
