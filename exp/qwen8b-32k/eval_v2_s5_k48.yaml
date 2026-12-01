@@ -1,0 +1,5 @@
+config: eval_v2_s4.yaml
+eval_tag: v2_s5_k48
+log_kv_cluster_k_max: 48
+log_kv_B_prime: 164
+log_kv_kvar_lambda_path: calibration/v2/8b/current/lambda_k48.json

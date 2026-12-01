@@ -37,7 +37,7 @@ python logkv_v2_calibrate.py lambda "$CURRENT" calibration/v2/current/lambda.jso
 python logkv_v2_calibrate.py probe "$CURRENT" calibration/v2/current/head_scores.json --tokenizer-dir "$BASE"
 ```
 
-probe 对 50 条 16K 随机序列逐头统计重复片段的注意力命中率。重复 64 个 token 时，只计前 63 个查询。查询位置 n−64+i 的注意力峰值命中原段的 source+i+1 才得一分，共 3150 个预测。每组取其查询头最大值。依据这些分数确定角色配额，保存到 `calibration/v2/current/group_budgets.json`。训练前和训练后均须使用对应权重重新校准。Step 1.4 和 K 比较使用同一份当前 checkpoint 校准文件。
+probe 对 50 条 16K 随机序列逐头统计重复片段的注意力命中率。重复 64 个 token 时，只计前 63 个查询。查询位置 n−64+i 的注意力峰值命中原段的 source+i+1 才得一分，共 3150 个预测。每组取其查询头最大值。依据这些分数确定角色配额，保存到 `calibration/v2/current/group_budgets.json`。训练前和训练后均须使用对应权重重新校准。同一 checkpoint 的 K 比较共用组配额；λ 须按各档 K/B′ 拟合，K=24/48 分别读取 lambda_k24.json 和 lambda_k48.json。probe 可加 `--group-budgets-out` 直接按每组保底 512、剩余按分数比例分配生成配额。8B 正式实验与 1.7B smoke 的命令见 [ModelArts 运行步骤](logkv-v2-modelarts.md)。
 
 ```bash
 EVAL_MAIN=0 EVAL_LENGTHS=128k,1m EVAL_SUITES=ruler,babilong,books,turns,longbench2 LIMIT=50 \

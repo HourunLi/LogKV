@@ -1,0 +1,11 @@
+config: arc_v2_256k_k24.yaml
+eval_tag: v2_final_k24
+eval_main: true
+benchmark: null
+niah_benchmark: null
+limit: null
+long_limit: 100
+eval_lengths: [32k, 64k, 128k, 256k, 512k, 1m]
+log_kv_kvar_lambda_path: calibration/v2/8b/final/k24/lambda.json
+log_kv_group_budgets_path: calibration/v2/8b/final/k24/group_budgets.json
+config_overrides: {block_size: 33792, rope_adjustments: null}

@@ -32,7 +32,8 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
     dense = name in {"dense_niah_base.yaml", "eval_long_dense.yaml", "eval_full_dense.yaml"}
     if not dense:
         assert cfg["fsdp_low_memory"] is True
-        assert cfg["global_batch_size"] == 128 and cfg["micro_batch_size"] == 1
+        expected_batch = 16 if name.startswith(("arc_v2_", "eval_v2_final")) else 128
+        assert cfg["global_batch_size"] == expected_batch and cfg["micro_batch_size"] == 1
         assert cfg["arch_name"] == "Qwen/Qwen3-8B-Base" and cfg["ckpt_dir"] == BASE_8B
     else:
         assert cfg["checkpoint_dir"] == cfg["tokenizer_dir"] == BASE_8B
@@ -114,3 +115,26 @@ def test_full_launcher_help_and_invalid_args_do_not_start_evaluation(full_8b_lau
     result = subprocess.run(["bash", str(full_8b_launcher / "eval8b_full.sh"), *args], capture_output=True, text=True)
     assert result.returncode == status and "CONFIG=" not in result.stdout
     assert "Usage:" in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("k,width", [(12, 660), (24, 329), (48, 164)])
+def test_v2_checkpoint_and_calibration_follow_selected_k(k, width):
+    suffix = "" if k == 12 else f"_k{k}"
+    train = resolve(QWEN8B / f"arc_v2_256k{suffix}.yaml")
+    smoke = resolve(QWEN8B / f"arc_v2_smoke{suffix}.yaml")
+    final = resolve(QWEN8B / f"eval_v2_final_int8_k{k}.yaml")
+    current = resolve(QWEN8B / f"eval_v2_current_int8_k{k}.yaml")
+    for cfg in (train, smoke, final, current):
+        assert (cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"]) == (k, width)
+    assert train["checkpoint_input_offload"] and train["context_length"] == 262144
+    assert train["max_steps"] * train["global_batch_size"] == 9600
+    assert smoke["max_steps"] == 1 and not smoke["save_ckpt"]
+    assert smoke["log_kv_surprisal_precomputed"] == train["log_kv_surprisal_precomputed"]
+    assert final["save_path"] == train["save_path"] != smoke["save_path"]
+    assert current["save_path"] == SAVE_8B
+    assert current["log_kv_kvar_lambda_path"] == f"calibration/v2/8b/current/lambda{suffix}.json"
+    for cfg, stage in ((train, "base"), (final, "final")):
+        prefix = f"calibration/v2/8b/{stage}/k{k}/"
+        assert cfg["log_kv_kvar_lambda_path"] == prefix + "lambda.json"
+        assert cfg["log_kv_group_budgets_path"] == prefix + "group_budgets.json"
+    assert current["log_kv_budget_mode"] == final["log_kv_budget_mode"] == "direct_int8"

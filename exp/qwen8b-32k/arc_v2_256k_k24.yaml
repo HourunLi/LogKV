@@ -1,0 +1,10 @@
+config: arc_v2_256k.yaml
+expid: qwen8b-256k-v2-k24
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-v2-k24
+merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen8b-256k-v2-k24
+tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen8b-256k-v2-k24
+log_kv_cluster_k_max: 24
+log_kv_B_prime: 329
+log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_base_k24_surprisal
+log_kv_kvar_lambda_path: calibration/v2/8b/base/k24/lambda.json
+log_kv_group_budgets_path: calibration/v2/8b/base/k24/group_budgets.json

@@ -1,0 +1,36 @@
+config: arc_gamma_k12_b128_p1024_2k.yaml
+expid: qwen8b-256k-v2-k12
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-v2-k12
+merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen8b-256k-v2-k12
+tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen8b-256k-v2-k12
+log_kv_cluster_k_max: 12
+log_kv_B_prime: 660
+log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_base_k12_surprisal
+log_kv_kvar_lambda_path: calibration/v2/8b/base/k12/lambda.json
+log_kv_group_budgets_path: calibration/v2/8b/base/k12/group_budgets.json
+data_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_filtered
+context_length: 262144
+rope_adjustments: {factor: 8, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
+checkpoint_input_offload: true
+global_batch_size: 16
+micro_batch_size: 1
+max_steps: 600
+warmup_steps: 50
+save_interval: 200
+learning_rate: 5e-6
+min_lr: 3e-6
+synthetic_retrieval_prob: 0.3
+log_kv_gamma_surprisal: word_first
+log_kv_alpha_exact_tokens: 4096
+log_kv_gamma_level_slack: 0
+log_kv_semantic_anchor_mode: post_rope_mean
+log_kv_budget_mode: direct
+log_kv_storage_bits: 8
+log_kv_sink_tokens: 4
+log_kv_shared_tier: true
+log_kv_private_cap: 64
+log_kv_kvar_bands: 8
+log_kv_gamma_cue_tokens: 0
+log_kv_gamma_query_cue: false
+# Final evaluation uses the recalibrated eval_v2_final YAML.
+eval_lengths: []

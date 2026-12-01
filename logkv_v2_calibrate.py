@@ -63,12 +63,31 @@ def write_lambda(output, accum):
     output.write_text(json.dumps(np.clip(accum[:, 0] / accum[:, 1], 0, 1.5).tolist(), indent=2) + "\n")
 
 
+def group_budgets(scores):
+    """Apportion 32,768 exact slots per layer, breaking equal remainders by KV group index."""
+    layers = []
+    for row in scores:
+        if len(row) != 8 or not np.isfinite(row).all() or (row < 0).any():
+            raise ValueError("expected eight nonnegative, finite KV group scores")
+        if row.sum() == 0:
+            layers.append([4096] * 8)
+            continue
+        share = 512 + (32768 - 8 * 512) * row / row.sum()
+        quota = np.floor(share).astype(int)
+        order = np.argsort(-(share - quota), kind="stable")
+        quota[order[:32768 - quota.sum()]] += 1
+        layers.append(quota.tolist())
+    return layers
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["probe", "lambda", "dump", "fit"])
     parser.add_argument("checkpoint")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--group-budgets-out", type=Path, help="also save per-group exact quotas in probe mode")
+    parser.add_argument("--arch", default="Qwen/Qwen3-1.7B-Base")
     parser.add_argument("--tokenizer-dir")
     parser.add_argument("--dump-dir", type=Path, help="directory of per-book, per-layer calibration tensors")
     parser.add_argument("--books", nargs=2, type=Path, help="two held-out UTF-8 book files")
@@ -76,6 +95,8 @@ def main():
     parser.add_argument("--clusters", type=int, default=12)
     args = parser.parse_args()
     probe = args.mode == "probe"
+    if args.group_budgets_out and not probe:
+        parser.error("--group-budgets-out requires probe mode")
     n, tail = (16384, 64) if probe else (131072, 256)
     adjustments = None if probe else dict(factor=4, beta_fast=32, beta_slow=1, original_max_seq_len=32768)
     if args.mode == "fit":
@@ -95,7 +116,7 @@ def main():
         return
     if args.mode == "dump":
         args.output.mkdir(parents=True, exist_ok=False)
-    lm = LogKVLM(args.checkpoint, tokenizer_dir=args.tokenizer_dir, arch_name="Qwen/Qwen3-1.7B-Base",
+    lm = LogKVLM(args.checkpoint, tokenizer_dir=args.tokenizer_dir, arch_name=args.arch,
                  log_kv_dense_mode=True,
                  config_overrides={"block_size": n, "rope_adjustments": adjustments})
     cfg = lm.config
@@ -147,6 +168,9 @@ def main():
         return
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result.tolist(), indent=2) + "\n")
+    if args.group_budgets_out:
+        args.group_budgets_out.parent.mkdir(parents=True, exist_ok=True)
+        args.group_budgets_out.write_text(json.dumps(group_budgets(result), indent=2) + "\n")
 
 
 if __name__ == "__main__":
