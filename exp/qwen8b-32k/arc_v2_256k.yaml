@@ -12,7 +12,7 @@ data_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/
 context_length: 262144
 rope_adjustments: {factor: 8, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
 checkpoint_input_offload: true
-train_mlp_chunk_size: 65536
+train_mlp_chunk_size: 32768
 global_batch_size: 16
 micro_batch_size: 1
 max_steps: 600

@@ -9,4 +9,4 @@ precompute_local_dir: /tmp
 
 # Keep 256K block checkpoint inputs in host memory during the training step.
 checkpoint_input_offload: true
-train_mlp_chunk_size: 65536
+train_mlp_chunk_size: 32768

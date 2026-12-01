@@ -1051,6 +1051,23 @@ class Block(nn.Module):
                 residual[:, start:end].add_(self.post_mlp_norm(self.mlp(part.contiguous())))
             return residual
 
+        chunk = self.config.train_mlp_chunk_size
+        if self.training and chunk > 0 and x.size(1) > chunk:
+            from torch.utils.checkpoint import checkpoint
+
+            shared_norm = self.config.parallel_residual and self.config.shared_attention_norm
+            residual = attention_output + x
+            source = (x_normed if shared_norm else x) if self.config.parallel_residual else residual
+            del attention_output, x_normed, x
+
+            def mlp_tile(part, skip):
+                if not shared_norm:
+                    part = self.norm_2(part)
+                return self.post_mlp_norm(self.mlp(part)) + skip
+
+            return torch.cat([checkpoint(mlp_tile, part, skip, use_reentrant=False)
+                              for part, skip in zip(source.split(chunk, 1), residual.split(chunk, 1))], dim=1)
+
         if self.config.parallel_residual:
             if not self.config.shared_attention_norm:
                 x_normed = self.norm_2(x)
@@ -1059,14 +1076,6 @@ class Block(nn.Module):
             x = attention_output + x
             x_normed = self.norm_2(x)
 
-        chunk = self.config.train_mlp_chunk_size
-        if self.training and chunk > 0 and x.size(1) > chunk:
-            from torch.utils.checkpoint import checkpoint
-
-            # Recompute each token-local MLP tile independently during backward.
-            tiles = [checkpoint(self.mlp, part, use_reentrant=False)
-                     for part in x_normed.split(chunk, dim=1)]
-            return self.post_mlp_norm(torch.cat(tiles, dim=1)) + x
         return self.post_mlp_norm(self.mlp(x_normed)) + x
 
 
