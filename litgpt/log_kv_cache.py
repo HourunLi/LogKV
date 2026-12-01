@@ -1310,6 +1310,14 @@ class LogStructuredKVCache(nn.Module):
         # feed it is pure overhead. See ``log_kv_chunk_attention``. Guarded by
         # the ``second_order`` property below — set the backing field directly
         # here since a fresh cache has nothing for the guard to protect.
+        track_rounds = (storage_bits == 8 and not self.real_int8 and self.alpha_exact_tokens
+                        and self.gamma_level0_reinsert and self._semantic_hard_cap() == math.inf
+                        and self._semantic_attach_one_transfer and not self.semantic_legacy_route
+                        and not self.semantic_unified_route and k_dim == v_dim == 128
+                        and self.level_k.is_cuda and _triton_updates() is not None)
+        for name, tensor in (("sim_round_ladder", self.level_k), ("sim_round_pool", getattr(self, "alpha_k_raw", None))):
+            self.register_buffer(name, torch.zeros(tensor.shape[:-1], dtype=torch.bool, device=device)
+                                 if track_rounds else None, persistent=False)
         self._second_order: bool = self.allocate_second_order
 
     # ------------------------------------------------------------------
@@ -2193,6 +2201,12 @@ class LogStructuredKVCache(nn.Module):
 
             # Fill first: an overflowing lane's pooled rows include the slots this
             # very step just topped up.
+            if self.sim_round_ladder is not None:
+                flags = self.sim_round_ladder.flatten()
+                flags.index_fill_(0, fd, True)
+                flags.index_fill_(0, sd, True)
+                for i, _, _ in overflow_top:
+                    self.sim_round_ladder[(*lanes[i], ell)].fill_(True)
             if fd.numel():
                 if fused is not None:
                     fused.fill(fields, stage, fs, fd)
@@ -4241,7 +4255,7 @@ class LogStructuredKVCache(nn.Module):
     _route_overlap = os.environ.get("LOGKV_ROUTE_OVERLAP", "0") == "1"
     _ROUTE_STREAMS: dict = {}
 
-    def _route_decision_stream(self, k_raw, v):
+    def _route_decision_stream(self, k_raw, v, positions):
         """High-priority side stream ordered after the previous flush, or None.
 
         A flush's decisions read only its archived K/V and the cluster state
@@ -4258,6 +4272,9 @@ class LogStructuredKVCache(nn.Module):
                 or self.semantic_legacy_route or self._semantic_hard_cap() != math.inf or self.K_max == 1
                 or not self._semantic_attach_one_transfer or getattr(self, "_semantic_scalar_dirty", None)
                 or k_raw.data_ptr() != self.recent_k_raw.data_ptr() or v.data_ptr() != self.recent_v.data_ptr()
+                or positions.data_ptr() != self.recent_pos.data_ptr()
+                or positions.stride() != self.recent_pos.stride()
+                or k_raw.stride() != self.recent_k_raw.stride() or v.stride() != self.recent_v.stride()
                 or k_raw.size(2) > self._route_ready_rows):
             return None
         stream = self._ROUTE_STREAMS.get(device)
@@ -4392,42 +4409,79 @@ class LogStructuredKVCache(nn.Module):
                                                       self.gamma_query_cue, self.gamma_literals)) else None
         batch, groups = k.shape[:2]
         from litgpt.log_kv_int8 import encode, exact_group, exact_prefix
-        old_k, old_v, old_pos, _ = exact_prefix(self, width)
-        keys_all = torch.cat((old_k, k), 2)
-        values_all = torch.cat((old_v, v), 2)
         cut = cut_spans(self._alpha_spans, self._alpha_positions,
                         [row for row in positions_host for _ in range(groups)],
                         [row for row in ends for _ in range(groups)], width, self.alpha_span_max_tokens, self.sink_tokens)
         if cut is None:
             return
-        scores = score_spans(keys_all.flatten(0, 1).unsqueeze(1), values_all.flatten(0, 1).unsqueeze(1),
-                             cut, beta_novelty=self.beta_novelty, centroids=self.centroid.flatten(0, 1).unsqueeze(1),
-                             centroid_valid=self.alive.flatten(0, 1).unsqueeze(1)).cpu().numpy()
-        lengths = [len(row) for row in cut.length_rows]
-        score_rows = np.split(scores, np.cumsum(lengths)[:-1])
-        archives = []
-        for g, budget in enumerate(self.group_budgets):
-            keys, values = keys_all[:, g:g+1], values_all[:, g:g+1]
-            pos = torch.cat((old_pos[:, g], positions), dim=1)
-            group_cut = SpanCut(*(getattr(cut, name)[g::groups] for name in cut.__dataclass_fields__))
-            group_scores = np.concatenate(score_rows[g::groups])
-            if cues is not None:
-                group_scores = add_cue_values(group_cut, group_scores, *cues)
-            selection = choose_spans(group_cut, group_scores, budget, self.sink_tokens)
-            self._alpha_spans[g::self.n_groups] = selection.spans
-            self._alpha_positions[g::self.n_groups] = selection.positions
-            counts = list(map(len, selection.archive))
-            archived = max(counts)
-            ak = k.new_zeros(self.batch_size, 1, archived, self.k_dim)
-            av = v.new_zeros(self.batch_size, 1, archived, self.v_dim)
-            host = np.zeros((self.batch_size, archived), dtype=np.int64)
-            group = exact_group(self, g) if self.real_int8 else g
+        side = None
+        if not record and self._active_updates is None:
+            side = self._route_decision_stream(k, v, positions)
+        with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
+            old_k, old_v, old_pos, _ = exact_prefix(self, width)
+            keys_all = torch.cat((old_k, k), 2)
+            values_all = torch.cat((old_v, v), 2)
+            scores = score_spans(keys_all.flatten(0, 1).unsqueeze(1), values_all.flatten(0, 1).unsqueeze(1),
+                                 cut, beta_novelty=self.beta_novelty, centroids=self.centroid.flatten(0, 1).unsqueeze(1),
+                                 centroid_valid=self.alive.flatten(0, 1).unsqueeze(1)).cpu().numpy()
+            lengths = [len(row) for row in cut.length_rows]
+            score_rows = np.split(scores, np.cumsum(lengths)[:-1])
+            archives, kept = [], []
+            cue_cache = {} if cues is not None and self.gamma_surprisal == "word_first" and cues[0] is self.surprisal_stream else None
+            for g, budget in enumerate(self.group_budgets):
+                keys, values = keys_all[:, g:g+1], values_all[:, g:g+1]
+                pos = torch.cat((old_pos[:, g], positions), dim=1)
+                group_cut = SpanCut(*(getattr(cut, name)[g::groups] for name in cut.__dataclass_fields__))
+                group_scores = np.concatenate(score_rows[g::groups])
+                if cues is not None:
+                    group_scores = add_cue_values(group_cut, group_scores, *cues, new_values=cue_cache, old_width=width)
+                selection = choose_spans(group_cut, group_scores, budget, self.sink_tokens)
+                self._alpha_spans[g::self.n_groups] = selection.spans
+                self._alpha_positions[g::self.n_groups] = selection.positions
+                counts = list(map(len, selection.archive))
+                archived = max(counts)
+                ak = k.new_zeros(self.batch_size, 1, archived, self.k_dim)
+                av = v.new_zeros(self.batch_size, 1, archived, self.v_dim)
+                host = np.zeros((self.batch_size, archived), dtype=np.int64)
+                group = exact_group(self, g) if self.real_int8 else g
+                selected_rows = []
+                kept.append((group, selected_rows))
+                for b, (keep, archive) in enumerate(zip(selection.keep, selection.archive)):
+                    n = len(keep)
+                    max_kept = max(max_kept, n)
+                    keep_idx = _upload(np.asarray(keep, dtype=np.int64), k.device)
+                    key, value = keys[b, 0, keep_idx], values[b, 0, keep_idx]
+                    selected_rows.append((key, value, pos[b, keep_idx]))
+                    if len(archive):
+                        idx = _upload(np.asarray(archive, dtype=np.int64), k.device)
+                        ak[b, 0, :len(archive)] = keys[b, 0, idx]
+                        av[b, 0, :len(archive)] = values[b, 0, idx]
+                        host[b, :len(archive)] = selection.archive_positions[b]
+                archives.append((ak, av, host, counts))
+            longest = max(item[2].shape[1] for item in archives)
+            if longest:
+                ak = k.new_zeros(batch, groups, longest, self.k_dim)
+                host = np.zeros((batch, groups, longest), dtype=np.int64)
+                counts = np.empty((batch, groups), dtype=np.int64)
+                for g, (keys, _, positions_g, counts_g) in enumerate(archives):
+                    n = positions_g.shape[1]
+                    ak[:, g, :n] = keys[:, 0]
+                    host[:, g, :n] = positions_g
+                    counts[:, g] = counts_g
+                host = host.reshape(batch * groups, longest)
+                device_pos = _upload(host, k.device)
+                assign, order, _ = self._semantic_attach_decide(ak.reshape(-1, 1, longest, self.k_dim),
+                                                                 device_pos, host, counts.ravel(), None)
+        if side is not None:
+            main = torch.cuda.current_stream(k.device)
+            main.wait_stream(side)
+        for g, (group, selected_rows) in enumerate(kept):
             self.alpha_valid[:, group].zero_()
-            for b, (keep, archive) in enumerate(zip(selection.keep, selection.archive)):
-                n = len(keep)
-                max_kept = max(max_kept, n)
-                keep_idx = _upload(np.asarray(keep, dtype=np.int64), k.device)
-                key, value = keys[b, 0, keep_idx], values[b, 0, keep_idx]
+            for b, (key, value, pos) in enumerate(selected_rows):
+                if side is not None:
+                    for tensor in (key, value, pos):
+                        tensor.record_stream(main)
+                n = len(pos)
                 if self.real_int8:
                     dst = (b, slice(group.start, group.start + n))
                     key, self.alpha_k_raw_scale[dst] = encode(key)
@@ -4435,28 +4489,14 @@ class LogStructuredKVCache(nn.Module):
                 else:
                     dst = (b, g, slice(0, n))
                 self.alpha_k_raw[dst], self.alpha_v[dst] = key, value
-                self.alpha_pos[dst] = pos[b, keep_idx]
+                self.alpha_pos[dst] = pos
                 self.alpha_valid[dst] = True
-                if len(archive):
-                    idx = _upload(np.asarray(archive, dtype=np.int64), k.device)
-                    ak[b, 0, :len(archive)] = keys[b, 0, idx]
-                    av[b, 0, :len(archive)] = values[b, 0, idx]
-                    host[b, :len(archive)] = selection.archive_positions[b]
-            archives.append((ak, av, host, counts))
-        longest = max(item[2].shape[1] for item in archives)
         if longest:
-            ak = k.new_zeros(batch, groups, longest, self.k_dim)
-            host = np.zeros((batch, groups, longest), dtype=np.int64)
-            counts = np.empty((batch, groups), dtype=np.int64)
-            for g, (keys, _, positions_g, counts_g) in enumerate(archives):
-                n = positions_g.shape[1]
-                ak[:, g, :n] = keys[:, 0]
-                host[:, g, :n] = positions_g
-                counts[:, g] = counts_g
-            host = host.reshape(batch * groups, longest)
-            device_pos = _upload(host, k.device)
-            assign, order, _ = self._semantic_attach_decide(ak.reshape(-1, 1, longest, self.k_dim),
-                                                             device_pos, host, counts.ravel(), None)
+            if side is not None:
+                device_pos.record_stream(main)
+                for keys, values, _, _ in archives:
+                    keys.record_stream(main)
+                    values.record_stream(main)
             for g, (keys, values, positions_g, counts_g) in enumerate(archives):
                 if positions_g.shape[1]:
                     # Padding sorts after live entries. Commit in the original group order.
@@ -4476,7 +4516,7 @@ class LogStructuredKVCache(nn.Module):
         cues = (self._gamma_cues(positions_host)
                 if self.gamma_cue_tokens or self.gamma_query_cue or self.gamma_literals or self.gamma_surprisal
                 else None)
-        side = self._route_decision_stream(k, v)
+        side = self._route_decision_stream(k, v, positions)
         with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
             # Snapshots: the pool is rewritten below from these sources.
             keys = torch.cat((self.alpha_k_raw[:, :, :old_width], k), dim=2)
@@ -5557,7 +5597,24 @@ class LogStructuredKVCache(nn.Module):
                            "_semantic_level0_phase", "_semantic_n_total", "_semantic_ward_dirty")
 
     def route_and_flush_batch(self, *args, **kwargs) -> None:
-        self._flush_with_replay(*args, **kwargs)
+        if os.environ.get("LOGKV_PREFILL_PROFILE_DIR"):
+            with torch.profiler.record_function("logkv/route_and_flush_batch"):
+                return self._flush_and_round(*args, **kwargs)
+        return self._flush_and_round(*args, **kwargs)
+
+    def _flush_and_round(self, *args, **kwargs) -> None:
+        try:
+            self._flush_with_replay(*args, **kwargs)
+        finally:
+            # Only the recent-window shift records fresh coverage after the commits and rounding.
+            self._route_ready_rows = 0
+        if self.sim_round_ladder is not None and self.level_k.is_cuda:
+            fused = _triton_updates()
+            fused.round_rows(self.level_k, self.level_v, self.sim_round_ladder)
+            valid = self.alpha_valid if self.group_budgets else self.alpha_valid[:, None]
+            self.sim_round_pool.logical_or_(valid)
+            fused.round_rows(self.alpha_k_raw, self.alpha_v, self.sim_round_pool)
+            return
         if self.storage_bits == 8 and not self.real_int8:
             with torch.no_grad():
                 for name in ("level_k", "level_v", "alpha_k_raw", "alpha_v"):
@@ -5774,7 +5831,7 @@ class LogStructuredKVCache(nn.Module):
             return
 
         self._semantic_route_three_phase(k_raw, v, positions, positions_host, record=record_op_log,
-                                         stream=self._route_decision_stream(k_raw, v))
+                                         stream=self._route_decision_stream(k_raw, v, positions))
 
 
     # ------------------------------------------------------------------
@@ -6882,7 +6939,13 @@ class LogStructuredKVCache(nn.Module):
     def _apply(self, fn, recurse=True):
         self._mid_decode_state = None
         self._mid_flash_support = None
-        return super()._apply(fn, recurse=recurse)
+        self._route_ready = None
+        previous = self.level_k.dtype, self.level_k.device
+        result = super()._apply(fn, recurse=recurse)
+        if self.sim_round_ladder is not None and previous != (self.level_k.dtype, self.level_k.device):
+            self.sim_round_ladder.fill_(True)
+            self.sim_round_pool.fill_(True)
+        return result
 
     def _convert_dtype(self, dtype: torch.dtype) -> None:
         """Reconcile all data buffers with the activation dtype.
@@ -6902,6 +6965,7 @@ class LogStructuredKVCache(nn.Module):
         if self.recent_k.dtype == dtype:
             return
         self._mid_decode_state = None
+        self._route_ready = None
         self.recent_k = self.recent_k.to(dtype)
         self.recent_v = self.recent_v.to(dtype)
         if self.semantic_clusters:
@@ -6911,6 +6975,9 @@ class LogStructuredKVCache(nn.Module):
         if self.alpha_exact_tokens:
             self.alpha_k_raw = self.alpha_k_raw.to(dtype)
             self.alpha_v = self.alpha_v.to(dtype)
+        if self.sim_round_ladder is not None:
+            self.sim_round_ladder.fill_(True)
+            self.sim_round_pool.fill_(True)
         self.level_k = self.level_k.to(dtype)
         self.level_v = self.level_v.to(dtype)
         if self.allocate_second_order:
@@ -6944,6 +7011,9 @@ class LogStructuredKVCache(nn.Module):
         self._route_ready = None
         self.level_k.zero_()
         self.level_v.zero_()
+        if self.sim_round_ladder is not None:
+            self.sim_round_ladder.zero_()
+            self.sim_round_pool.zero_()
         self.level_w.zero_()
         if self.level_imp is not None:
             self.level_imp.zero_()
@@ -7440,7 +7510,7 @@ def _rope_cache_key(tensor):
 
 
 def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix):
-    if (cache.real_int8 and plan is None and not torch.is_grad_enabled() and q.is_cuda
+    if (cache.real_int8 and q.size(2) <= 4 and plan is None and not torch.is_grad_enabled() and q.is_cuda
             and cache.semantic_pack_backend != "torch" and cache.slot_k_dim == cache.k_dim
             and cache.cos_cache.dtype in (q.dtype, torch.float32) and cache.sin_cache.dtype == cache.cos_cache.dtype
             and (cache.semantic_pack_backend == "triton" or _triton_updates() is not None)):

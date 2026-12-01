@@ -35,30 +35,43 @@ def _cache():
 
 def _window(buffer, rows, offset=0):
     # Stands in for a CUDA slice of the recent window (no GPU needed).
-    return SimpleNamespace(device=CUDA, data_ptr=lambda: buffer.data_ptr() + offset, size=lambda dim: rows)
+    return SimpleNamespace(device=CUDA, data_ptr=lambda: buffer.data_ptr() + offset, size=lambda dim: rows, stride=buffer.stride)
 
 
 def test_side_stream_needs_rows_that_existed_at_the_event():
     cache, stream = _cache()
     k, v = _window(cache.recent_k_raw, 16), _window(cache.recent_v, 16)
-    assert cache._route_decision_stream(k, v) is stream and stream.waited == [cache._route_ready]
+    pos = _window(cache.recent_pos, 16)
+    assert cache._route_decision_stream(k, v, pos) is stream and stream.waited == [cache._route_ready]
     # An unaligned chunk appended rows after the event: stay on the main stream.
     cache._route_ready_rows = 8
-    assert cache._route_decision_stream(k, v) is None
+    assert cache._route_decision_stream(k, v, pos) is None
     cache._route_ready_rows = 16
     # Inputs that are not the flush loop's own window keep the main stream.
-    assert cache._route_decision_stream(_window(cache.recent_k_raw, 16, 4), v) is None
-    assert cache._route_decision_stream(k, _window(cache.recent_k_raw, 16)) is None
+    assert cache._route_decision_stream(_window(cache.recent_k_raw, 16, 4), v, pos) is None
+    assert cache._route_decision_stream(k, _window(cache.recent_k_raw, 16), pos) is None
+    for tensor in (k, v, pos):
+        original = tensor.stride
+        tensor.stride = lambda: tuple(x * 2 for x in original())
+        assert cache._route_decision_stream(k, v, pos) is None
+        tensor.stride = original
     # Off, before the first flush, or on another route.
     cache._route_ready = None
-    assert cache._route_decision_stream(k, v) is None
+    assert cache._route_decision_stream(k, v, pos) is None
     cache._route_ready = object()
     cache.semantic_unified_route = True
-    assert cache._route_decision_stream(k, v) is None
+    assert cache._route_decision_stream(k, v, pos) is None
     cache.semantic_unified_route = False
     cache._route_overlap = False
-    assert cache._route_decision_stream(k, v) is None
+    assert cache._route_decision_stream(k, v, pos) is None
     assert len(stream.waited) == 1
+
+
+def test_direct_flush_invalidates_previous_ready_rows(monkeypatch):
+    cache, _ = _cache()
+    monkeypatch.setattr(cache, "_flush_with_replay", lambda: None)
+    cache.route_and_flush_batch()
+    assert cache._route_ready_rows == 0
 
 
 def test_ready_event_records_the_window_rows(monkeypatch):

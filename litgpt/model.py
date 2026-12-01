@@ -212,6 +212,20 @@ class GPT(nn.Module):
         if self.config.scale_embeddings:
             x = x * torch.tensor(self.config.n_embd**0.5, dtype=x.dtype)
 
+        deferred = None
+        if input_pos is not None and T > 4 and idx.is_cuda and not self.training and not torch.is_grad_enabled():
+            first = self.transformer.h[0].attn
+            if isinstance(first.kv_cache, LogStructuredKVCache) and first.kv_cache.group_budgets and first.kv_cache._route_overlap:
+                if all(isinstance(block.attn.kv_cache, LogStructuredKVCache)
+                       and block.attn.kv_cache.group_budgets and block.attn.kv_cache._route_overlap
+                       and block.attn._log_kv_pending is None
+                       and block.attn.kv_cache.token_count == first.kv_cache.token_count
+                       and T <= min(block.attn.log_kv_prefill_block, block.attn.kv_cache.recent_size)
+                       for block in self.transformer.h):
+                    first._assert_log_kv_input_pos_contiguous(input_pos, T)
+                    deferred = []
+                    span_kwargs["deferred_updates"] = deferred
+
         for block_idx, block in enumerate(self.transformer.h):
             if self.config.rope_indices is not None:
                 x = block(
@@ -225,6 +239,10 @@ class GPT(nn.Module):
                 )
             else:
                 x = block(x, cos, sin, mask, input_pos, input_pos_maxp1, **span_kwargs)
+            if deferred is not None and block_idx and deferred:
+                deferred.pop(0)()
+        if deferred:
+            deferred.pop()()
         if lm_head_start is not None:
             # Drop hidden states the caller does not need logits for BEFORE the
             # O(T x vocab) projection — the transformer stack above already ran
@@ -985,6 +1003,7 @@ class Block(nn.Module):
         input_pos: torch.Tensor | None = None,
         input_pos_maxp1: int | None = None,
         span_ends: list[list[bool]] | None = None,
+        deferred_updates: list | None = None,
     ) -> torch.Tensor:
         """
         Non-parallel residual       Parallel residual
@@ -1009,6 +1028,7 @@ class Block(nn.Module):
 
         x_normed = self.norm_1(x)
         attention_output = self.attn(x_normed, cos, sin, mask, input_pos, input_pos_maxp1,
+                                     **({"deferred_updates": deferred_updates} if deferred_updates is not None else {}),
                                      **({"span_ends": span_ends} if span_ends is not None else {}))
         attention_output = self.post_attention_norm(attention_output)
 
@@ -1113,6 +1133,7 @@ class CausalSelfAttention(nn.Module):
         input_pos: torch.Tensor | None = None,
         input_pos_maxp1: int | None = None,
         span_ends: list[list[bool]] | None = None,
+        deferred_updates: list | None = None,
     ) -> torch.Tensor:
         # Notation:
         # - B          | batch size
@@ -1217,12 +1238,14 @@ class CausalSelfAttention(nn.Module):
                 raise TypeError("You need to call `gpt.set_kv_cache()`")
 
             if isinstance(self.kv_cache, LogStructuredKVCache):
-                self._assert_log_kv_input_pos_contiguous(input_pos, T)
+                if deferred_updates is None:
+                    self._assert_log_kv_input_pos_contiguous(input_pos, T)
                 # Inference uses the same streaming chunker for prefill and decode.
                 # A trailing single token is kept pending so an odd-length prompt
                 # pairs with the first decode token, matching training chunks.
                 return self._log_kv_training_forward(
-                    q, k, v, B, T, reset_cache=False, defer_last_single=True, k_raw=k_raw, input_pos=input_pos, span_ends=span_ends
+                    q, k, v, B, T, reset_cache=False, defer_last_single=True, k_raw=k_raw, input_pos=input_pos, span_ends=span_ends,
+                    deferred_updates=deferred_updates
                 )
 
             if self.apply_sliding_window_attention:
@@ -1427,6 +1450,7 @@ class CausalSelfAttention(nn.Module):
         k_raw: torch.Tensor | None = None,
         span_ends: list[list[bool]] | None = None,
         input_pos: torch.Tensor | None = None,
+        deferred_updates: list | None = None,
     ) -> torch.Tensor:
         """Reference forward simulating the logKV streaming compaction with a
         sliding window.
@@ -1598,13 +1622,17 @@ class CausalSelfAttention(nn.Module):
                 outputs.append(y_blk)
 
                 if commit_end > start:
-                    cache.add_recent(
+                    add = partial(cache.add_recent,
                         k[:, :, start:commit_end, :].detach(),
                         v[:, :, start:commit_end, :].detach(),
                         k_raw=k_raw[:, :, start:commit_end, :].detach() if cache.semantic_clusters else None,
-                        input_pos=_pos_slice(start, commit_end),
+                        input_pos=_pos_slice(start, commit_end) if deferred_updates is None else None,
                         span_ends=[row[start:commit_end] for row in span_ends] if span_ends is not None else None,
                     )
+                    if deferred_updates is None:
+                        add()
+                    else:
+                        deferred_updates.append(add)
                 if defer_tail:
                     # A detached slice would pin the full prefill projection until the next decode.
                     pending = (k[:, :, commit_end:block_end].detach().clone(),

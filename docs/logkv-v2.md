@@ -93,7 +93,7 @@ BENCHMARKS=none NIAH_BENCHMARKS=none EVAL_LENGTHS=none bash majob.sh "$CFG"
 
 计入 bf16 近期窗口（含 raw K 和位置）、质心、Ward 矩阵及其他路由张量，每层另加 `4096·(3·8·128·2+8) + 8·(537·K+4·K²+4)` 字节。512K / 1M 三组每层已注册缓存因此分别为 **173,412,452、173,058,116、172,798,148** 字节，排除共享 RoPE 表。这是按布局计算的容量。待提交 token、解码临时工作区、诊断计数器和分配器开销另计，运行显存以 CUDA 峰值为准。
 
-CUDA 无梯度推理通过 Triton 在线累加各段注意力，读取阶梯时加入质量与方差修正，读取精确槽时按原位置旋转 K。短查询对长前缀分段归并。显式选择 torch 后端可用解码后打包的路径做数值对照。
+CUDA 无梯度推理时，最多 4 个查询的解码使用融合读取。较长的 prefill 用 Triton 直接从 int8 码和组 scale 打包，再调用 SDPA，在设备支持时使用 Flash。两条路径均保留质量与方差修正、精确池原位置 RoPE 和因果掩码。显式选择 torch 后端可生成对照。prefill 的 K/V 打包工作区随当前层使用后释放；batch=1、8 组、65,536 个打包槽、144 维 bf16 时约为 288 MiB，计入运行峰值。
 
 以下为 K=12、Phase 2 权重的配对评测；K=24/48 将第一项换为对应的 `eval_v2_final_k24` 或 `eval_v2_final_k48`，第二项替换相同 K。两次使用同一设备、样本和校准产物。
 
@@ -106,3 +106,21 @@ done
 ```
 
 逐套件比较质量，同时记录 cache_budget、CUDA 实际峰值、首 token 时间和每个解码 token 耗时。实体 int8 的质量差异和速度收益以配对实测为准。
+
+### Prefill 性能检查
+
+`LOGKV_ROUTE_OVERLAP=1` 对 v2 分组池开启侧流决策，并在下一个层的注意力与 MLP 入队后提交前一层的更新。最后一层在当前块返回前提交。适用条件是 CUDA 无梯度推理、当前块只需一次注意力且无上一块待配对的 token。未对齐的归档依照事件覆盖范围回到主流。训练仍按原层顺序提交。模拟 int8 的 128 维 attach 配置在 CUDA 上为阶梯和精确池每行各用一个 bool 标志，已舍入到稳定值的未写行可跳过。实体 int8 配置不分配这两项。
+
+目标 GPU 上先做一致性检查，再用同一配置和样本比较开关耗时。下面示例使用已有 checkpoint 的 K=12 配置。
+
+```bash
+python unused/check_route_overlap.py --group-pool
+python -m pytest -q tests/test_log_kv_update_replay.py -k 'int8 or prefill_pipeline'
+D=exp/qwen1.7b-32k
+for n in 128k 1m; do
+    LOGKV_ROUTE_OVERLAP=0 LOGKV_PREFILL_PROFILE_DIR="./profiles/$n" LIMIT=1 \
+        EVAL_MAIN=0 EVAL_LENGTHS="$n" EVAL_SUITES=ruler bash eval.sh "$D/eval_v2_current_int8_k12.yaml"
+done
+```
+
+profile 对 rank 0 每个评测进程首次从位置 0 开始的分块 prefill 记录实际 token 数、墙钟时间、attention 与 pack 的 CUDA 活动总时长、GPU 空闲比例（墙钟时间扣除 CUDA 活动区间并集）及 route 的 host 时间。侧流与主流重叠时各项不能相加。正式计时不设 `LOGKV_PREFILL_PROFILE_DIR`，用 `LIMIT=2` 分别测 `LOGKV_ROUTE_OVERLAP=0/1`，保留两次的结果和 CUDA 峰值。

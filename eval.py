@@ -1675,6 +1675,40 @@ class LogKVLM(LM):
     def _forward(self, tokens, start, lm_head_start):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks
         of ``_prefill_chunk()`` tokens when the input is longer."""
+        profile_dir = os.environ.get("LOGKV_PREFILL_PROFILE_DIR")
+        if (profile_dir and start == 0 and tokens.is_cuda and _global_rank() == 0
+                and not getattr(self, "_prefill_profiled", False)):
+            self._prefill_profiled = True
+            torch.cuda.synchronize(tokens.device)
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                                    torch.profiler.ProfilerActivity.CUDA]) as profile:
+                begin = time.perf_counter()
+                out = self._forward_chunks(tokens, start, lm_head_start)
+                torch.cuda.synchronize(tokens.device)
+                elapsed = time.perf_counter() - begin
+            recorded = profile.events()
+            route_us = sum(e.cpu_time_total for e in recorded if e.name == "logkv/route_and_flush_batch")
+            events = sorted((e for e in recorded if e.device_type == torch.autograd.DeviceType.CUDA),
+                            key=lambda e: e.time_range.start)
+            if not events:
+                raise RuntimeError("prefill profiler captured no CUDA activities")
+            end = busy = attention = 0.
+            for event in events:
+                lo, hi = event.time_range.start, event.time_range.end
+                busy += max(0., hi - max(end, lo))
+                end = max(end, hi)
+                if any(tag in event.name.lower() for tag in ("flash", "_attention", "_pack")):
+                    attention += hi - lo
+            folder = Path(profile_dir)
+            folder.mkdir(parents=True, exist_ok=True)
+            report = dict(tokens=tokens.numel(), wall_s=elapsed, attention_and_pack_cuda_s=attention / 1e6,
+                          gpu_idle_fraction=max(0., 1 - busy / (elapsed * 1e6)), route_host_s=route_us / 1e6)
+            path = folder / f"prefill-{tokens.numel()}-{os.getpid()}.json"
+            path.write_text(json.dumps(report, indent=2))
+            return out
+        return self._forward_chunks(tokens, start, lm_head_start)
+
+    def _forward_chunks(self, tokens, start, lm_head_start):
         T, chunk = int(tokens.numel()), self._prefill_chunk()
         if not chunk or T <= chunk:
             return self.model(tokens[None], input_pos=torch.arange(start, start + T, device=self._device),

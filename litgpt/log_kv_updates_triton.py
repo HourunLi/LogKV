@@ -597,22 +597,27 @@ def alpha_partition(k, v, pos, indices, exact):
 
 
 @triton.jit
-def _store_group32(C, S, row, d, value, D: tl.constexpr):
-    grouped = tl.reshape(value.to(tl.float32), (D // 32, 32))
+def _group32_codes(grouped):
     scale = tl.div_rn(tl.max(tl.abs(grouped), 1), 127.)
     units = tl.div_rn(grouped, tl.where(scale > 0, scale, 1.)[:, None])
     lower = tl.floor(units)
     part = units - lower
     up = (part > .5) | ((part == .5) & ((lower.to(tl.int32) & 1) != 0))
     codes = tl.minimum(tl.maximum(lower + up.to(tl.float32), -127.), 127.)
+    return codes, scale.to(tl.bfloat16)
+
+
+@triton.jit
+def _store_group32(C, S, row, d, value, D: tl.constexpr):
+    codes, scale = _group32_codes(tl.reshape(value.to(tl.float32), (D // 32, 32)))
     tl.store(C + row * D + d, tl.reshape(codes, (D,)).to(tl.int8))
     tl.store(S + row * (D // 32) + tl.arange(0, D // 32), scale)
 
 
 @triton.jit
-def _shared_tier(F, S, SCALES, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
+def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
-                 BD: tl.constexpr, BANDS: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr):
+                 BD: tl.constexpr, BANDS: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr):
     program = tl.program_id(0)
     lane = tl.load(GROUP + program).to(tl.int64)
     BASE = lane * K * L * B
@@ -667,8 +672,12 @@ def _shared_tier(F, S, SCALES, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, K: t
             tl.store(STEPS + 2 * step, left)
             tl.store(STEPS + 2 * step + 1, dest)
         z = BASE + ((dest // B) * L + L - 1) * B + dest % B
+        if TRACK:
+            tl.store(DIRTY + z, 1)
         if left >= 0:
             a = BASE + ((left // B) * L + L - 1) * B + left % B
+            if TRACK:
+                tl.store(DIRTY + a, 1)
             wa = tl.sum(tl.where(slot == left, w, 0.0), 0)
             wz = tl.sum(tl.where(slot == dest, w, 0.0), 0)
             total = wa + wz
@@ -746,10 +755,11 @@ def shared_tier_batch(cache, jobs):
     if cap >= 65536 or cache.K_max > 128 or cache.max_seq_length >= 1 << 39:
         raise ValueError("shared tier sort key exceeds its cluster, position or slot field")
     scales = (cache.level_k_scale, cache.level_v_scale) if cache.real_int8 else (fields[2], fields[2])
-    _shared_tier[(len(unique),)](tuple(fields[i] for i in columns), payload, scales, cache.tier_cluster, steps,
+    dirty = cache.sim_round_ladder
+    _shared_tier[(len(unique),)](tuple(fields[i] for i in columns), payload, scales, dirty if dirty is not None else fields[2], cache.tier_cluster, steps,
                                  group, offsets, order, clusters, cache.K_max, cache.B, cache.L_alloc, cap,
                                  triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
-                                 triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), cache.kvar_bands, replay, cache.real_int8,
+                                 triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), cache.kvar_bands, replay, cache.real_int8, dirty is not None,
                                  num_warps=8, enable_fp_fusion=False)
     if not replay:
         for dest, source in zip(parts, steps.split(sizes)):
@@ -762,16 +772,34 @@ def _round_int8_groups(X, GROUPS, ROWS: tl.constexpr):
     idx = group[:, None] * 32 + tl.arange(0, 32)[None, :]
     live = group[:, None] < GROUPS
     values = tl.load(X + idx, live, 0).to(tl.float32)
-    scale = tl.div_rn(tl.max(tl.abs(values), 1), 127.)
-    scaled = tl.div_rn(values, tl.where(scale > 0, scale, 1.)[:, None])
-    lower = tl.floor(scaled)
-    remainder = scaled - lower
-    up = (remainder > 0.5) | ((remainder == 0.5) & ((lower.to(tl.int32) & 1) != 0))
-    codes = tl.minimum(tl.maximum(lower + up.to(tl.float32), -127.), 127.)
-    tl.store(X + idx, codes * scale.to(tl.bfloat16).to(tl.float32)[:, None], live)
+    codes, scale = _group32_codes(values)
+    tl.store(X + idx, codes * scale.to(tl.float32)[:, None], live)
 
 
 def round_int8_groups(buffer):
     groups = buffer.numel() // 32
     if groups:
         _round_int8_groups[(triton.cdiv(groups, 32),)](buffer, groups, 32, num_warps=4)
+
+
+@triton.jit
+def _round_rows(K, V, FLAGS, N, D: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    active = tl.load(FLAGS + row, row < N, 0)
+    if tl.sum(active.to(tl.int32), 0) > 0:
+        changed = tl.full((BLOCK,), False, tl.int1)
+        offset = row[:, None] * D + tl.arange(0, D)[None, :]
+        for src in tl.static_range(2):
+            x = K if src == 0 else V
+            before = tl.load(x + offset, active[:, None], 0)
+            groups = tl.reshape(before.to(tl.float32), (BLOCK * D // 32, 32))
+            codes, scale = _group32_codes(groups)
+            after = tl.reshape(codes * scale.to(tl.float32)[:, None], (BLOCK, D)).to(before.dtype)
+            tl.store(x + offset, after, active[:, None])
+            changed |= tl.max((after != before).to(tl.int32), 1) != 0
+        tl.store(FLAGS + row, changed, active)
+
+
+def round_rows(keys, values, dirty):
+    _round_rows[(triton.cdiv(dirty.numel(), 8),)](keys, values, dirty, dirty.numel(), keys.size(-1), 8,
+                                                  num_warps=4, enable_fp_fusion=False)

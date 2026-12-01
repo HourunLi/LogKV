@@ -25,6 +25,8 @@ def ladder_rows(cache, fields, indices):
 
 
 def store_rows(cache, fields, dst, rows):
+    if cache.sim_round_ladder is not None:
+        cache.sim_round_ladder.flatten().index_fill_(0, dst, True)
     for i, (field, value) in enumerate(zip(fields, rows)):
         if field is None:
             continue

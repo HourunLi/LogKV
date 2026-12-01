@@ -14,7 +14,7 @@ import triton.language as tl
     "CKB", "CKG", "CKT", "CKD", "CVB", "CVG", "CVT", "CVD",
 ])
 def _pack(
-    LK, LV, W, IDX, POS, VALID, COS, SIN, RK, RV, CK, CV, OK, OV, AK, AV, AP, AM, M2,
+    LK, LV, W, IDX, POS, VALID, COS, SIN, RK, RV, CK, CV, OK, OV, AK, AV, AP, AM, M2, LKS, LVS, AKS, AVS, OFF, INT8: tl.constexpr,
     N: tl.constexpr, P, A, R, T, START, ACAP: tl.constexpr, GROUP_POOL: tl.constexpr,
     DK: tl.constexpr, DV: tl.constexpr, DR: tl.constexpr, DA: tl.constexpr,
     GROUPS: tl.constexpr, RCAP: tl.constexpr, OCAP,
@@ -36,40 +36,60 @@ def _pack(
     in_prefix = in_pool
     kp = LK + (lane * N + ix[:, None]) * DK
     vp = LV + (lane * N + ix[:, None]) * DV
+    if INT8:
+        ks = LKS + (lane * N + ix[:, None]) * (DK // 32)
+        vs = LVS + (lane * N + ix[:, None]) * (DV // 32)
     if ACAP > 0:
         in_exact = live & (s >= P) & (s < P + A)
         pool_lane = lane if GROUP_POOL else lane // GROUPS
-        a_pos = tl.load(AP + pool_lane * ACAP + s - P, in_exact, 0)
-        a_valid = tl.load(AM + pool_lane * ACAP + s - P, in_exact, 0)
-        pos = tl.where(in_exact, a_pos, pos)
-        valid = tl.where(in_exact, a_valid, valid)
+        meta_row = pool_lane * ACAP + s - P
+        kv_row = lane * ACAP + s - P
+        readable = in_exact
+        if INT8:
+            offset = tl.load(OFF + lane % GROUPS)
+            quota = tl.load(OFF + lane % GROUPS + 1) - offset
+            readable = in_exact & (s - P < quota)
+            kv_row = (lane // GROUPS) * ACAP + offset + s - P
+            meta_row = kv_row
+            ks = tl.where(in_exact[:, None], AKS + kv_row[:, None] * (DK // 32), ks)
+            vs = tl.where(in_exact[:, None], AVS + kv_row[:, None] * (DV // 32), vs)
+        pos = tl.where(in_exact, tl.load(AP + meta_row, readable, 0), pos)
+        valid = tl.where(in_exact, tl.load(AM + meta_row, readable, 0), valid)
         in_prefix = in_pool | in_exact
-        kp = tl.where(in_exact[:, None], AK + (lane * ACAP + (s - P)[:, None]) * DK, kp)
-        vp = tl.where(in_exact[:, None], AV + (lane * ACAP + (s - P)[:, None]) * DV, vp)
+        kp = tl.where(in_exact[:, None], AK + kv_row[:, None] * DK, kp)
+        vp = tl.where(in_exact[:, None], AV + kv_row[:, None] * DV, vp)
     kmask = (in_prefix & valid)[:, None] & (d < DK)[None, :]
     raw = tl.load(kp + d[None, :], kmask, 0).to(tl.float32)
+    if INT8:
+        raw = (raw * tl.load(ks + d[None, :] // 32, kmask, 0).to(tl.float32)).to(CK.dtype.element_ty).to(tl.float32)
     if DR > 0:
+        rotate = (in_prefix & valid)[:, None] & (d < DR)[None, :]
+        if POST_MEAN:
+            # Ladder keys are already rotated; only exact rows need another load.
+            rotate &= (~in_pool)[:, None]
         other = tl.where(d < DR // 2, d + DR // 2, d - DR // 2)
         rotated = tl.load(
             kp + other[None, :],
-            (in_prefix & valid)[:, None] & (d < DR)[None, :], 0,
+            rotate, 0,
         ).to(tl.float32)
+        if INT8:
+            rot_scale = tl.load(ks + other[None, :] // 32, rotate, 0)
+            rotated = (rotated * rot_scale.to(tl.float32)).to(CK.dtype.element_ty).to(tl.float32)
         rotated = tl.where((d < DR // 2)[None, :], -rotated, rotated)
         cos = tl.load(COS + pos[:, None] * COS0 + d[None, :] * COS1,
-                      (in_prefix & valid)[:, None] & (d < DR)[None, :], 0).to(tl.float32)
+                      rotate, 0).to(tl.float32)
         sin = tl.load(SIN + pos[:, None] * SIN0 + d[None, :] * SIN1,
-                      (in_prefix & valid)[:, None] & (d < DR)[None, :], 0).to(tl.float32)
+                      rotate, 0).to(tl.float32)
         a, b = raw * cos, rotated * sin
         if not ROPE_FP32:
-            a = a.to(LK.dtype.element_ty).to(tl.float32)
-            b = b.to(LK.dtype.element_ty).to(tl.float32)
-        rotate = (d < DR)[None, :]
-        if POST_MEAN:
-            rotate = rotate & (~in_pool)[:, None]
+            a = a.to(CK.dtype.element_ty).to(tl.float32)
+            b = b.to(CK.dtype.element_ty).to(tl.float32)
         raw = tl.where(rotate, a + b, raw)
     kval = raw
     vval = tl.load(vp + d[None, :],
                    (in_prefix & valid)[:, None] & (d < DV)[None, :], 0).to(tl.float32)
+    if INT8:
+        vval *= tl.load(vs + d[None, :] // 32, (in_prefix & valid)[:, None] & (d < DV)[None, :], 0).to(tl.float32)
     mass = tl.load(W + lane * N + ix, in_pool & valid, 1).to(tl.float32)
     bias = tl.where(valid, tl.log(tl.maximum(mass, 1.0)), -10000.0)
     kval = tl.where(in_prefix[:, None] & (d == DK)[None, :], bias[:, None], kval)
@@ -123,7 +143,10 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             getattr(cache, "alpha_k_raw", cache.level_k), getattr(cache, "alpha_v", cache.level_v),
             getattr(cache, "alpha_pos", indices), getattr(cache, "alpha_valid", valid),
             getattr(cache, "level_kvar", cache.level_w),
-            N=cache.K_max * cache.L_alloc * cache.B_prime, P=pooled, A=exact, ACAP=cache.alpha_k_raw.size(2) if exact else 0, GROUP_POOL=bool(cache.group_budgets), R=recent, T=current, START=start,
+            getattr(cache, "level_k_scale", indices), getattr(cache, "level_v_scale", indices),
+            getattr(cache, "alpha_k_raw_scale", indices), getattr(cache, "alpha_v_scale", indices),
+            getattr(cache, "pool_offsets", indices), INT8=cache.real_int8,
+            N=cache.K_max * cache.L_alloc * cache.B_prime, P=pooled, A=exact, ACAP=cache.alpha_k_raw.size(-2) if exact else 0, GROUP_POOL=bool(cache.group_budgets), R=recent, T=current, START=start,
             DK=k.size(-1), DV=v.size(-1), DR=cache.rope_n_elem, DA=dim,
             GROUPS=k.size(1), RCAP=cache.recent_capacity, OCAP=capacity,
             CKB=k.stride(0), CKG=k.stride(1), CKT=k.stride(2), CKD=k.stride(3),

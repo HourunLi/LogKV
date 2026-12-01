@@ -318,12 +318,15 @@ def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path):
         assert cache.level_sum_wp[0, g].sum() + ids.sum() == sum(range(512))
     expected = state(cache)
     log, lengths = cache.take_op_log()
-    cache.reset_parameters()
-    with torch.no_grad(), cache._semantic_update_context(tape, replay=True), patch.object(
-            cache, "_group_pool_flush", side_effect=AssertionError("reselection")):
-        for k, v, pos, kwargs in batches:
-            cache.route_and_flush_batch(k, v, pos, **kwargs, replay_op_log=log, replay_op_log_len=lengths)
-    assert_state(cache, expected)
+    for full_round in ([False, True] if cache.sim_round_ladder is not None else [False]):
+        cache.reset_parameters()
+        if full_round:
+            cache.sim_round_ladder = cache.sim_round_pool = None
+        with torch.no_grad(), cache._semantic_update_context(tape, replay=True), patch.object(
+                cache, "_group_pool_flush", side_effect=AssertionError("reselection")):
+            for k, v, pos, kwargs in batches:
+                cache.route_and_flush_batch(k, v, pos, **kwargs, replay_op_log=log, replay_op_log_len=lengths)
+        assert_state(cache, expected)
 
 
 def test_group32_codes_and_scales():
@@ -396,14 +399,24 @@ def test_real_int8_attention_matches_pack(tmp_path, rope_dtype):
     cache.level_v[top].fill_(64)
     cache.level_v_scale[top].fill_(0.03125)
     cache.level_kvar[top] = torch.arange(1, 9, device="cuda") * 256
-    for queries, tokens, causal in ((1, 1, 1), (1, 2, 0), (17, 17, 17)):
+    from litgpt.log_kv_pack import pack_mid_kv
+    plan = cache._semantic_attention_plan()
+    fresh = torch.randn(1, 2, 17, 128, dtype=torch.bfloat16, device="cuda")
+    expected_pack = pack_mid_kv(cache, plan, fresh, fresh, 144, backend="torch")
+    actual_pack = pack_mid_kv(cache, plan, fresh, fresh, 144, backend="triton")
+    for actual, expected in zip(actual_pack, expected_pack):
+        torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+    for queries, tokens, causal in ((1, 1, 1), (1, 2, 0), (4, 4, 4), (5, 5, 5), (17, 17, 17)):
         q = torch.randn(1, 4, queries, 128, dtype=torch.bfloat16, device="cuda")
         k = torch.randn(1, 2, tokens, 128, dtype=q.dtype, device=q.device)
         v = torch.randn_like(k)
         cache.semantic_pack_backend = "torch"
         expected = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, second_order_scale=0, causal_tail=causal, reuse_prefix=True)
         cache.semantic_pack_backend = "triton"
-        actual = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, second_order_scale=0, causal_tail=causal, reuse_prefix=True)
+        from litgpt import log_kv_int8_attention
+        with patch.object(log_kv_int8_attention, "attention", wraps=log_kv_int8_attention.attention) as fused:
+            actual = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, second_order_scale=0, causal_tail=causal, reuse_prefix=True)
+        assert fused.call_count == int(queries <= 4)
         torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
 
     # A caller-supplied plan may hide rows that the physical ladder still contains.
@@ -416,3 +429,61 @@ def test_real_int8_attention_matches_pack(tmp_path, rope_dtype):
         cache.semantic_pack_backend = backend
         actual = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, 0, attention_plan=plan, reuse_prefix=True)
         torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
+@pytest.mark.parametrize("mode", ["direct", "direct_int8"])
+@torch.no_grad()
+def test_prefill_pipeline_matches_inline_flush(mode, tmp_path):
+    pytest.importorskip("triton")
+    torch.manual_seed(212)
+    cfg = Config(block_size=128, n_layer=2, n_embd=256, n_head=2, n_query_groups=2,
+                 padded_vocab_size=32, rotary_percentage=1.)
+    model = GPT(cfg).cuda().bfloat16().eval()
+    model.set_alpha_span_boundary_ids([0, 4, 7], literal_texts=[f" w{i}" for i in range(32)])
+    ids = torch.randint(32, (1, 99), device="cuda")
+    budgets, coeff = tmp_path / "budgets.json", tmp_path / "lambda.json"
+    budgets.write_text("[[6,10],[10,6]]")
+    coeff.write_text("[0.8,0.5]")
+    runs = []
+    for overlap in (False, True):
+        model.set_log_kv_cache(batch_size=1, device=ids.device, dtype=torch.bfloat16,
+            B=128, B_prime=2, recent_size=16, prefill_block=16, semantic_flush_granularity=16,
+            second_order_scale=0, semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+            alpha_exact_tokens=8, alpha_span_max_tokens=2, beta_adaptive_merge=True, gamma_level0_reinsert=True,
+            gamma_level_slack=0, storage_bits=8, budget_mode=mode, sink_tokens=2, shared_tier=True, kvar_bands=8,
+            kvar_lambda_path=str(coeff), group_budgets_path=str(budgets), gamma_surprisal="word_first")
+        caches = [block.attn.kv_cache for block in model.transformer.h]
+        for cache in caches:
+            cache._route_overlap = overlap
+            if not overlap:
+                cache.sim_round_ladder = cache.sim_round_pool = None  # Full-buffer reference for simulated int8.
+        # Six complete blocks, an odd prefill tail, then pending-token decode.
+        logits = [model(ids[:, a:b], torch.arange(a, b, device="cuda"))
+                  for a, b in ((0, 97), (97, 98), (98, 99))]
+        layers = [{name: t.clone() for name, t in cache.named_buffers() if not name.startswith("sim_round_")}
+                  for cache in caches]
+        runs.append((torch.cat(logits, 1), layers, [deepcopy(c._alpha_positions) for c in caches]))
+    torch.testing.assert_close(runs[0][0], runs[1][0], atol=0, rtol=0)
+    for base, fast in zip(runs[0][1], runs[1][1]):
+        for name in base:
+            torch.testing.assert_close(base[name], fast[name], atol=0, rtol=0, msg=name)
+    assert runs[0][2] == runs[1][2]
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
+def test_simulated_int8_unstable_row_is_rounded_again():
+    pytest.importorskip("triton")
+    from litgpt.log_kv_updates_triton import round_int8_groups, round_rows
+
+    keys = torch.zeros(9, 128, dtype=torch.bfloat16, device="cuda")
+    keys[-1, :2] = torch.tensor([132., 138.], dtype=keys.dtype, device=keys.device)
+    values = keys.clone()
+    reference = keys.clone()
+    dirty = torch.zeros(9, dtype=torch.bool, device=keys.device)
+    dirty[-1] = True
+    for _ in range(3):
+        round_int8_groups(reference)
+        round_rows(keys, values, dirty)
+        torch.testing.assert_close(keys, reference, rtol=0, atol=0)
+        torch.testing.assert_close(values, reference, rtol=0, atol=0)
+    assert not dirty.any()

@@ -187,3 +187,21 @@ def test_words_are_lexical_and_found_from_the_token_texts():
         model(ids[None], input_pos=torch.arange(40))
     stream = model.log_kv_surprisal_stream
     assert stream._id_rows[0].tolist() == ids.tolist() and stream.word_classes is model.log_kv_word_classes
+
+def test_group_new_cues_preserve_word_first_credit_and_pending_boundaries():
+    from litgpt.alpha_log_kv import add_cue_values, cut_spans, word_classes
+
+    streams = [SurprisalStream("word_first", word_classes(["12", ".", "3", " w"])) for _ in range(2)]
+    ids = np.arange(16) % 4
+    for stream in streams:
+        for start in range(0, 16, 2):
+            stream.add(0, start, np.arange(start, start + 2) + 1., ids[start:start + 2])
+    cached = {}
+    for old, old_pos in [([(2, True), (1, False)], [0, 1, 7]), ([(1, True), (1, False)], [0, 7]),
+                         ([(2, True)], [2, 3])]:
+        cut = cut_spans([old], [old_pos], [list(range(8, 16))], [[False, True] * 4], 3, 4)
+        scores = np.arange(len(cut.length_rows[0]))
+        expected = add_cue_values(cut, scores, streams[0], [16])
+        actual = add_cue_values(cut, scores, streams[1], [16], new_values=cached, old_width=3)
+        assert actual == expected
+    assert streams[0]._first_mention == streams[1]._first_mention

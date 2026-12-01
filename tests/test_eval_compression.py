@@ -36,7 +36,7 @@ def wrapper_class():
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "LogKVLM")
     names = {"_score_tokens", "generate_until", "loglikelihood_rolling", "_reset_eval_cache", "_warn_truncation",
-             "_prefill_chunk", "_forward", "_generate_chunked", "_score_dense_256k", "_set_eval_cache"}
+             "_prefill_chunk", "_forward", "_forward_chunks", "_generate_chunked", "_score_dense_256k", "_set_eval_cache"}
     cls.bases, cls.decorator_list = [], []
     cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = dict(

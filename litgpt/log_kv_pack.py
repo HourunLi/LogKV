@@ -106,8 +106,6 @@ def _warn_missing_triton():
 def pack_mid_kv(cache, plan, k, v, dim, *, backend=None, buffers=None, skip_pooled=False, recent_start=0):
     """Return final padded K/V; K's extra coordinate stores log mass / masking."""
     backend = cache.semantic_pack_backend if backend is None else backend
-    if cache.real_int8:
-        backend = "torch"  # Packed reference also serves differentiable current K/V.
     if backend not in ("auto", "torch", "triton"):
         raise ValueError("packing backend must be 'auto', 'torch' or 'triton'")
     if cache.semantic_anchor_mode == "multi":

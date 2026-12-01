@@ -700,13 +700,23 @@ class SurprisalStream:
         if start != len(self._rows[row]):
             raise ValueError(f"surprisal row {row} expects position {len(self._rows[row])}, got {start}")
         bits = np.nan_to_num(np.asarray(bits, dtype=np.float64))
-        self._rows[row] = np.concatenate((self._rows[row], bits))
         if self.words:
             ids = np.asarray(ids, dtype=np.int64)
             if len(ids) != len(bits):
                 raise ValueError(f"{len(bits)} surprisal values but {len(ids)} token ids")
-            self._id_rows[row] = np.concatenate((self._id_rows[row], ids))
-            self._mention_rows[row] = np.concatenate((self._mention_rows[row], np.full(len(bits), np.nan)))
+        end = start + len(bits)
+        def append(rows, values):
+            used = rows[row]
+            storage = used.base if used.base is not None else used
+            if end > len(storage):
+                storage = np.empty(max(end, 2 * len(storage)), dtype=used.dtype)
+                storage[:start] = used
+            storage[start:end] = values
+            rows[row] = storage[:end]
+        append(self._rows, bits)
+        if self.words:
+            append(self._id_rows, ids)
+            append(self._mention_rows, np.nan)
 
     def _first_mentions(self, row, positions, first, totals):
         """Each word's credited code length: that of the first mention of the same token ids. Words are
@@ -756,13 +766,30 @@ class SurprisalStream:
         return SURPRISAL_SCALE * SURPRISAL_BASE ** np.minimum(score, SURPRISAL_CAP)
 
 
-def add_cue_values(cut, host_scores, stream, stops):
+def add_cue_values(cut, host_scores, stream, stops, *, new_values=None, old_width=0):
     """Host scores plus each span's Gamma value; ``stops[b]`` ends row b's archived block.
 
     ``stream`` is a CueStream, a LiteralStream, a SurprisalStream or their SummedValues.
     """
-    values = [stream.span_values(b, positions[tokens], lengths, stops[b])
-              for b, (positions, tokens, lengths) in enumerate(zip(cut.positions, cut.token_rows, cut.length_rows))]
+    values = []
+    for b, (positions, tokens, lengths) in enumerate(zip(cut.positions, cut.token_rows, cut.length_rows)):
+        pos = positions[tokens]
+        if new_values is None or not len(lengths):
+            values.append(stream.span_values(b, pos, lengths, stops[b]))
+            continue
+        # Groups share the flush positions. A span joined to an old pending span stays group-local.
+        starts = np.cumsum(lengths) - lengths
+        first = int(np.searchsorted(tokens[starts] >= old_width, True))
+        tail = lengths[first:]
+        cached = new_values.get(b)
+        if cached is not None and np.array_equal(tail, cached[0]):
+            split = int(starts[first]) if first < len(lengths) else len(pos)
+            prefix = stream.span_values(b, pos[:split], lengths[:first], stops[b])
+            values.append(np.concatenate((prefix, cached[1])))
+        else:
+            row = stream.span_values(b, pos, lengths, stops[b])
+            values.append(row)
+            new_values[b] = tail, row[first:]
     return (np.asarray(host_scores, dtype=np.float64) + np.concatenate(values)).tolist() if values else list(host_scores)
 
 
