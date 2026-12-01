@@ -1234,8 +1234,13 @@ class CausalSelfAttention(nn.Module):
         else:
             q_roped = apply_rope(q[..., :rope_n_elem], cos, sin)
             k_roped = apply_rope(k[..., :rope_n_elem], cos, sin)
-        q = torch.cat((q_roped, q[..., rope_n_elem:]), dim=-1)  # (B, nh_q, T, hs)
-        k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)  # (B, nh_k, T, hs)
+        if self.training_log_kv and input_pos is None and rope_n_elem == q.size(-1):
+            # The rotary output already covers the entire head.
+            q, k = q_roped, k_roped
+        else:
+            q = torch.cat((q_roped, q[..., rope_n_elem:]), dim=-1)
+            k = torch.cat((k_roped, k[..., rope_n_elem:]), dim=-1)
+        del q_roped, k_roped
 
         if self.log_kv_calibration_hook is not None:
             self.log_kv_calibration_hook(self.block_idx, q, k_raw, k)
