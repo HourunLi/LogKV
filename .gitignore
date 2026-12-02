@@ -27,4 +27,5 @@ client.py
 /eval_results_cache.json
 *.jsonl
 *.json
+!exp/qwen8b-32k/zero_lambda_36.json
 *.npz
