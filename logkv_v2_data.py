@@ -76,10 +76,10 @@ def main():
         raw = cfg["raw_prolong_dir"]
         if not Path(raw).is_dir():
             raise FileNotFoundError(raw)
-        smoke = cfg.get("max_steps") == 1 and not cfg.get("long_ppl_books")
+        smoke = cfg.get("prepare_smoke_data", cfg.get("max_steps") == 1 and not cfg.get("long_ppl_books"))
         prepare_tokenized_data(cfg.get("dataset_dir", "data"), "prolong", tok_dir, raw, length,
                                output_root=cfg["data_dir"], exclude_titles_file=None if smoke else str(titles),
-                               smoke_tokens=(length + 1) * cfg["global_batch_size"] if smoke else 0)
+                               smoke_tokens=(length + 1) * cfg["global_batch_size"] * cfg["max_steps"] if smoke else 0)
         return
     if args.output is None:
         if args.action == "precompute":

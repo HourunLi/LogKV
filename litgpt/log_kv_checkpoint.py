@@ -17,6 +17,8 @@ import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 from torch.utils.checkpoint import checkpoint
 
+from litgpt.log_kv_timing import logkv_timed
+
 
 _route_pass = ContextVar("logkv_checkpoint_route_pass", default=None)
 _offload_routes = ContextVar("logkv_offload_routes", default=False)
@@ -67,13 +69,16 @@ def checkpoint_route_replay(cache, signature):
     if len(log) == 5 and log[0].is_cuda:
         updates = log[4]
         if updates.tensors and updates.tensors[0].device.type == "cpu":
-            log = (*log[:4], type(updates)(updates.flushes, [t.to(log[0].device) for t in updates.tensors]))
+            with logkv_timed("checkpoint_reload"):
+                log = (*log[:4], type(updates)(updates.flushes, [t.to(log[0].device) for t in updates.tensors]))
     return log
 
 
 def checkpoint_record_routes(cache, signature, log):
     state = _route_pass.get()
-    if state is not None and not state[1]:
+    if state is None or state[1]:
+        return
+    with logkv_timed("checkpoint_record"):
         if any(part is None for part in log):
             raise RuntimeError("LogKV checkpoint forward did not produce a complete routing record")
         if len(log) == 5 and os.environ.get("LOGKV_REPLAY_MEMORY") == "1" and int(os.environ.get("RANK", "0")) == 0:

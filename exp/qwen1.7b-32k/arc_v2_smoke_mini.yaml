@@ -1,6 +1,7 @@
 config: arc_v2_smoke.yaml
-log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/smoke1b_surprisal
-data_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/smoke1b_data
+log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/smoke1b_24blocks_surprisal
+data_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/smoke1b_24blocks_data
+prepare_smoke_data: true
 benchmark: none
 niah_benchmark: none
 raw_prolong_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/data

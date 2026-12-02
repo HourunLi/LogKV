@@ -54,19 +54,19 @@ Base 生成组配额
 python logkv_v2_calibrate.py probe exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
 ```
 
-从 ProLong 打包 8 个 smoke 块
+从 ProLong 打包 24 个 smoke 块
 
 ```bash
 python logkv_v2_data.py prepare exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
 ```
 
-单卡预计算 8 块
+单卡预计算 24 块
 
 ```bash
 python logkv_v2_data.py precompute exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
 ```
 
-训练一步，确认 optimizer step 完成
+训练三步，第 1 步预热，用第 2、3 步的单步指标比较耗时。计时前关闭 LOGKV_REPLAY_MEMORY。
 
 ```bash
 bash majob.sh exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml

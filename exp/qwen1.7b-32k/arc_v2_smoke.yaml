@@ -4,4 +4,5 @@ save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen1.7b-25
 auto_resume: false
 save_ckpt: false
 enable_tensorboard: false
-max_steps: 1
+max_steps: 3
+log_kv_profile_steps: [2, 3]

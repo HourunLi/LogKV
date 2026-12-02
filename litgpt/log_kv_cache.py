@@ -7801,7 +7801,10 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
         if checkpoint_log is None:
             op_log, op_log_len = cache.take_op_log() if needs_op_log else (None, None)
             op_log_host = getattr(cache, "_last_op_log_host", None) if needs_op_log else None
-            replay_plans = _SemanticReplayPlans(op_log_host) if needs_op_log else None
+            replay_plans = None
+            if needs_op_log:
+                with logkv_timed("replay_plan_build"):
+                    replay_plans = _SemanticReplayPlans(op_log_host)
             if replay_plans is not None:
                 op_log_host = replay_plans.host_log
             record = (op_log, op_log_len, op_log_host, replay_plans)
