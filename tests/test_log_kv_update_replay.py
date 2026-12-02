@@ -303,12 +303,21 @@ def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path):
     tape = _SemanticReplayUpdates()
     cache.begin_op_log()
     batches = []
+    pool_states = []
     for start in range(0, 512, 16):
         pos = torch.arange(start, start + 16, device=device)[None]
         k = torch.randn(1, 2, 16, 128, device=device)
-        batches.append((k, k, pos, dict(positions_host=pos.tolist(), span_ends=[[True] * 16])))
+        v = torch.randn_like(k)
+        batches.append((k, v, pos, dict(positions_host=pos.tolist(), span_ends=[[True] * 16])))
         with torch.no_grad(), cache._semantic_update_context(tape):
-            cache.route_and_flush_batch(k, k, pos, **batches[-1][-1], record_op_log=True)
+            cache.route_and_flush_batch(k, v, pos, **batches[-1][-1], record_op_log=True)
+        pool_states.append((cache.alpha_k_raw.clone(), cache.alpha_v.clone(),
+                            cache.alpha_pos.clone(), cache.alpha_valid.clone()))
+    for _, actions, fields, *_ in tape.flushes.values():
+        (lengths, selection), = [metadata for kind, metadata, _ in actions if kind == "group_pool"]
+        assert len(lengths) == cache.batch_size * cache.n_groups
+        assert selection.dtype.name == "int32" and selection.size == sum(lengths)
+        assert all(tape.tensors[index].shape != cache.alpha_k_raw.shape for index in fields)
     assert cache.tier_cluster.ge(0).any()
     assert cache.total_slots == cache.level_w.count_nonzero().item() + sum(map(len, cache._alpha_positions))
     assert cache.level_w[..., :-1, :].max() <= 64
@@ -325,8 +334,10 @@ def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path):
             cache.sim_round_ladder = cache.sim_round_pool = None
         with torch.no_grad(), cache._semantic_update_context(tape, replay=True), patch.object(
                 cache, "_group_pool_flush", side_effect=AssertionError("reselection")):
-            for k, v, pos, kwargs in batches:
+            for (k, v, pos, kwargs), pool_state in zip(batches, pool_states):
                 cache.route_and_flush_batch(k, v, pos, **kwargs, replay_op_log=log, replay_op_log_len=lengths)
+                for actual, expected_pool in zip((cache.alpha_k_raw, cache.alpha_v, cache.alpha_pos, cache.alpha_valid), pool_state):
+                    torch.testing.assert_close(actual, expected_pool, atol=0, rtol=0)
         assert_state(cache, expected)
 
 

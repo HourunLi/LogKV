@@ -1111,7 +1111,9 @@ class LogStructuredKVCache(nn.Module):
             self._alpha_positions = [[] for _ in self._alpha_spans]
             self._alpha_dual_spans = [[[] for _ in range(batch_size)] for _ in range(2)]
             self._recent_span_ends = [[False] * self.recent_capacity for _ in range(batch_size)]
-            self._UPDATE_DEVICE_FIELDS = (*self._UPDATE_DEVICE_FIELDS, "alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid")
+            # Simulated group pools restore rows from the recorded selection.
+            if not self.group_budgets or self.real_int8:
+                self._UPDATE_DEVICE_FIELDS = (*self._UPDATE_DEVICE_FIELDS, "alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid")
             self._UPDATE_HOST_FIELDS = (*self._UPDATE_HOST_FIELDS, "_alpha_spans", "_alpha_positions", "alpha_count")
             self._UPDATE_HOST_FIELDS = (*self._UPDATE_HOST_FIELDS, "_alpha_dual_spans")
 
@@ -4408,12 +4410,13 @@ class LogStructuredKVCache(nn.Module):
         cues = self._gamma_cues(positions_host) if any((self.gamma_surprisal, self.gamma_cue_tokens,
                                                       self.gamma_query_cue, self.gamma_literals)) else None
         batch, groups = k.shape[:2]
-        from litgpt.log_kv_int8 import encode, exact_group, exact_prefix
+        from litgpt.log_kv_int8 import exact_group, exact_prefix
         cut = cut_spans(self._alpha_spans, self._alpha_positions,
                         [row for row in positions_host for _ in range(groups)],
                         [row for row in ends for _ in range(groups)], width, self.alpha_span_max_tokens, self.sink_tokens)
         if cut is None:
             return
+        keep_indices = [] if self._update_actions is not None and not self.real_int8 else None
         side = None
         if not record and self._active_updates is None:
             side = self._route_decision_stream(k, v, positions)
@@ -4450,6 +4453,8 @@ class LogStructuredKVCache(nn.Module):
                     n = len(keep)
                     max_kept = max(max_kept, n)
                     keep_idx = _upload(np.asarray(keep, dtype=np.int64), k.device)
+                    if keep_indices is not None:
+                        keep_indices.append(np.asarray(keep, dtype=np.int32))
                     key, value = keys[b, 0, keep_idx], values[b, 0, keep_idx]
                     selected_rows.append((key, value, pos[b, keep_idx]))
                     if len(archive):
@@ -4475,22 +4480,10 @@ class LogStructuredKVCache(nn.Module):
         if side is not None:
             main = torch.cuda.current_stream(k.device)
             main.wait_stream(side)
-        for g, (group, selected_rows) in enumerate(kept):
-            self.alpha_valid[:, group].zero_()
-            for b, (key, value, pos) in enumerate(selected_rows):
-                if side is not None:
-                    for tensor in (key, value, pos):
-                        tensor.record_stream(main)
-                n = len(pos)
-                if self.real_int8:
-                    dst = (b, slice(group.start, group.start + n))
-                    key, self.alpha_k_raw_scale[dst] = encode(key)
-                    value, self.alpha_v_scale[dst] = encode(value)
-                else:
-                    dst = (b, g, slice(0, n))
-                self.alpha_k_raw[dst], self.alpha_v[dst] = key, value
-                self.alpha_pos[dst] = pos
-                self.alpha_valid[dst] = True
+        self._write_group_pool(kept, main if side is not None else None)
+        if keep_indices is not None:
+            lengths = tuple(map(len, keep_indices))
+            self._update_actions.append(("group_pool", (lengths, np.concatenate(keep_indices)), ()))
         if longest:
             if side is not None:
                 device_pos.record_stream(main)
@@ -4504,6 +4497,43 @@ class LogStructuredKVCache(nn.Module):
                                                  keys.expand(-1, groups, -1, -1), values.expand(-1, groups, -1, -1),
                                                  device_pos[g::groups, :positions_g.shape[1]], positions_g, record=record, group=g)
         self.alpha_count = max_kept
+
+    def _write_group_pool(self, kept, stream=None):
+        from litgpt.log_kv_int8 import encode
+
+        for group, selected_rows in kept:
+            self.alpha_valid[:, group].zero_()
+            for b, (key, value, pos) in enumerate(selected_rows):
+                if stream is not None:
+                    for tensor in (key, value, pos):
+                        tensor.record_stream(stream)
+                n = len(pos)
+                if self.real_int8:
+                    dst = (b, slice(group.start, group.start + n))
+                    key, self.alpha_k_raw_scale[dst] = encode(key)
+                    value, self.alpha_v_scale[dst] = encode(value)
+                else:
+                    dst = (b, group, slice(0, n))
+                self.alpha_k_raw[dst], self.alpha_v[dst] = key, value
+                self.alpha_pos[dst] = pos
+                self.alpha_valid[dst] = True
+
+    def _replay_group_pool(self, k, v, positions, lengths, selection):
+        # Gather from the previous rounded pool and the freshly flushed raw K/V.
+        width = self.alpha_count
+        positions = positions.expand(self.batch_size, -1)
+        keep_indices = _upload(selection, k.device).split(lengths)
+        kept = []
+        for g in range(self.n_groups):
+            keys = torch.cat((self.alpha_k_raw[:, g, :width], k[:, g]), dim=1)
+            values = torch.cat((self.alpha_v[:, g, :width], v[:, g]), dim=1)
+            pos = torch.cat((self.alpha_pos[:, g, :width], positions), dim=1)
+            rows = []
+            for b in range(self.batch_size):
+                idx = keep_indices[g * self.batch_size + b]
+                rows.append((keys[b, idx], values[b, idx], pos[b, idx]))
+            kept.append((g, rows))
+        self._write_group_pool(kept)
 
     @torch.no_grad()
     def _alpha_route_flush(self, k, v, positions, positions_host, span_ends, *, record):
@@ -5683,6 +5713,9 @@ class LogStructuredKVCache(nn.Module):
                             self._semantic_clear_clusters(metadata)
                         elif kind == "clear_level0_batch":
                             self._semantic_clear_level0(metadata)
+                        elif kind == "group_pool":
+                            positions = args[2] if len(args) > 2 else kwargs["positions"]
+                            self._replay_group_pool(k, v, positions, *metadata)
                         else:
                             block = tuple(updates.tensors[i] if i is not None else None for i in indices)
                             if ready is not None:
