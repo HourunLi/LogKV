@@ -296,7 +296,8 @@ def _shared_group_cache(device, tmp_path, mode="direct", width=2, length=512):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path):
+def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOGKV_REPLAY_VERIFY", "1")
     cache = _shared_group_cache(device, tmp_path)
     cache.reset_parameters()
     torch.manual_seed(319)
@@ -499,3 +500,30 @@ def test_simulated_int8_unstable_row_is_rounded_again():
         torch.testing.assert_close(keys, reference, rtol=0, atol=0)
         torch.testing.assert_close(values, reference, rtol=0, atol=0)
     assert not dirty.any()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_grouped_checkpoint_rebuild_matches_gradients(device, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOGKV_REPLAY_VERIFY", "1")
+    budgets = tmp_path / "budgets.json"
+    budgets.write_text("[[6,10]]")
+    torch.manual_seed(221)
+    config = Config(block_size=96, n_layer=1, n_embd=256, n_head=2, n_query_groups=2,
+                    padded_vocab_size=32, rotary_percentage=1.)
+    baseline = GPT(config).to(device)
+    replay = deepcopy(baseline)
+    ids = torch.randint(32, (1, 65), device=device)
+    for model in (baseline, replay):
+        model.set_alpha_span_boundary_ids([0, 4, 7])
+        model.enable_log_kv_training(batch_size=1, device=torch.device(device), train_block=16, allocate_second_order=False,
+            B=128, B_prime=2, recent_size=16, semantic_flush_granularity=16, second_order_scale=0.,
+            semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+            alpha_exact_tokens=8, alpha_span_max_tokens=2, beta_adaptive_merge=True,
+            gamma_level0_reinsert=True, gamma_level_slack=0, storage_bits=8, budget_mode="direct",
+            sink_tokens=2, shared_tier=True, group_budgets_path=str(budgets), semantic_replay_updates=True)
+        if model is replay:
+            apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
+            enable_logkv_checkpoint_replay(model, Block, offload_inputs=True)
+        model(ids).square().mean().backward()
+    for reference, actual in zip(baseline.parameters(), replay.parameters()):
+        torch.testing.assert_close(actual.grad, reference.grad, atol=0, rtol=0)

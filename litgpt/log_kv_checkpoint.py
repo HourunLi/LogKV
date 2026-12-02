@@ -9,7 +9,10 @@ be entered again for retain_graph backward.
 
 from contextvars import ContextVar
 from functools import partial
+import os
 import weakref
+
+import torch
 
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointWrapper
 from torch.utils.checkpoint import checkpoint
@@ -73,6 +76,16 @@ def checkpoint_record_routes(cache, signature, log):
     if state is not None and not state[1]:
         if any(part is None for part in log):
             raise RuntimeError("LogKV checkpoint forward did not produce a complete routing record")
+        if len(log) == 5 and os.environ.get("LOGKV_REPLAY_MEMORY") == "1" and int(os.environ.get("RANK", "0")) == 0:
+            import psutil
+
+            updates = log[4]
+            sizes = [t.numel() * t.element_size() for t in updates.tensors]
+            snapshot = sum(sizes[i] for flush in updates.flushes.values() for i in flush[2])
+            peak = torch.cuda.max_memory_allocated(log[0].device) if log[0].is_cuda else 0
+            print(f"LogKV layer cache={id(cache)} snapshot_bytes={snapshot} "
+                  f"other_tensor_bytes={sum(sizes) - snapshot} rss_bytes={psutil.Process().memory_info().rss} "
+                  f"cuda_peak_bytes={peak}", flush=True)
         if _offload_routes.get() and len(log) == 5 and log[0].is_cuda:
             updates = log[4]
             updates.wait(log[0].device)
@@ -80,17 +93,28 @@ def checkpoint_record_routes(cache, signature, log):
         state[0].append((weakref.ref(cache), signature, log))
 
 
-def _offload_checkpoint_inputs(fn, *args, **kwargs):
-    from torch.autograd.graph import save_on_cpu
-    token = _offload_routes.set(True)
+def _offload_checkpoint_inputs(fn, model_ref, offload_routes, *args, **kwargs):
+    from torch.autograd.graph import save_on_cpu, saved_tensors_hooks
+    token = _offload_routes.set(offload_routes)
     try:
-        with save_on_cpu(pin_memory=True):
+        if model_ref is None:
+            return fn(*args, **kwargs)
+        model = model_ref()
+        rope_storage = {(buf.device, buf.untyped_storage().data_ptr()) for buf in (model.cos, model.sin)}
+        offload = save_on_cpu(pin_memory=True)
+
+        def pack(tensor):
+            if tensor.numel() and (tensor.device, tensor.untyped_storage().data_ptr()) in rope_storage:
+                return tensor.device, tensor.detach()
+            return offload.pack_hook(tensor)
+
+        with saved_tensors_hooks(pack, offload.unpack_hook):
             return fn(*args, **kwargs)
     finally:
         _offload_routes.reset(token)
 
 
-def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False):
+def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, offload_routes=None):
     """Attach to existing Fabric/PyTorch wrappers, preserving checkpoint options."""
     updates = []
     blocks = [module for module in model.modules() if isinstance(module, block_type)]
@@ -108,6 +132,11 @@ def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False):
             raise RuntimeError("LogKV routing replay cannot replace a custom/debug checkpoint context")
         options["context_fn"] = logkv_checkpoint_contexts
         updates.append((wrapper, partial(fn.func, *fn.args, **options)))
+    if offload_routes is None:
+        offload_routes = offload_inputs
+    model_ref = weakref.ref(model) if offload_inputs else None
     for wrapper, fn in updates:
-        wrapper.checkpoint_fn = partial(_offload_checkpoint_inputs, fn) if offload_inputs else fn
+        if offload_inputs or offload_routes:
+            fn = partial(_offload_checkpoint_inputs, fn, model_ref, offload_routes)
+        wrapper.checkpoint_fn = fn
     return len(wrappers)

@@ -680,6 +680,7 @@ def main(
     log_kv_profile_steps: list[int] | None = None,
     activation_checkpointing: bool = True,
     checkpoint_input_offload: bool = False,
+    checkpoint_route_offload: bool | None = None,
     train_mlp_chunk_size: int = 0,
     # Reshard parameters/gradients promptly and avoid AdamW's tensor-list workspace.
     fsdp_low_memory: bool = False,
@@ -845,6 +846,7 @@ def main(
     )
     log_kv_semantic_merge_passes = int(_o("log_kv_semantic_merge_passes", log_kv_semantic_merge_passes))
     checkpoint_input_offload = bool(_o("checkpoint_input_offload", checkpoint_input_offload))
+    checkpoint_route_offload = _o("checkpoint_route_offload", checkpoint_route_offload)
     activation_checkpointing = bool(_o("activation_checkpointing", activation_checkpointing))
     fsdp_low_memory = bool(_o("fsdp_low_memory", fsdp_low_memory))
     run_eval = _o("run_eval", run_eval)
@@ -975,7 +977,9 @@ def main(
     model = fabric.setup_module(model)
     if (not log_kv_dense_mode and use_fsdp and activation_checkpointing
             and log_kv_semantic_clusters and log_kv_cluster_k_max > 1):
-        checkpoint_blocks = enable_logkv_checkpoint_replay(model, Block, offload_inputs=checkpoint_input_offload)
+        checkpoint_blocks = enable_logkv_checkpoint_replay(
+            model, Block, offload_inputs=checkpoint_input_offload, offload_routes=checkpoint_route_offload
+        )
         fabric.print(f"LogKV checkpoint routing replay: enabled for {checkpoint_blocks} Blocks (strict, no rerouting fallback)")
 
     # ── Optimizer with weight decay groups ──
@@ -1140,7 +1144,7 @@ def main(
         remaining = block_ids[global_step * global_batch_size:max_steps * global_batch_size]
         local_ids = remaining[fabric.global_rank::fabric.world_size].tolist()
         dataloader = DataLoader(Subset(train_dataset, local_ids), batch_size=micro_batch_size,
-                                pin_memory=True, num_workers=num_workers, drop_last=True)
+                                pin_memory=True, num_workers=min(num_workers, len(local_ids)), drop_last=True)
         dataloader = fabric.setup_dataloaders(dataloader, use_distributed_sampler=False)
     else:
         dataloader = StreamingDataLoader(train_dataset, batch_size=micro_batch_size, pin_memory=True,

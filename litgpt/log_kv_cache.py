@@ -1111,6 +1111,7 @@ class LogStructuredKVCache(nn.Module):
             self._alpha_positions = [[] for _ in self._alpha_spans]
             self._alpha_dual_spans = [[[] for _ in range(batch_size)] for _ in range(2)]
             self._recent_span_ends = [[False] * self.recent_capacity for _ in range(batch_size)]
+            self._verify_group_pool = os.environ.get("LOGKV_REPLAY_VERIFY") == "1"
             # Simulated group pools restore rows from the recorded selection.
             if not self.group_budgets or self.real_int8:
                 self._UPDATE_DEVICE_FIELDS = (*self._UPDATE_DEVICE_FIELDS, "alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid")
@@ -4483,7 +4484,11 @@ class LogStructuredKVCache(nn.Module):
         self._write_group_pool(kept, main if side is not None else None)
         if keep_indices is not None:
             lengths = tuple(map(len, keep_indices))
-            self._update_actions.append(("group_pool", (lengths, np.concatenate(keep_indices)), ()))
+            refs = ()
+            if self._verify_group_pool:
+                refs = tuple(self._active_updates.save(getattr(self, name))
+                             for name in ("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid"))
+            self._update_actions.append(("group_pool", (lengths, np.concatenate(keep_indices)), refs))
         if longest:
             if side is not None:
                 device_pos.record_stream(main)
@@ -4522,6 +4527,8 @@ class LogStructuredKVCache(nn.Module):
         # Gather from the previous rounded pool and the freshly flushed raw K/V.
         width = self.alpha_count
         positions = positions.expand(self.batch_size, -1)
+        if len(lengths) != self.n_groups * self.batch_size or sum(lengths) != selection.size:
+            raise RuntimeError("invalid grouped Alpha replay selection")
         keep_indices = _upload(selection, k.device).split(lengths)
         kept = []
         for g in range(self.n_groups):
@@ -5705,6 +5712,8 @@ class LogStructuredKVCache(nn.Module):
                     # Device-side wait only. No CPU synchronization or offload.
                     stream = torch.cuda.current_stream(k.device)
                     stream.wait_event(ready)
+                if self.group_budgets and not self.real_int8 and sum(a[0] == "group_pool" for a in actions) != 1:
+                    raise RuntimeError("missing or duplicated grouped Alpha replay selection")
                 with self._semantic_deferred_scalars():
                     for kind, metadata, indices in actions:
                         if kind == "clear":
@@ -5716,6 +5725,9 @@ class LogStructuredKVCache(nn.Module):
                         elif kind == "group_pool":
                             positions = args[2] if len(args) > 2 else kwargs["positions"]
                             self._replay_group_pool(k, v, positions, *metadata)
+                            for name, index in zip(("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid"), indices):
+                                if not torch.equal(getattr(self, name), updates.tensors[index]):
+                                    raise RuntimeError(f"grouped Alpha replay mismatch in {name}")
                         else:
                             block = tuple(updates.tensors[i] if i is not None else None for i in indices)
                             if ready is not None:
