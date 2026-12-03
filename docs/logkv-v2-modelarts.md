@@ -20,7 +20,7 @@ python unused/check_route_overlap.py --shared-pool --B 695
 python -m pytest -q -rs tests/test_log_kv_update_replay.py -k 'real_int8_attention_matches_pack and s2'
 ```
 
-完整检查覆盖配置、实体 int8 质量守恒和侧流延迟 flush 回放。
+完整检查覆盖配置、实体 int8 质量守恒、训练回放，以及模拟和实体 int8 的侧流延迟 flush。
 
 ```bash
 python -m pytest -q -rs tests/test_alpha_log_kv.py tests/test_beta_log_kv.py tests/test_log_kv_update_replay.py tests/test_exp_configs.py tests/test_exp_configs_qwen8b.py tests/test_semantic_eval_flags.py
@@ -92,7 +92,7 @@ S5 的 128K 和 1M 子集，K=48、B′=173
 bash eval.sh exp/qwen8b-32k/eval_v2_s5_k48_subset.yaml
 ```
 
-子集含 RULER、BABILong、Books PPL、NIAH turns 和 LongBench v2，每任务最多 50 条。8B smoke 记录一个完整优化器步的 CUDA 峰值，主机内存峰值从 ModelArts 资源监控读取。
+子集含 RULER、BABILong、Books PPL、NIAH turns 和 LongBench v2，每任务最多 50 条。S2 和两组 S5 子集通过 YAML 开启侧流。
 
 ### 8B 旧 Gamma 权重的实体 int8
 
@@ -142,7 +142,7 @@ python logkv_v2_data.py packing exp/qwen8b-32k/arc_v2_256k.yaml
 python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_smoke_mini.yaml
 ```
 
-验证一个完整 optimizer step。
+验证一个完整 optimizer step，记录 CUDA 峰值和 ModelArts 资源监控中的主机内存峰值。排查回放内存时用 `LOGKV_REPLAY_MEMORY=1` 和 `LOGKV_REPLAY_VERIFY=0`。`snapshot_bytes` 仍包含路由状态快照，精确池只记录保留索引。
 
 ```bash
 bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini.yaml

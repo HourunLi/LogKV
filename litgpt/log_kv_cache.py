@@ -1102,10 +1102,10 @@ class LogStructuredKVCache(nn.Module):
             self._alpha_positions = [[] for _ in self._alpha_spans]
             self._alpha_dual_spans = [[[] for _ in range(batch_size)] for _ in range(2)]
             self._recent_span_ends = [[False] * self.recent_capacity for _ in range(batch_size)]
-            self._verify_group_pool = os.environ.get("LOGKV_REPLAY_VERIFY") == "1"
-            # Simulated group pools restore rows from the recorded selection.
-            if not self.group_budgets or self.real_int8:
-                self._UPDATE_DEVICE_FIELDS = (*self._UPDATE_DEVICE_FIELDS, "alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid")
+            self._verify_alpha_pool = os.environ.get("LOGKV_REPLAY_VERIFY") == "1"
+            # Training pools restore rows from the recorded selection.
+            if self.real_int8:
+                self._UPDATE_DEVICE_FIELDS = (*self._UPDATE_DEVICE_FIELDS, *self._ALPHA_POOL_FIELDS)
             self._UPDATE_HOST_FIELDS = (*self._UPDATE_HOST_FIELDS, "_alpha_spans", "_alpha_positions", "alpha_count")
             self._UPDATE_HOST_FIELDS = (*self._UPDATE_HOST_FIELDS, "_alpha_dual_spans")
 
@@ -4437,7 +4437,7 @@ class LogStructuredKVCache(nn.Module):
                     max_kept = max(max_kept, n)
                     keep_idx = _upload(np.asarray(keep, dtype=np.int64), k.device)
                     if keep_indices is not None:
-                        keep_indices.append(np.asarray(keep, dtype=np.int32))
+                        keep_indices.append(keep)
                     key, value = keys[b, 0, keep_idx], values[b, 0, keep_idx]
                     selected_rows.append((key, value, pos[b, keep_idx]))
                     if len(archive):
@@ -4465,12 +4465,7 @@ class LogStructuredKVCache(nn.Module):
             main.wait_stream(side)
         self._write_group_pool(kept, main if side is not None else None)
         if keep_indices is not None:
-            lengths = tuple(map(len, keep_indices))
-            refs = ()
-            if self._verify_group_pool:
-                refs = tuple(self._active_updates.save(getattr(self, name))
-                             for name in ("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid"))
-            self._update_actions.append(("group_pool", (lengths, np.concatenate(keep_indices)), refs))
+            self._record_alpha_selection("group_pool", keep_indices)
         if longest:
             if side is not None:
                 device_pos.record_stream(main)
@@ -4505,6 +4500,14 @@ class LogStructuredKVCache(nn.Module):
                 self.alpha_pos[dst] = pos
                 self.alpha_valid[dst] = True
 
+    def _record_alpha_selection(self, kind, rows):
+        lengths = tuple(map(len, rows))
+        selection = np.concatenate([np.asarray(row, dtype=np.int32) for row in rows])
+        refs = ()
+        if self._verify_alpha_pool:
+            refs = tuple(self._active_updates.save(getattr(self, name)) for name in self._ALPHA_POOL_FIELDS)
+        self._update_actions.append((kind, (lengths, selection), refs))
+
     def _replay_group_pool(self, k, v, positions, lengths, selection):
         # Gather from the previous rounded pool and the freshly flushed raw K/V.
         width = self.alpha_count
@@ -4524,10 +4527,64 @@ class LogStructuredKVCache(nn.Module):
             kept.append((g, rows))
         self._write_group_pool(kept)
 
+    def _gather_alpha_rows(self, keys, values, pos, rows, width, out=(None, None, None)):
+        offsets = np.zeros((self.batch_size, width), dtype=np.int64)
+        valid = np.zeros_like(offsets, dtype=np.bool_)
+        for b, row in enumerate(rows):
+            offsets[b, :len(row)] = row
+            valid[b, :len(row)] = True
+        idx = _upload(offsets, keys.device)
+        mask = _upload(valid, keys.device)
+        ki = idx[:, None, :, None].expand(-1, self.n_groups, -1, self.k_dim)
+        vi = idx[:, None, :, None].expand(-1, self.n_groups, -1, self.v_dim)
+        result = (torch.gather(keys, 2, ki, out=out[0]),
+                  torch.gather(values, 2, vi, out=out[1]),
+                  torch.gather(pos, 1, idx, out=out[2]))
+        for value in result[:2]:
+            value.masked_fill_(~mask[:, None, :, None], 0)
+        result[2].masked_fill_(~mask, 0)
+        return (*result, mask)
+
+    def _write_alpha_pool(self, keys, values, pos, rows, *, fused=None):
+        if fused is not None:
+            offsets = np.full((self.batch_size, self.alpha_exact_tokens), -1, dtype=np.int64)
+            for b, row in enumerate(rows):
+                offsets[b, :len(row)] = row
+            fused.alpha_partition(keys, values, pos, _upload(offsets, keys.device),
+                                  (self.alpha_k_raw, self.alpha_v, self.alpha_pos, self.alpha_valid))
+        elif self.real_int8:
+            from litgpt.log_kv_int8 import encode
+
+            exact_k, exact_v, exact_pos, valid = self._gather_alpha_rows(
+                keys, values, pos, rows, max(map(len, rows), default=0))
+            for name, tensor in (("alpha_k_raw", exact_k), ("alpha_v", exact_v)):
+                codes, scales = encode(tensor)
+                getattr(self, name)[:, :, :tensor.size(2)].copy_(codes)
+                getattr(self, name + "_scale")[:, :, :tensor.size(2)].copy_(scales)
+            self.alpha_pos[:, :exact_pos.size(1)].copy_(exact_pos)
+            self.alpha_valid.zero_()
+            self.alpha_valid[:, :valid.size(1)].copy_(valid)
+        else:
+            *_, valid = self._gather_alpha_rows(keys, values, pos, rows, self.alpha_exact_tokens,
+                                                out=(self.alpha_k_raw, self.alpha_v, self.alpha_pos))
+            self.alpha_valid.copy_(valid)
+
+    def _replay_alpha_pool(self, k, v, positions, lengths, selection):
+        # Indices address the previous rounded pool followed by the raw flush.
+        if len(lengths) != self.batch_size or sum(lengths) != selection.size:
+            raise RuntimeError("invalid shared Alpha replay selection")
+        rows = np.split(selection, np.cumsum(lengths)[:-1])
+        width = self.alpha_count
+        keys = torch.cat((self.alpha_k_raw[:, :, :width], k), dim=2)
+        values = torch.cat((self.alpha_v[:, :, :width], v), dim=2)
+        pos = torch.cat((self.alpha_pos[:, :width], positions.expand(self.batch_size, -1)), dim=1)
+        fused = _triton_updates() if _fused_on(keys) else None
+        self._write_alpha_pool(keys, values, pos, rows, fused=fused)
+
     @torch.no_grad()
     def _alpha_route_flush(self, k, v, positions, positions_host, span_ends, *, record):
         from litgpt.alpha_log_kv import add_cue_values, choose_spans, select_spans
-        from litgpt.log_kv_int8 import encode, exact_prefix
+        from litgpt.log_kv_int8 import exact_prefix
         if span_ends is None:
             raise ValueError("AlphaLogKV requires natural span boundaries")
         if self.group_budgets:
@@ -4572,43 +4629,9 @@ class LogStructuredKVCache(nn.Module):
                                             centroids=self.centroid, centroid_valid=self.alive, cues=cues,
                                             retention=self._retention_for_selection())
 
-        def gather(rows, width, out=None):
-            offsets = np.zeros((self.batch_size, width), dtype=np.int64)
-            valid = np.zeros_like(offsets, dtype=np.bool_)
-            for b, row in enumerate(rows):
-                offsets[b, :len(row)] = row
-                valid[b, :len(row)] = True
-            idx = _upload(offsets, k.device)
-            mask = _upload(valid, k.device)
-            ki = idx[:, None, :, None].expand(-1, self.n_groups, -1, self.k_dim)
-            vi = idx[:, None, :, None].expand(-1, self.n_groups, -1, self.v_dim)
-            result = (torch.gather(keys, 2, ki, out=None if out is None else out[0]),
-                      torch.gather(values, 2, vi, out=None if out is None else out[1]),
-                      torch.gather(pos, 1, idx, out=None if out is None else out[2]))
-            for value in result[:2]:
-                value.masked_fill_(~mask[:, None, :, None], 0)
-            result[2].masked_fill_(~mask, 0)
-            return (*result, mask)
-
         counts = list(map(len, selected.archive))
         width = max(counts, default=0)
         fused = _triton_updates() if not self.real_int8 and _fused_on(keys) else None
-
-        def write_pool():
-            if self.real_int8:
-                exact_k, exact_v, exact_pos, valid = gather(
-                    selected.keep, max(map(len, selected.keep), default=0))
-                for name, rows in (("alpha_k_raw", exact_k), ("alpha_v", exact_v)):
-                    codes, scales = encode(rows)
-                    getattr(self, name)[:, :, :rows.size(2)].copy_(codes)
-                    getattr(self, name + "_scale")[:, :, :rows.size(2)].copy_(scales)
-                self.alpha_pos[:, :exact_pos.size(1)].copy_(exact_pos)
-                self.alpha_valid.zero_()
-                self.alpha_valid[:, :valid.size(1)].copy_(valid)
-            else:
-                *_, valid = gather(selected.keep, self.alpha_exact_tokens,
-                                   out=(self.alpha_k_raw, self.alpha_v, self.alpha_pos))
-                self.alpha_valid.copy_(valid)
 
         if side is not None:
             # Archive rows come from the snapshots on the side stream; the pool
@@ -4616,7 +4639,7 @@ class LogStructuredKVCache(nn.Module):
             # which reads it, has run (after the route's decisions).
             with torch.cuda.stream(side):
                 if width:
-                    ak, av, ap, _ = gather(selected.archive, width)
+                    ak, av, ap, _ = self._gather_alpha_rows(keys, values, pos, selected.archive, width)
         elif fused is not None:
             # One index upload and one copy kernel for both destinations,
             # including zero-filled ragged rows. The cat sources do not alias
@@ -4630,9 +4653,9 @@ class LogStructuredKVCache(nn.Module):
                 (self.alpha_k_raw, self.alpha_v, self.alpha_pos, self.alpha_valid),
             )
         else:
-            write_pool()
+            self._write_alpha_pool(keys, values, pos, selected.keep)
             if width:
-                ak, av, ap, _ = gather(selected.archive, width)
+                ak, av, ap, _ = self._gather_alpha_rows(keys, values, pos, selected.archive, width)
         self.alpha_count = max(map(len, selected.keep), default=0)
         self._alpha_spans, self._alpha_positions = selected.spans, selected.positions
         if width:
@@ -4650,14 +4673,9 @@ class LogStructuredKVCache(nn.Module):
             main.wait_stream(side)
             for tensor in (keys, values, pos):
                 tensor.record_stream(main)
-            keep = np.full((self.batch_size, self.alpha_exact_tokens), -1, dtype=np.int64)
-            for b, row in enumerate(selected.keep):
-                keep[b, :len(row)] = row
-            if fused is not None:
-                fused.alpha_partition(keys, values, pos, _upload(keep, k.device),
-                                      (self.alpha_k_raw, self.alpha_v, self.alpha_pos, self.alpha_valid))
-            else:
-                write_pool()
+            self._write_alpha_pool(keys, values, pos, selected.keep, fused=fused)
+        if self._update_actions is not None and not self.real_int8:
+            self._record_alpha_selection("alpha_pool", selected.keep)
 
     def _semantic_commit_joins(
         self,
@@ -5625,6 +5643,7 @@ class LogStructuredKVCache(nn.Module):
         finally:
             self._active_updates, self._replaying_updates = previous
 
+    _ALPHA_POOL_FIELDS = ("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid")
     _UPDATE_DEVICE_FIELDS = ("centroid", "n_eff", "n_total", "p_hi_c", "current_segment",
                              "level0_phase", "alive", "ward_cost")
     _UPDATE_HOST_FIELDS = ("_semantic_alive", "_semantic_p_hi_c", "_semantic_current_segment",
@@ -5709,8 +5728,10 @@ class LogStructuredKVCache(nn.Module):
                     # Device-side wait only. No CPU synchronization or offload.
                     stream = torch.cuda.current_stream(k.device)
                     stream.wait_event(ready)
-                if self.group_budgets and not self.real_int8 and sum(a[0] == "group_pool" for a in actions) != 1:
-                    raise RuntimeError("missing or duplicated grouped Alpha replay selection")
+                if self.alpha_exact_tokens and not self.real_int8:
+                    pool_kind = "group_pool" if self.group_budgets else "alpha_pool"
+                    if [kind for kind, _, _ in actions if kind in ("alpha_pool", "group_pool")] != [pool_kind]:
+                        raise RuntimeError(f"expected exactly one {pool_kind} replay selection")
                 with self._semantic_deferred_scalars():
                     for kind, metadata, indices in actions:
                         if kind == "clear":
@@ -5719,12 +5740,15 @@ class LogStructuredKVCache(nn.Module):
                             self._semantic_clear_clusters(metadata)
                         elif kind == "clear_level0_batch":
                             self._semantic_clear_level0(metadata)
-                        elif kind == "group_pool":
+                        elif kind in ("alpha_pool", "group_pool"):
                             positions = args[2] if len(args) > 2 else kwargs["positions"]
-                            self._replay_group_pool(k, v, positions, *metadata)
-                            for name, index in zip(("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid"), indices):
+                            if kind == "alpha_pool":
+                                self._replay_alpha_pool(k, v, positions, *metadata)
+                            else:
+                                self._replay_group_pool(k, v, positions, *metadata)
+                            for name, index in zip(self._ALPHA_POOL_FIELDS, indices):
                                 if not torch.equal(getattr(self, name), updates.tensors[index]):
-                                    raise RuntimeError(f"grouped Alpha replay mismatch in {name}")
+                                    raise RuntimeError(f"{kind} replay mismatch in {name}")
                         else:
                             block = tuple(updates.tensors[i] if i is not None else None for i in indices)
                             if ready is not None:

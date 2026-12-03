@@ -297,9 +297,13 @@ def _shared_group_cache(device, tmp_path, mode="direct", width=2, length=512, gr
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path, monkeypatch):
-    monkeypatch.setenv("LOGKV_REPLAY_VERIFY", "1")
-    cache = _shared_group_cache(device, tmp_path)
+@pytest.mark.parametrize("grouped,verify", [pytest.param(True, True, id="grouped"),
+                                            pytest.param(False, True, id="shared-verify"),
+                                            pytest.param(False, False, id="shared")])
+def test_alpha_pools_conserve_positions_and_replay(device, tmp_path, monkeypatch, grouped, verify):
+    monkeypatch.setenv("LOGKV_REPLAY_VERIFY", str(int(verify)))
+    batch, exact = (1, 8) if grouped else (2, 9)
+    cache = _shared_group_cache(device, tmp_path, grouped=grouped, batch=batch, exact=exact)
     cache.reset_parameters()
     torch.manual_seed(319)
     tape = _SemanticReplayUpdates()
@@ -307,27 +311,39 @@ def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path, mon
     batches = []
     pool_states = []
     for start in range(0, 512, 16):
-        pos = torch.arange(start, start + 16, device=device)[None]
-        k = torch.randn(1, 2, 16, 128, device=device)
+        pos = torch.arange(start, start + 16, device=device)
+        k = torch.randn(batch, 2, 16, 128, device=device)
         v = torch.randn_like(k)
-        batches.append((k, v, pos, dict(positions_host=pos.tolist(), span_ends=[[True] * 16])))
+        # The second shared row keeps whole two-token spans, leaving a padded slot.
+        ends = [[True] * 16] if grouped else [[True] * 16, [False, True] * 8]
+        batches.append((k, v, pos, dict(positions_host=pos.expand(batch, -1).tolist(), span_ends=ends)))
         with torch.no_grad(), cache._semantic_update_context(tape):
             cache.route_and_flush_batch(k, v, pos, **batches[-1][-1], record_op_log=True)
         pool_states.append((cache.alpha_k_raw.clone(), cache.alpha_v.clone(),
                             cache.alpha_pos.clone(), cache.alpha_valid.clone()))
+    pool_kind = "group_pool" if grouped else "alpha_pool"
     for _, actions, fields, *_ in tape.flushes.values():
-        (lengths, selection), = [metadata for kind, metadata, _ in actions if kind == "group_pool"]
-        assert len(lengths) == cache.batch_size * cache.n_groups
+        ((lengths, selection), refs), = [(metadata, refs) for kind, metadata, refs in actions if kind == pool_kind]
+        assert len(lengths) == batch * (cache.n_groups if grouped else 1)
         assert selection.dtype.name == "int32" and selection.size == sum(lengths)
+        assert selection.nbytes <= batch * sum(cache.group_budgets or (exact,)) * 4
+        assert len(refs) == (4 if verify else 0)
         assert all(tape.tensors[index].shape != cache.alpha_k_raw.shape for index in fields)
+    if not verify:
+        assert all(tensor.shape != cache.alpha_k_raw.shape for tensor in tape.tensors)
     assert cache.tier_cluster.ge(0).any()
-    assert cache.total_slots == cache.level_w.count_nonzero().item() + sum(map(len, cache._alpha_positions))
+    exact_slots = cache.alpha_valid.sum().item() * (1 if grouped else cache.n_groups)
+    assert cache.total_slots == cache.level_w.count_nonzero().item() + exact_slots
     assert cache.level_w[..., :-1, :].max() <= 64
-    for g, quota in enumerate((6, 10)):
-        ids = cache.alpha_pos[0, g, cache.alpha_valid[0, g]]
-        assert len(ids) <= quota and {0, 1}.issubset(ids.tolist())
-        assert cache.level_w[0, g].sum() + len(ids) == 512
-        assert cache.level_sum_wp[0, g].sum() + ids.sum() == sum(range(512))
+    if not grouped:
+        assert cache.alpha_valid.sum(dim=-1).tolist() == [9, 8]
+    for b in range(batch):
+        for g, quota in enumerate(cache.group_budgets or (exact,) * cache.n_groups):
+            lane = (b, g) if grouped else (b,)
+            ids = cache.alpha_pos[lane][cache.alpha_valid[lane]]
+            assert len(ids) <= quota and {0, 1}.issubset(ids.tolist())
+            assert cache.level_w[b, g].sum() + len(ids) == 512
+            assert cache.level_sum_wp[b, g].sum() + ids.sum() == sum(range(512))
     expected = state(cache)
     log, lengths = cache.take_op_log()
     for full_round in ([False, True] if cache.sim_round_ladder is not None else [False]):
@@ -335,7 +351,7 @@ def test_shared_group_caches_conserve_positions_and_replay(device, tmp_path, mon
         if full_round:
             cache.sim_round_ladder = cache.sim_round_pool = None
         with torch.no_grad(), cache._semantic_update_context(tape, replay=True), patch.object(
-                cache, "_group_pool_flush", side_effect=AssertionError("reselection")):
+                cache, "_alpha_route_flush", side_effect=AssertionError("reselection")):
             for (k, v, pos, kwargs), pool_state in zip(batches, pool_states):
                 cache.route_and_flush_batch(k, v, pos, **kwargs, replay_op_log=log, replay_op_log_len=lengths)
                 for actual, expected_pool in zip((cache.alpha_k_raw, cache.alpha_v, cache.alpha_pos, cache.alpha_valid), pool_state):
@@ -501,7 +517,8 @@ def test_simulated_int8_unstable_row_is_rounded_again():
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_grouped_checkpoint_rebuild_matches_gradients(device, tmp_path, monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True], ids=["shared", "grouped"])
+def test_alpha_pool_checkpoint_rebuild_matches_gradients(device, tmp_path, monkeypatch, grouped):
     monkeypatch.setenv("LOGKV_REPLAY_VERIFY", "1")
     budgets = tmp_path / "budgets.json"
     budgets.write_text("[[6,10]]")
@@ -518,7 +535,8 @@ def test_grouped_checkpoint_rebuild_matches_gradients(device, tmp_path, monkeypa
             semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
             alpha_exact_tokens=8, alpha_span_max_tokens=2, beta_adaptive_merge=True,
             gamma_level0_reinsert=True, gamma_level_slack=0, storage_bits=8, budget_mode="direct",
-            sink_tokens=2, shared_tier=True, group_budgets_path=str(budgets), semantic_replay_updates=True)
+            sink_tokens=2, shared_tier=True, group_budgets_path=str(budgets) if grouped else None,
+            semantic_replay_updates=True)
         if model is replay:
             apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
             enable_logkv_checkpoint_replay(model, Block, offload_inputs=True)
