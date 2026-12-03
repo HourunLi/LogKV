@@ -101,6 +101,8 @@ class GPT(nn.Module):
         lm_head_start: int | None = None,
         targets: torch.Tensor | None = None,
         loss_chunk_size: int = 128,
+        local_logits: bool = False,
+        loss_denominator: torch.Tensor | None = None,
     ) -> torch.Tensor | list[torch.Tensor]:
         """
         If `input_pos` is provided, the KV cache uses K and V vectors for
@@ -147,8 +149,10 @@ class GPT(nn.Module):
                 and not getattr(self, "_surprisal_inner", False)):
             return self._surprisal_forward(idx, input_pos, lm_head_chunk_size, lm_head_start)
         T = idx.size(1)
-        if self.max_seq_length < T:
-            raise ValueError(f"Cannot forward sequence of length {T}, max seq length is only {self.max_seq_length}.")
+        ulysses = getattr(self, "ulysses", None)
+        full_length = T * ulysses.size if ulysses is not None and input_pos is None else T
+        if self.max_seq_length < full_length:
+            raise ValueError(f"Cannot forward length {full_length}, max seq length is {self.max_seq_length}.")
 
         if input_pos is not None:  # use the kv cache
             if input_pos.dim() > 2:
@@ -193,8 +197,8 @@ class GPT(nn.Module):
                     mask = mask.unsqueeze(1) if input_pos.dim() == 2 else mask[None, None]
         else:
             # unsqueeze to have a batch dimension
-            cos = self.cos[:T].unsqueeze(0)
-            sin = self.sin[:T].unsqueeze(0)
+            cos = self.cos[:full_length].unsqueeze(0)
+            sin = self.sin[:full_length].unsqueeze(0)
             # `cos`, `sin` have shape (1, T, config.rope_n_elem)
             mask = None  # defaults to causal mask
             input_pos_maxp1 = None
@@ -208,6 +212,11 @@ class GPT(nn.Module):
                 span_kwargs["span_ends"] = table[idx].detach().cpu().tolist()
             else:
                 span_kwargs["span_ends"] = self._ingest_cues(idx, table[idx], input_pos)
+        if ulysses is not None and input_pos is not None and T > 1:
+            shard = (T + ulysses.size - 1) // ulysses.size
+            offset = ulysses.rank * shard
+            idx = idx[:, offset:offset + shard]
+            idx = F.pad(idx, (0, shard - idx.size(1)))
         x = self.transformer.wte(idx)  # token embeddings of shape (B, T, n_embd)
         if self.config.scale_embeddings:
             x = x * torch.tensor(self.config.n_embd**0.5, dtype=x.dtype)
@@ -243,6 +252,16 @@ class GPT(nn.Module):
                 deferred.pop(0)()
         if deferred:
             deferred.pop()()
+        if ulysses is not None and input_pos is not None and T > 1:
+            start = T + lm_head_start if lm_head_start is not None and lm_head_start < 0 else lm_head_start or 0
+            start = min(max(start, 0), T)
+            x = x[:, max(start - offset, 0):max(T - offset, 0)]
+            if not local_logits and start < T:
+                width = min(shard, T - start)
+                pieces = ulysses.gather(F.pad(x, (0, 0, 0, width - x.size(1))))
+                x = torch.cat([part[:, :max(0, min(T, (i + 1) * shard) - max(start, i * shard))]
+                               for i, part in enumerate(pieces)], dim=1)
+            lm_head_start = None
         if lm_head_start is not None:
             # Drop hidden states the caller does not need logits for BEFORE the
             # O(T x vocab) projection — the transformer stack above already ran
@@ -252,7 +271,7 @@ class GPT(nn.Module):
         if targets is not None:
             return chunked_linear_cross_entropy(
                 x, self.lm_head.weight, targets, self.lm_head.bias,
-                chunk_size=loss_chunk_size, softcap=self.config.final_logit_softcapping,
+                chunk_size=loss_chunk_size, softcap=self.config.final_logit_softcapping, denominator=loss_denominator,
             )
         clamp_head = (
             partial(do_softcapping, thresh=self.config.final_logit_softcapping)
@@ -264,6 +283,11 @@ class GPT(nn.Module):
             return [clamp_head(self.lm_head(x_i)) for x_i in x.split(lm_head_chunk_size, dim=1)]
         else:
             return clamp_head(self.lm_head(x))  # (B, T, padded_vocab_size)
+
+    def set_ulysses(self, context) -> None:
+        self.ulysses = context
+        for block in self.transformer.h:
+            block.attn.ulysses = context
 
     def set_alpha_span_boundary_ids(self, ids, line_end_ids=None, literal_texts=None) -> None:
         """Install the tokenizer's fixed natural-boundary lookup once per model.
@@ -1175,16 +1199,24 @@ class CausalSelfAttention(nn.Module):
         rope_n_elem = self.config.rope_n_elem
         B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (n_embd)
 
-        # Perform a single multiplication operation using a combined QKV matrix to calculate `query`, `key`, and `value`
-        # instead of individually multiplying the input `x` with the respective weight matrices.
-        qkv = self.qkv(x)  # (B, T, 3xC*)
-
-        # Define query, key and value sizes.
-        # If grouped/multi query is enabled, these sizes are not equal (see the diagram above).
+        ulysses = getattr(self, "ulysses", None)
+        decode = ulysses is not None and input_pos is not None and input_pos.size(-1) == 1
+        local_projection = decode and not (self.config.norm_qk and self.config.norm_qk_type == "olmo2")
         query_size = n_head * head_size
         key_size = value_size = n_query_groups * head_size
-        # Split qkv into query, key and value matrices.
-        q, k, v = qkv.split((query_size, key_size, value_size), dim=-1)  # 3x(B, T, C*)
+        if local_projection:
+            # A decode token is replicated. Read only the projection rows owned by this rank.
+            projections = []
+            for offset, width in zip((0, query_size, query_size + key_size), (query_size, key_size, value_size)):
+                width //= ulysses.size
+                rows = slice(offset + ulysses.rank * width, offset + (ulysses.rank + 1) * width)
+                bias = self.qkv.bias[rows] if self.qkv.bias is not None else None
+                projections.append(F.linear(x, self.qkv.weight[rows], bias))
+            q, k, v = projections
+            n_head //= ulysses.size
+            n_query_groups //= ulysses.size
+        else:
+            q, k, v = self.qkv(x).split((query_size, key_size, value_size), dim=-1)
 
         if self.config.norm_qk and self.config.norm_qk_type == "olmo2":
             q = self.norm_q(q)
@@ -1209,6 +1241,14 @@ class CausalSelfAttention(nn.Module):
         if self.config.norm_qk and self.config.norm_qk_type == "default":
             q = self.norm_q(q)
             k = self.norm_k(k)
+
+        if ulysses is not None:
+            if not decode:
+                q, k, v = ulysses.sequence_to_heads(q, k, v)
+                T = q.size(2) if input_pos is None else input_pos.size(-1)
+                q, k, v = (x[:, :, :T] for x in (q, k, v))
+            elif not local_projection:
+                q, k, v = (x.chunk(ulysses.size, dim=1)[ulysses.rank] for x in (q, k, v))
 
         if self._semantic_s0_recorder is not None:
             self._semantic_s0_recorder.record_pre_rope(self.block_idx, k, v)
@@ -1449,8 +1489,19 @@ class CausalSelfAttention(nn.Module):
             args.append(k_raw)
             args.append(span_ends)
         y = LogKVStreamTrainingAttention.apply(*args)  # (B, n_head, T, hs)
-        y = y.transpose(1, 2).reshape(B, T, self.config.head_size * self.config.n_head)
-        return self.proj(y)
+        return self._project_log_kv(y)
+
+    def _project_log_kv(self, y, *, decoding=False):
+        ulysses = getattr(self, "ulysses", None)
+        if ulysses is not None:
+            if decoding:
+                y = torch.cat(ulysses.gather(y), dim=1)
+            else:
+                padding = (-y.size(2)) % ulysses.size
+                if padding:
+                    y = F.pad(y, (0, 0, 0, padding))
+                y = ulysses.heads_to_sequence(y)
+        return self.proj(y.transpose(1, 2).flatten(2))
 
     def _log_kv_training_forward(
         self,
@@ -1530,10 +1581,8 @@ class CausalSelfAttention(nn.Module):
             raise ValueError("semantic LogKV inference requires pre-RoPE k_raw")
 
         t = 2  # compaction chunk size (fixed: uniform 2:1)
-        n_head = self.config.n_head
-        head_size = self.config.head_size
 
-        scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or head_size)
+        scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or self.config.head_size)
         scale = scale * self.mscale * self.mscale
 
         # No content/position split: q and k are the full post-RoPE vectors
@@ -1693,8 +1742,7 @@ class CausalSelfAttention(nn.Module):
             start = end
 
         y = torch.cat(outputs, dim=2)  # (B, n_head, T, v_dim)
-        y = y.transpose(1, 2).reshape(B, T, head_size * n_head)
-        return self.proj(y)
+        return self._project_log_kv(y, decoding=defer_last_single and T == 1)
 
     def scaled_dot_product_attention(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None = None
@@ -1836,16 +1884,24 @@ class CausalSelfAttention(nn.Module):
             rope_cache_length = 2 if rope_n_elem == 1 else rope_n_elem
         k_dim = rope_cache_length + self.config.head_size - rope_n_elem
         storage_k_dim = self.config.head_size if semantic_clusters else k_dim
+        ulysses = getattr(self, "ulysses", None)
+        groups = self.config.n_query_groups
+        if ulysses is not None:
+            if not shared_tier or alpha_exact_tokens:
+                raise ValueError("Ulysses requires the zero-pool shared-tier cache")
+            groups //= ulysses.size
+            if torch.is_tensor(semantic_s_h) and semantic_s_h.ndim:
+                semantic_s_h = semantic_s_h[..., ulysses.rank * groups:(ulysses.rank + 1) * groups]
 
         k_shape = (
             batch_size,
-            self.config.n_query_groups,
+            groups,
             max_seq_length,
             storage_k_dim,
         )
         v_shape = (
             batch_size,
-            self.config.n_query_groups,
+            groups,
             max_seq_length,
             self.config.head_size,
         )

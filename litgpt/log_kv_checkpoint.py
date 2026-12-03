@@ -118,9 +118,16 @@ def _offload_checkpoint_inputs(fn, model_ref, offload_routes, *args, **kwargs):
         def pack(tensor):
             if tensor.numel() and (tensor.device, tensor.untyped_storage().data_ptr()) in rope_storage:
                 return tensor.device, tensor.detach()
-            return offload.pack_hook(tensor)
+            with logkv_timed("checkpoint_input_save"):
+                return offload.pack_hook(tensor)
 
-        with saved_tensors_hooks(pack, offload.unpack_hook):
+        def unpack(saved):
+            if saved[0] == saved[1].device:
+                return saved[1]
+            with logkv_timed("checkpoint_input_reload"):
+                return offload.unpack_hook(saved)
+
+        with saved_tensors_hooks(pack, unpack):
             return fn(*args, **kwargs)
     finally:
         _offload_routes.reset(token)

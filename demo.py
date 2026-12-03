@@ -557,6 +557,8 @@ def main(
     warmup_steps: int = 5,
     min_lr: float = 2e-6,
     entropy_chunk_size: int = 0,
+    ulysses_size: int = 1,
+    ulysses_selection_size: int | None = None,
     # ── Data ──
     dataset_name: str = "debug",
     dataset_dir: str = "data",
@@ -801,8 +803,10 @@ def main(
     if not log_kv_semantic_clusters:
         log_kv_alpha_exact_tokens = 0  # exact spans live on semantic clusters only
     if not log_kv_alpha_exact_tokens:
-        # Beta and Gamma cues and literals score the Alpha exact pool; disabling Alpha disables them.
-        log_kv_beta_novelty = log_kv_beta_adaptive_merge = False
+        log_kv_beta_novelty = False
+        # Preserve legacy pool-free behavior while allowing the V2 shared ladder.
+        if not log_kv_shared_tier:
+            log_kv_beta_adaptive_merge = False
         log_kv_gamma_cue_tokens = 0
         log_kv_gamma_literals = False
         log_kv_gamma_query_cue = False
@@ -918,15 +922,28 @@ def main(
         loggers=loggers,
     )
     fabric.launch()
+    ulysses_size = int(_o("ulysses_size", ulysses_size))
+    ulysses_selection_size = _o("ulysses_selection_size", ulysses_selection_size)
+    if ulysses_size < 1:
+        raise ValueError("ulysses_size must be positive")
+    ulysses = None
+    if ulysses_size != 1:
+        from litgpt.ulysses import Ulysses
+
+        if (log_kv_dense_mode or not log_kv_shared_tier or log_kv_alpha_exact_tokens
+                or log_kv_surprisal_precomputed or data_mix_yaml or context_length % ulysses_size):
+            raise ValueError("Ulysses requires divisible sequence shards, a single dataset, and zero-pool LogKV")
+        ulysses = Ulysses(ulysses_size, config_obj.n_query_groups)
     if use_fsdp and fsdp_low_memory:
         fabric.print("FSDP low-memory mode: FULL_SHARD; gradients synchronized/sharded every micro-batch.")
     if any(type(size) is not int or size < 1 for size in (global_batch_size, micro_batch_size)):
         raise ValueError("global_batch_size and micro_batch_size must be positive integers")
-    distributed_micro_batch = micro_batch_size * fabric.world_size
+    sample_groups = fabric.world_size if ulysses is None else ulysses.groups
+    distributed_micro_batch = micro_batch_size * sample_groups
     if global_batch_size % distributed_micro_batch:
         raise ValueError(
             f"global_batch_size={global_batch_size} must be divisible by "
-            f"micro_batch_size={micro_batch_size} * world_size={fabric.world_size} "
+            f"micro_batch_size={micro_batch_size} * sample_groups={sample_groups} "
             f"({distributed_micro_batch}) to preserve the requested batch size"
         )
     gradient_accumulation_steps = global_batch_size // distributed_micro_batch
@@ -982,6 +999,8 @@ def main(
 
     with fabric.init_module(empty_init=True):
         model = GPT(config_obj)
+    if ulysses is not None:
+        model.set_ulysses(ulysses)
     model = fabric.setup_module(model)
     if (not log_kv_dense_mode and use_fsdp and activation_checkpointing
             and log_kv_semantic_clusters and log_kv_cluster_k_max > 1):
@@ -1125,7 +1144,7 @@ def main(
         data_dir=data_dir,
         dataset_dir=dataset_dir,
         data_mix_yaml=data_mix_yaml,
-        indexed=bool(log_kv_surprisal_precomputed),
+        indexed=bool(log_kv_surprisal_precomputed) or ulysses is not None,
     )
     if isinstance(train_dataset, CombinedStreamingDataset):
         fabric.print(f"[Rank {fabric.global_rank}] Training data: CombinedStreamingDataset (multi-source)")
@@ -1144,18 +1163,26 @@ def main(
         subset_digest = settings.pop("block_ids_sha256", None)
         if settings != surprisal_settings(_yaml):
             raise ValueError("precomputed cache, calibration or insertion settings differ from the CPT YAML")
-    if subset_digest is not None:
+    if subset_digest is not None or ulysses is not None:
         from torch.utils.data import DataLoader, Subset
 
-        block_ids = np.load(root / "block_ids.npy", allow_pickle=False)
-        if block_hash(block_ids) != subset_digest:
-            raise ValueError("precomputed block selection differs from its settings manifest")
-        subset_slots = {int(block): slot for slot, block in enumerate(block_ids)}
-        if block_ids.ndim != 1 or len(subset_slots) != len(block_ids) or len(block_ids) < max_steps * global_batch_size:
-            raise ValueError("precomputed subset must cover every CPT sample with a distinct block")
+        requested = max_steps * global_batch_size
+        if ulysses is not None:
+            size = requested if ulysses_selection_size is None else int(ulysses_selection_size)
+            if not requested <= size <= len(train_dataset):
+                raise ValueError(f"Ulysses needs {requested} samples, selection has {size}, dataset has {len(train_dataset)}")
+            block_ids = np.random.default_rng(data_shuffle_seed).choice(len(train_dataset), size=size, replace=False)
+        else:
+            block_ids = np.load(root / "block_ids.npy", allow_pickle=False)
+            if block_hash(block_ids) != subset_digest:
+                raise ValueError("precomputed block selection differs from its settings manifest")
+            subset_slots = {int(block): slot for slot, block in enumerate(block_ids)}
+            if block_ids.ndim != 1 or len(subset_slots) != len(block_ids) or len(block_ids) < requested:
+                raise ValueError("precomputed subset must cover every CPT sample with a distinct block")
         # Resume at the next optimizer step. The manifest order already is a seeded shuffle.
         remaining = block_ids[global_step * global_batch_size:max_steps * global_batch_size]
-        local_ids = remaining[fabric.global_rank::fabric.world_size].tolist()
+        sample_rank = fabric.global_rank if ulysses is None else ulysses.index
+        local_ids = remaining[sample_rank::sample_groups].tolist()
         dataloader = DataLoader(Subset(train_dataset, local_ids), batch_size=micro_batch_size,
                                 pin_memory=True, num_workers=min(num_workers, len(local_ids)), drop_last=True)
         dataloader = fabric.setup_dataloaders(dataloader, use_distributed_sampler=False)
@@ -1413,21 +1440,28 @@ def main(
         try:
             with logkv_timed("data", cuda=False):
                 train_data = next(loader_iter)
-                if log_kv_surprisal_precomputed:
+                if log_kv_surprisal_precomputed or ulysses is not None:
                     indices, train_data = train_data
                     train_data = indexed_insertion(train_data, indices.tolist(), synthetic_kit, synthetic_retrieval_prob,
                                                   data_shuffle_seed, synthetic_facts, synthetic_questions)
-                    for row, (index, ids) in enumerate(zip(indices.tolist(), train_data.cpu().numpy())):
-                        slot = subset_slots[index] if subset_slots is not None else index
-                        if block_hash(ids) != hashes[slot].decode():
-                            raise ValueError(f"precomputed token hash mismatch for block {index}")
-                        stream.add(row, 0, bits[slot, :-1], ids[:-1])
+                    if log_kv_surprisal_precomputed:
+                        for row, (index, ids) in enumerate(zip(indices.tolist(), train_data.cpu().numpy())):
+                            slot = subset_slots[index] if subset_slots is not None else index
+                            if block_hash(ids) != hashes[slot].decode():
+                                raise ValueError(f"precomputed token hash mismatch for block {index}")
+                            stream.add(row, 0, bits[slot, :-1], ids[:-1])
                 elif synthetic_kit is not None:
                     train_data = _with_synthetic_facts(train_data, synthetic_kit, synthetic_retrieval_prob,
                                                        [data_shuffle_seed, fabric.global_rank, data_epoch,
                                                         micro_batch_idx], synthetic_facts, synthetic_questions)
                 inputs = train_data[:, 0:context_length].contiguous().long()
                 targets = train_data[:, 1:context_length + 1].contiguous().long()
+                loss_kwargs = {}
+                if ulysses is not None:
+                    local_length = context_length // ulysses.size
+                    local = slice(ulysses.rank * local_length, (ulysses.rank + 1) * local_length)
+                    loss_kwargs["loss_denominator"] = (targets != -100).sum().clamp_min(1) / ulysses.size
+                    inputs, targets = inputs[:, local].contiguous(), targets[:, local].contiguous()
         except StopIteration:
             data_epoch += 1
             if data_epoch > num_epochs:
@@ -1439,7 +1473,8 @@ def main(
         is_accumulating = (micro_batch_idx + 1) % gradient_accumulation_steps != 0
         micro_batch_idx += 1
         step_tokens += inputs.numel()
-        step_samples += inputs.size(0)
+        if ulysses is None or ulysses.rank == 0:
+            step_samples += inputs.size(0)
         current_second_order_scale = 0.0
         if not log_kv_dense_mode:
             current_second_order_scale = get_log_kv_second_order_scale(
@@ -1452,8 +1487,13 @@ def main(
             # Dense uses ordinary causal attention; LogKV uses streaming replay.
             # Both reuse the chunked LM-head loss to avoid full-sequence logits.
             with logkv_timed("forward"):
-                loss = model(inputs, targets=targets, loss_chunk_size=entropy_chunk_size)
-                step_stats.accumulate(loss=loss.detach().item())
+                loss = model(inputs, targets=targets, loss_chunk_size=entropy_chunk_size, **loss_kwargs)
+                mean_loss = loss.detach()
+                if ulysses is not None:
+                    mean_loss = mean_loss.clone()
+                    torch.distributed.all_reduce(mean_loss, group=ulysses.group)
+                    mean_loss /= ulysses.size
+                step_stats.accumulate(loss=mean_loss.item())
 
             loss = loss / gradient_accumulation_steps
             with logkv_timed("backward"):

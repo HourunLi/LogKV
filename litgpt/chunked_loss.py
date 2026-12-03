@@ -5,7 +5,8 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
 
-def chunked_linear_cross_entropy(hidden, weight, targets, bias=None, chunk_size=128, softcap=None, ignore_index=-100):
+def chunked_linear_cross_entropy(hidden, weight, targets, bias=None, chunk_size=128, softcap=None, ignore_index=-100,
+                                 denominator=None):
     if hidden.shape[:-1] != targets.shape:
         raise ValueError("targets must match the hidden-state token dimensions")
     if chunk_size < 0:
@@ -29,4 +30,6 @@ def chunked_linear_cross_entropy(hidden, weight, targets, bias=None, chunk_size=
             project_loss, hidden[start:start + chunk_size], weight, targets[start:start + chunk_size], bias,
             use_reentrant=False, preserve_rng_state=False,
         )
-    return loss / (targets != ignore_index).sum().clamp_min(1)
+    if denominator is None:
+        denominator = (targets != ignore_index).sum().clamp_min(1)
+    return loss / denominator

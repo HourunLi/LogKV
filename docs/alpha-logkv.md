@@ -6,7 +6,7 @@
 Alpha 在 SemanticLogKV 的 recent window 与压缩层之间增加可替换的精确池。
 训练/评测入口对语义簇默认开启，[默认配置](../exp/qwen1.7b-32k/arc_semantic_fast.yaml) 显式写出
 每层每条样本 `P=256` 个精确 token、片段上限 `64`；`log_kv_alpha_exact_tokens: 0` 关闭
-（同时关闭 Beta）。同层 KV groups 共用所选位置，各层独立选择。压缩槽的表示与注意力见
+精确池。V2 共享最高层的无池配置仍可用 Beta 合并。同层 KV groups 共用所选位置，各层独立选择。压缩槽的表示与注意力见
 [算法规格](algorithm-spec.md)，归档后的分簇见其中的 attach（默认）与
 [unified](semantic-unified-routing.md) 路由；本文只定义 Alpha 增量。
 

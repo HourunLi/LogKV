@@ -257,6 +257,7 @@ emit("LOG_KV_RECENT", value_or("log_kv_recent_size", 1024))
 emit("LOG_KV_PREFILL", value_or("log_kv_prefill_block", 256))
 emit("LOG_KV_SECOND_ORDER_SCALE", value_or("log_kv_second_order_scale", 1.0))
 emit("LOG_KV_DENSE_MODE", str(bool(cfg.get("log_kv_dense_mode", False))).lower())
+emit("ULYSSES_SIZE", int(value_or("ulysses_size", 1)))
 # Full SWA at the same memory (0 = window matched to the LogKV cache's allocated bytes).
 swa = cfg.get("swa_window_size")
 emit("SWA_WINDOW_SIZE", "" if swa is None else int(swa))
@@ -469,6 +470,7 @@ for TOK_DIR in "${TOKENIZER_CANDIDATE_ARRAY[@]}"; do
 done
 
 LOG_KV_ARG_LIST=(--log_kv_dense_mode "${LOG_KV_DENSE_MODE}" --log_kv_B "${LOG_KV_B}" --log_kv_recent_size "${LOG_KV_RECENT}" --log_kv_prefill_block "${LOG_KV_PREFILL}")
+LOG_KV_ARG_LIST+=(--ulysses_size "${ULYSSES_SIZE}")
 if [ -n "${EVAL_ARCH_NAME}" ]; then
     LOG_KV_ARG_LIST+=(--arch_name "${EVAL_ARCH_NAME}")
 fi

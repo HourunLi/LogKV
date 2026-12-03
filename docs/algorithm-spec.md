@@ -13,7 +13,8 @@ Qwen3-1.7B 的六层私有阶梯、共享顶层、分组精确池和 256K CPT �
 当前训练配置是 `exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml`，继承 `arc_semantic_fast.yaml`、
 `base.yaml`；算法开关集中在 `arc_semantic_fast.yaml`。训练/评测入口（`majob.sh`、`eval.sh`、
 `demo.py`、`eval.py`）对未写出的键同样默认开启 Alpha/Beta/Gamma、关闭 unified；非语义簇路径
-自动关闭 Alpha/Beta，`alpha_exact_tokens=0` 同时关闭 Beta 与 cue（Gamma 的第 0 层重排随之无作用）。
+自动关闭 Alpha/Beta。`alpha_exact_tokens=0` 关闭池内评分和 cue。V2 的共享最高层配置可保留
+`beta_adaptive_merge`，近期窗口溢出后直接归档。
 Cache API 为兼容旧路径保留保守默认值，不能把直接构造 cache 不传参数等同于默认路线。
 
 | 参数（省略 `log_kv_` 前缀） | Cache API 默认 | 入口/当前配置 |

@@ -1,0 +1,159 @@
+import os
+from copy import deepcopy
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from litgpt.config import Config
+from litgpt.log_kv_cache import LogKVStreamTrainingAttention, log_kv_chunk_attention
+from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
+from litgpt.model import Block, GPT
+from litgpt.ulysses import Ulysses
+
+
+ZERO_POOL = dict(
+    B=128, B_prime=2, recent_size=8, semantic_flush_granularity=8, semantic_clusters=True,
+    cluster_k_max=2, semantic_anchor_mode="post_rope_mean", allocate_second_order=False,
+    beta_adaptive_merge=True, gamma_level0_reinsert=True, gamma_level_slack=0,
+    semantic_replay_updates=True, storage_bits=8, budget_mode="direct", shared_tier=True,
+)
+EVAL_ZERO_POOL = {key: value for key, value in ZERO_POOL.items() if key != "allocate_second_order"}
+
+
+def small_model(groups=2, q_heads=4):
+    return GPT(Config(block_size=512, n_layer=1, n_embd=32, n_head=q_heads, n_query_groups=groups,
+                      head_size=128, vocab_size=41, padding_multiple=1, rotary_percentage=1., norm_qk=True))
+
+
+def test_zero_pool_matches_recorded_replay():
+    torch.manual_seed(54)
+    model = small_model()
+    model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
+    cache = model.transformer.h[0].attn.kv_cache
+    inputs = torch.randint(41, (1, 512))
+    logits = model(inputs)
+    assert cache.alpha_count == 0 and not hasattr(cache, "alpha_k_raw")
+    assert cache.level_w[..., :-1, :].sum() > 0
+    assert cache.level_w[..., -1, :].max() > 64  # The full tier merged incoming summaries.
+    assert (cache.level_w.sum(dim=(-3, -2, -1)) == inputs.size(1) - cache.recent_count).all()
+    before = {key: tensor.clone() for key, tensor in cache.named_buffers() if not key.startswith("op_log")}
+    with patch.object(cache, "_route_and_flush_batch", side_effect=AssertionError("rerouted")), \
+            patch("litgpt.beta_log_kv.select_cuts", side_effect=AssertionError("reselected Beta cut")), \
+            patch("litgpt.log_kv_shared._tier_plan", side_effect=AssertionError("reselected shared-tier merge")):
+        logits.square().mean().backward()
+    for name, tensor in cache.named_buffers():
+        if name in before:
+            torch.testing.assert_close(tensor, before[name], rtol=0, atol=0)
+    cache.semantic_replay_updates = False
+    q, k, v = (torch.zeros(1, h, 8, 128) for h in (4, 2, 2))
+    with pytest.raises(ValueError, match="semantic_replay_updates"):
+        LogKVStreamTrainingAttention.apply(q, k, v, cache, 0.1, 8, 0., k)
+
+
+def two_ranks(rank, rendezvous):
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
+    try:
+        context = Ulysses(2, 8)
+        torch.manual_seed(26)
+        reference = small_model(groups=8, q_heads=32)
+        distributed = deepcopy(reference)
+        distributed.set_ulysses(context)
+        models = (reference, distributed)
+        for model in models:
+            model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
+            apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
+            enable_logkv_checkpoint_replay(model, Block)
+        x = torch.randint(41, (1, 128))
+        targets = torch.randint(41, x.shape)
+        targets[:, 3:17] = -100
+        local = slice(rank * 64, (rank + 1) * 64)
+        expected = reference(x, targets=targets)
+        loss = distributed(x[:, local], targets=targets[:, local],
+                           loss_denominator=(targets != -100).sum() / context.size)
+        total = loss.detach().clone()
+        dist.all_reduce(total)
+        torch.testing.assert_close(total / context.size, expected, rtol=1e-5, atol=1e-6)
+        expected.backward()
+        loss.backward()
+        for a, b in zip(reference.parameters(), distributed.parameters()):
+            dist.all_reduce(b.grad)
+            b.grad.div_(context.size)
+            torch.testing.assert_close(b.grad, a.grad, rtol=1e-4, atol=2e-6)
+        for model in models:
+            torch.optim.SGD(model.parameters(), lr=0.02).step()
+            model.eval()
+            model.set_log_kv_cache(1, prefill_block=8, second_order_scale=0., **EVAL_ZERO_POOL)
+        for a, b in zip(reference.parameters(), distributed.parameters()):
+            torch.testing.assert_close(a, b, rtol=1e-5, atol=2e-7)
+        with torch.no_grad():
+            for lo, hi in [(0, 65), (65, 66), (66, 69), (69, 70)]:
+                out = [m(x[:, lo:hi], input_pos=torch.arange(lo, hi), lm_head_start=0) for m in models]
+                torch.testing.assert_close(out[1], out[0], rtol=1e-4, atol=2e-6)
+                full, sharded = (m.transformer.h[0].attn for m in models)
+                assert (full._log_kv_pending is None) == (sharded._log_kv_pending is None)
+                assert full.kv_cache.recent_count == sharded.kv_cache.recent_count
+                for name in ("level_w", "level_p_lo", "level_p_hi", "level_k", "level_v"):
+                    part = getattr(full.kv_cache, name)[:, 4 * rank:4 * (rank + 1)]
+                    torch.testing.assert_close(getattr(sharded.kv_cache, name), part, rtol=1e-5, atol=2e-6)
+
+            from eval import LogKVLM, _score_continuation_logits
+
+            for model in models:
+                model.reset_log_kv_cache()
+            harness = LogKVLM.__new__(LogKVLM)
+            harness.ulysses, harness.model, harness._device = context, distributed, "cpu"
+            harness.process_group = dist.group.WORLD
+            harness._truncation_counts = {}
+            harness._prefill_chunk = lambda: 65
+            tokens = x[0, :99]
+            chunks = [reference(tokens[None, a:b], input_pos=torch.arange(a, b)) for a, b in [(0, 65), (65, 99)]]
+            cont = 62
+            expected_score, expected_greedy = _score_continuation_logits(
+                torch.cat(chunks, dim=1)[0, cont - 1:-1], tokens[cont:])
+            score, greedy, _ = harness._score_grouped(tokens, cont)
+            assert score == pytest.approx(expected_score, abs=2e-5)
+            assert greedy == expected_greedy
+            assert harness._gather_requests(["first", "second"], "parity") == ["first", "second"]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_two_rank_zero_pool_training_and_cached_eval(tmp_path):
+    torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"),), nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA Triton"))])
+@torch.no_grad()
+def test_zero_pool_real_int8_pack_and_decode(device):
+    dtype = torch.float32 if device == "cpu" else torch.bfloat16
+    if device == "cuda":
+        pytest.importorskip("triton")
+    model = small_model().to(device=device, dtype=dtype).eval()
+    model.set_log_kv_cache(1, prefill_block=8, second_order_scale=0., device=device, dtype=dtype,
+                           **{**EVAL_ZERO_POOL, "budget_mode": "direct_int8"})
+    tokens = torch.randint(41, (1, 256), device=device)
+    model(tokens, input_pos=torch.arange(256, device=device), lm_head_start=255)
+    cache = model.transformer.h[0].attn.kv_cache
+    assert cache.level_w.sum() > 0 and not hasattr(cache, "alpha_k_raw")
+    q = torch.randn(1, 4, 1, 128, device=device, dtype=dtype)
+    k, v = (torch.randn(1, 2, 1, 128, device=device, dtype=dtype) for _ in range(2))
+    cache.semantic_pack_backend = "torch"
+    expected = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, 0., reuse_prefix=True)
+    assert expected.isfinite().all()
+    if device == "cuda":
+        from litgpt.log_kv_pack import pack_mid_kv
+
+        plan = cache._semantic_attention_plan()
+        for actual, packed in zip(pack_mid_kv(cache, plan, k, v, 136, backend="triton"),
+                                  pack_mid_kv(cache, plan, k, v, 136, backend="torch")):
+            torch.testing.assert_close(actual, packed, atol=1e-5, rtol=0.008)
+        cache.semantic_pack_backend = "triton"
+        actual = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, 0., reuse_prefix=True)
+        torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)

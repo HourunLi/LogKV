@@ -109,14 +109,17 @@ def attention(cache, q, k, v, scale, causal):
     shape = (b, h, qt, dim)
     out = torch.empty((chunks, *shape) if split else shape, device=q.device, dtype=torch.float32 if split else q.dtype)
     lse = torch.empty((chunks, b, h, qt), device=q.device, dtype=torch.float32) if split else out
+    # A=0 masks all exact-pool reads. Supply existing buffers as unused pointers.
+    pool_pos = getattr(cache, "alpha_pos", cache.recent_pos)
     _attention[(triton.cdiv(qt, 16), b*h, chunks)](
         q, k, v, cache.level_k, cache.level_v, cache.level_k_scale, cache.level_v_scale,
-        cache.level_w, cache.alpha_k_raw, cache.alpha_v, cache.alpha_k_raw_scale,
-        cache.alpha_v_scale, cache.alpha_pos, cache.alpha_valid, getattr(cache, "pool_offsets", cache.alpha_pos),
+        cache.level_w, getattr(cache, "alpha_k_raw", cache.level_k), getattr(cache, "alpha_v", cache.level_v),
+        getattr(cache, "alpha_k_raw_scale", cache.level_k_scale), getattr(cache, "alpha_v_scale", cache.level_v_scale),
+        pool_pos, getattr(cache, "alpha_valid", cache.pad_mask), getattr(cache, "pool_offsets", pool_pos),
         cache.cos_cache, cache.sin_cache,
         cache.recent_k, cache.recent_v, out, lse, n, a, r, t, qt, scale,
         *q.stride(), *k.stride(), *v.stride(), cache.n_groups, h, dim, cache.rope_n_elem,
-        cache.alpha_k_raw.size(-2), bool(cache.group_budgets),
+        cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets),
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:

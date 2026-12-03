@@ -1,0 +1,13 @@
+config: arc_ulysses_256k_k12.yaml
+expid: qwen8b-256k-ulysses-k12-smoke-batch4
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-smoke-batch4
+auto_resume: false
+save_ckpt: false
+enable_tensorboard: false
+max_steps: 1
+warmup_steps: 0
+global_batch_size: 4
+smoke_memory_log: true
+log_kv_profile_steps: [1]
+checkpoint_input_gpu_layers: 12
+checkpoint_route_gpu_layers: 18

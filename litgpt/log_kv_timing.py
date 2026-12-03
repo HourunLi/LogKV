@@ -12,8 +12,9 @@ import time
 import torch
 
 
-CACHE_STAGES = ("route", "replay", "plan", "pack", "attn_fwd", "attn_bwd", "alpha_select",
-                "checkpoint_record", "checkpoint_reload", "replay_plan_build")
+CACHE_STAGES = ("route", "replay", "plan", "pack", "attn_fwd", "attn_bwd", "alpha_select", "ulysses",
+                "checkpoint_record", "checkpoint_reload", "checkpoint_input_save", "checkpoint_input_reload",
+                "replay_plan_build")
 STEP_STAGES = ("data", "forward", "backward", "optimizer")
 HOST_STATS = {f"{stage}_{suffix}": 0 for stage in CACHE_STAGES + STEP_STAGES for suffix in ("s", "n")}
 _events = []

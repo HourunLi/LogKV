@@ -1269,6 +1269,7 @@ class LogKVLM(LM):
         tokenizer_dir: str | None = None,
         process_group=None,
         arch_name: str | None = None,
+        ulysses_size: int = 1,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1388,6 +1389,15 @@ class LogKVLM(LM):
         )
         if is_master: print(f"🔧 正在初始化 Transformer ({mode_name})...")
         self.model = GPT(self.config).to(device).bfloat16()
+        self.ulysses = None
+        if ulysses_size != 1:
+            from litgpt.ulysses import Ulysses
+
+            if log_kv_dense_mode or swa_window_size is not None or not log_kv_shared_tier or log_kv_alpha_exact_tokens:
+                raise ValueError("Ulysses evaluation requires the zero-pool shared-tier cache")
+            backend = "nccl" if torch.device(device).type == "cuda" else "gloo"
+            self.ulysses = Ulysses(ulysses_size, self.config.n_query_groups, backend=backend)
+            self.model.set_ulysses(self.ulysses)
         if log_kv_alpha_exact_tokens:
             self.model.set_alpha_span_boundary_ids(
                 self.tokenizer.alpha_span_boundary_ids,
@@ -1564,6 +1574,12 @@ class LogKVLM(LM):
         # Match the unwindowed native KVCache shapes without allocating Full KV.
         dense_bytes = config.n_layer * heads * window * head_dims * next(self.model.parameters()).element_size()
         actual_bytes = self._cache_storage_bytes()
+        ulysses = getattr(self, "ulysses", None)
+        shards = 1 if ulysses is None else ulysses.size
+        if ulysses is not None:
+            size = torch.tensor(actual_bytes, device=self._device, dtype=torch.int64)
+            dist.all_reduce(size, group=ulysses.group)
+            actual_bytes = size.item()
         retention = actual_bytes / dense_bytes
         self.cache_budget.update(
             persistent_cache_bytes=actual_bytes,
@@ -1578,18 +1594,18 @@ class LogKVLM(LM):
         if getattr(first, "storage_bits", 0) == 8 and hasattr(first, "alpha_budget_bytes"):
             real = getattr(first, "real_int8", False)
             field = "target_persistent_bytes_per_layer" if real else "simulated_persistent_bytes_per_layer"
-            self.cache_budget[field] = [b.attn.kv_cache.alpha_budget_bytes[1] for b in self.model.transformer.h]
+            self.cache_budget[field] = [shards * b.attn.kv_cache.alpha_budget_bytes[1] for b in self.model.transformer.h]
             self.cache_budget.update(kv_storage="int8_group32" if real else "simulated_int8",
-                                     expanded_budget_per_layer=first.alpha_budget_bytes[0])
+                                     expanded_budget_per_layer=shards * first.alpha_budget_bytes[0])
             if real:
                 self.cache_budget["ladder_and_pool_bytes_per_layer"] = [
-                    sum(x.numel() * x.element_size() for name, x in b.attn.kv_cache.named_buffers()
+                    shards * sum(x.numel() * x.element_size() for name, x in b.attn.kv_cache.named_buffers()
                         if name.startswith(("level_", "alpha_")) or name in ("pad_mask", "tier_cluster", "pool_offsets"))
                     for b in self.model.transformer.h]
             if hasattr(first, "group_metadata_reserve_bytes"):
                 reserve = first.group_metadata_reserve_bytes
-                self.cache_budget.update(classic_reference_bytes_per_layer=first.alpha_budget_bytes[0] - reserve,
-                                         group_metadata_reserve_bytes_per_layer=reserve)
+                self.cache_budget.update(classic_reference_bytes_per_layer=shards * (first.alpha_budget_bytes[0] - reserve),
+                                         group_metadata_reserve_bytes_per_layer=shards * reserve)
         if getattr(first, "alpha_exact_tokens", 0):
             self.cache_budget.update(alpha_exact_tokens=first.alpha_exact_tokens, effective_B=first.B,
                                      alpha_span_max_tokens=first.alpha_span_max_tokens,
@@ -1633,7 +1649,30 @@ class LogKVLM(LM):
             print(f"⚠️ [{_rank_label()}] {kind}: 触发截断，保留 context/prompt 长度 {kept}；"
                   "本轮截断总数将在汇总时报告", flush=True)
 
+    def _request_shard(self):
+        ulysses = getattr(self, "ulysses", None)
+        return (_global_rank(), _world_size()) if ulysses is None else (ulysses.index, ulysses.groups)
+
+    def _gather_requests(self, results, tag):
+        if getattr(self, "ulysses", None) is None:
+            return self.all_gather_results(results, tag=tag)
+        index, groups = self._request_shard()
+        indexed = [(index + i * groups, result) for i, result in enumerate(results)]
+        return [result for _, result in sorted(self.all_gather_results(indexed, tag=tag))]
+
+    def _group_peak_memory(self):
+        peak = _inference_peak_memory(self._device)
+        ulysses = getattr(self, "ulysses", None)
+        if ulysses is not None and torch.device(self._device).type == "cuda":
+            values = torch.tensor(list(peak.values()), dtype=torch.int64, device=self._device)
+            dist.all_reduce(values, op=dist.ReduceOp.MAX, group=ulysses.group)
+            peak = dict(zip(peak, values.tolist()))
+        return peak
+
     def all_gather_results(self, local_result_list: list, tag: str = ""):
+        ulysses = getattr(self, "ulysses", None)
+        if ulysses is not None and ulysses.rank:
+            local_result_list = []
         for kind, count in self._truncation_counts.items():
             print(f"⚠️ [{_rank_label()}] {kind}: 本 rank 本轮共截断 {count} 次", flush=True)
         self._truncation_counts.clear()
@@ -1750,7 +1789,13 @@ class LogKVLM(LM):
                 logits = self.model(token.view(1, 1), input_pos=torch.tensor([pos], device=self._device),
                                     input_pos_maxp1=pos + 1, lm_head_start=0)
                 pos += 1
-            token = sample(logits, temperature=temperature, top_k=top_k, top_p=top_p).to(dtype=torch.int64)
+            ulysses = getattr(self, "ulysses", None)
+            if ulysses is None or ulysses.rank == 0:
+                token = sample(logits, temperature=temperature, top_k=top_k, top_p=top_p).to(dtype=torch.int64)
+            else:
+                token = torch.empty(1, dtype=torch.int64, device=self._device)
+            if ulysses is not None:
+                token = ulysses.broadcast(token)
             out.append(token.view(-1))
             int_token = token.item()
             if timing is not None:
@@ -1805,7 +1850,9 @@ class LogKVLM(LM):
             try:
                 _synchronize_inference_device(self._device)
                 _reset_inference_peak_memory(self._device)
-                if getattr(self, "_dense_256k_eval", False):
+                if getattr(self, "ulysses", None) is not None:
+                    score, is_greedy, forward_time = self._score_grouped(inps[0], ctx_len)
+                elif getattr(self, "_dense_256k_eval", False):
                     score, is_greedy, forward_time = self._score_dense_256k(inps[0], ctx_len)
                 else:
                     t0 = time.perf_counter()
@@ -1815,7 +1862,7 @@ class LogKVLM(LM):
                         else self.model(inps, input_pos=input_pos, lm_head_start=ctx_len - 1)
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
-                peak_memory = _inference_peak_memory(self._device)
+                peak_memory = self._group_peak_memory()
             finally:
                 # In-place state reset (defensive: the next request resets again
                 # via _set_eval_cache). Keeping the buffers avoids re-allocation.
@@ -1831,7 +1878,7 @@ class LogKVLM(LM):
             **peak_memory,
         })
 
-        if getattr(self, "_dense_256k_eval", False):
+        if getattr(self, "_dense_256k_eval", False) or getattr(self, "ulysses", None) is not None:
             return score, is_greedy
 
         # ``logits`` starts at position ctx_len-1 (lm_head_start); its first
@@ -1841,6 +1888,33 @@ class LogKVLM(LM):
         cont_targets = torch.tensor(cont_enc, dtype=torch.long, device=self._device)
 
         return _score_continuation_logits(cont_logits, cont_targets)
+
+    def _score_grouped(self, tokens, ctx_len):
+        ulysses = self.ulysses
+        ll, greedy, count = 0.0, True, 0
+        length = tokens.numel()
+        chunk = self._prefill_chunk() or length
+        start_time = time.perf_counter()
+        for start in range(0, length, chunk):
+            end = min(start + chunk, length)
+            n = end - start
+            first = min(end, max(start, ctx_len - 1))
+            logits = self.model(tokens[None, start:end], input_pos=torch.arange(start, end, device=self._device),
+                                lm_head_start=first - start, local_logits=True)
+            shard = (n + ulysses.size - 1) // ulysses.size
+            lo = max(first, start + ulysses.rank * shard)
+            hi = min(end, length - 1, start + (ulysses.rank + 1) * shard)
+            if lo < hi:
+                score, exact = _score_continuation_logits(logits[0, :hi - lo], tokens[lo + 1:hi + 1])
+                ll += score
+                greedy &= exact
+                count += hi - lo
+        totals = torch.tensor([ll, not greedy, count], dtype=torch.float64, device=self._device)
+        dist.all_reduce(totals, group=ulysses.group)
+        score, failures, count = totals.tolist()
+        if count != length - ctx_len:
+            raise RuntimeError("Ulysses continuation scoring did not cover each target once")
+        return score, failures == 0, time.perf_counter() - start_time
 
     def _score_dense_256k(self, tokens, ctx_len):
         """Consume each chunk's logits before prefill advances to the next chunk."""
@@ -1865,8 +1939,7 @@ class LogKVLM(LM):
         return total_logprob, is_greedy, forward_time
 
     def loglikelihood(self, requests):
-        dp_rank = _global_rank()
-        dp_size = _world_size()
+        dp_rank, dp_size = self._request_shard()
 
         local_requests = requests[dp_rank::dp_size]
         results = []
@@ -1883,7 +1956,7 @@ class LogKVLM(LM):
 
         # 清理 CUDA 缓存，避免 all_gather 时 OOM
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="loglikelihood")
+        return self._gather_requests(results, tag="loglikelihood")
 
     # ==========================================
     # 🌟 核心 2：自回归生成任务 (LongBench)
@@ -1959,7 +2032,10 @@ class LogKVLM(LM):
                         T = pending.numel()
                         logits = self._forward(pending, pos, T - 1)
                         pos += T
-                        token = int(logits[0, -1].argmax())
+                        token = logits[0, -1].argmax().reshape(1)
+                        if getattr(self, "ulysses", None) is not None:
+                            token = self.ulysses.broadcast(token)
+                        token = int(token)
                         # Reading the sampled token synchronizes the device, as in _generate_chunked.
                         total_time_s = time.perf_counter() - generation_start
                         if step == 0:
@@ -1969,7 +2045,7 @@ class LogKVLM(LM):
                         if token in stops:
                             break
                     _synchronize_inference_device(self._device)
-                    peak_memory = _inference_peak_memory(self._device)
+                    peak_memory = self._group_peak_memory()
                     gen_len = len(answer)
                     decode_tokens = max(gen_len - 1, 0)
                     decode_time_s = total_time_s - prefill_time_s
@@ -1993,8 +2069,7 @@ class LogKVLM(LM):
         return separator.join(answers)
 
     def generate_until(self, requests):
-        dp_rank = _global_rank()
-        dp_size = _world_size()
+        dp_rank, dp_size = self._request_shard()
 
         local_requests = requests[dp_rank::dp_size]
         results = []
@@ -2045,7 +2120,7 @@ class LogKVLM(LM):
                     _synchronize_inference_device(self._device)
                     _reset_inference_peak_memory(self._device)
                     timing = {}
-                    if prompt_len > (self._prefill_chunk() or prompt_len):  # a long prompt: prefill in chunks
+                    if getattr(self, "ulysses", None) is not None or prompt_len > (self._prefill_chunk() or prompt_len):
                         out = self._generate_chunked(
                             prompt_tensor, total_max_len, temperature, top_k, top_p, timing=timing,
                         )
@@ -2061,7 +2136,7 @@ class LogKVLM(LM):
                             timing=timing,
                         )
                     _synchronize_inference_device(self._device)
-                    peak_memory = _inference_peak_memory(self._device)
+                    peak_memory = self._group_peak_memory()
                 finally:
                     self._reset_eval_cache()
 
@@ -2093,7 +2168,7 @@ class LogKVLM(LM):
 
         # 清理 CUDA 缓存，避免 all_gather 时 OOM
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="generate_until")
+        return self._gather_requests(results, tag="generate_until")
 
     def loglikelihood_rolling(self, requests):
         """Rolling log-likelihood over full documents (lm-eval PPL tasks, e.g.
@@ -2106,8 +2181,7 @@ class LogKVLM(LM):
         window starts from BOS). This matches lm-eval's standard rolling-window
         scoring; a ``pass`` stub would return None and break PPL tasks.
         """
-        dp_rank = _global_rank()
-        dp_size = _world_size()
+        dp_rank, dp_size = self._request_shard()
 
         local_requests = requests[dp_rank::dp_size]
         results = []
@@ -2133,7 +2207,7 @@ class LogKVLM(LM):
             results.append(total_logprob)
 
         torch.cuda.empty_cache()
-        return self.all_gather_results(results, tag="loglikelihood_rolling")
+        return self._gather_requests(results, tag="loglikelihood_rolling")
 
     @property
     def eot_token_id(self): return self.tokenizer.eos_id
@@ -2188,6 +2262,7 @@ def main(
     # true = 使用原生 O(N) 标准 KVCache 跑普通 causal dense attention；
     # false = 默认 LogKV 压缩注意力路径。dense 模式只用于手动基线对比。
     log_kv_dense_mode: bool = False,
+    ulysses_size: int = 1,
     # None = LogKV; 0 = SWA matched to LogKV's allocated cache bytes; >0 = explicit window.
     swa_window_size: int | None = None,
     log_kv_B: int = 512,
@@ -2347,6 +2422,9 @@ def main(
     output_path = _o("output_path", output_path)
     metadata = _o("metadata", metadata)
     log_kv_dense_mode = bool(_o("log_kv_dense_mode", log_kv_dense_mode))
+    ulysses_size = int(_o("ulysses_size", ulysses_size))
+    if ulysses_size < 1:
+        raise ValueError("ulysses_size must be positive")
     swa_window_size = _o("swa_window_size", swa_window_size)
     log_kv_B = _o("log_kv_B", log_kv_B)
     log_kv_recent_size = _o("log_kv_recent_size", log_kv_recent_size)
@@ -2390,8 +2468,10 @@ def main(
     if not log_kv_semantic_clusters:
         log_kv_alpha_exact_tokens = 0  # exact spans live on semantic clusters only
     if not log_kv_alpha_exact_tokens:
-        # Beta and Gamma cues and literals score the Alpha exact pool; disabling Alpha disables them.
-        log_kv_beta_novelty = log_kv_beta_adaptive_merge = False
+        log_kv_beta_novelty = False
+        # Preserve legacy pool-free behavior while allowing the V2 shared ladder.
+        if not log_kv_shared_tier:
+            log_kv_beta_adaptive_merge = False
         log_kv_gamma_cue_tokens = 0
         log_kv_gamma_literals = False
         log_kv_gamma_query_cue = False
@@ -2604,6 +2684,7 @@ def main(
             log_kv_gamma_surprisal=log_kv_gamma_surprisal,
             tokenizer_dir=tokenizer_dir,
             process_group=eval_group,
+            ulysses_size=ulysses_size,
         )
         if metadata and metadata.get("pretrained") == requested_checkpoint_dir:
             # RULER and long-text datasets load the same tokenizer as the LM.
@@ -2736,6 +2817,7 @@ def main(
                     "inference_metrics": inference_report,
                     "log_kv_B": log_kv_B,
                     "log_kv_recent_size": log_kv_recent_size,
+                    "ulysses_size": ulysses_size,
                     "log_kv_prefill_block": log_kv_prefill_block,
                     "log_kv_second_order_scale": log_kv_second_order_scale,
                     "metadata": metadata,

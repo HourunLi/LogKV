@@ -54,7 +54,8 @@ CUDA 一阶路径用融合 kernel 并行处理四元组，并在同一 launch �
 ## 预算与回放
 
 - 两个开关的 Cache API 默认值为 `false`；训练/评测入口和 `arc_semantic_fast.yaml` 默认 `true`。
-  关闭两项即恢复 Alpha 行为；`log_kv_alpha_exact_tokens: 0` 会同时关闭两项。
+  关闭两项即恢复 Alpha 行为。`log_kv_alpha_exact_tokens: 0` 关闭新颖度评分。V2 共享最高层
+  在无池配置下仍使用 `beta_adaptive_merge`，训练需启用更新回放并令二阶项为零。
 - 不增加持久 KV 张量，不改变有效 `B′` 的计算；精确池、未闭合尾段和复用打包缓冲仍按
   Alpha 口径计入预算，持久推理 KV 保持 `O(log N)`。
 - 推理只需要当前批的评分、切分和临时工作区。训练额外记录每组一个 `uint8` 切分值，

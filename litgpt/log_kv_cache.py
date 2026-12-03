@@ -818,8 +818,10 @@ class LogStructuredKVCache(nn.Module):
         if self.retention_head and not alpha_exact_tokens:
             raise ValueError("retention_head scores Alpha's exact spans; it requires alpha_exact_tokens > 0")
         self.alpha_count = 0
-        if (self.beta_novelty or self.beta_adaptive_merge) and not self.alpha_exact_tokens:
-            raise ValueError("BetaLogKV requires the Alpha exact-span cache (alpha_exact_tokens > 0)")
+        if self.beta_novelty and not self.alpha_exact_tokens:
+            raise ValueError("Beta novelty scores Alpha spans and requires alpha_exact_tokens > 0")
+        if self.beta_adaptive_merge and (not semantic_clusters or allocate_second_order):
+            raise ValueError("Adaptive Beta requires a first-order semantic cache")
         if self.alpha_exact_tokens < 0:
             raise ValueError("alpha_exact_tokens must be >= 0")
         if self.alpha_exact_tokens:
@@ -832,8 +834,8 @@ class LogStructuredKVCache(nn.Module):
                 raise ValueError("AlphaLogKV requires disabled segment gaps/padding for delayed archival")
             if not 1 <= self.alpha_span_max_tokens <= self.alpha_exact_tokens:
                 raise ValueError("alpha_span_max_tokens must be in [1, alpha_exact_tokens]")
-        if semantic_anchor_mode == "post_rope_mean" and not alpha_exact_tokens:
-            raise ValueError("post_rope_mean requires the first-order Alpha cache")
+        if semantic_anchor_mode == "post_rope_mean" and (not semantic_clusters or allocate_second_order):
+            raise ValueError("post_rope_mean requires a first-order semantic cache")
         if semantic_anchor_mode not in ("mid", "multi", "post_rope_mean"):
             raise ValueError("semantic_anchor_mode must be 'mid', 'post_rope_mean' or 'multi'")
         if semantic_pack_backend not in ("auto", "torch", "triton"):
@@ -983,8 +985,8 @@ class LogStructuredKVCache(nn.Module):
                 raise ValueError("invalid group quotas or unsupported exact pool mode")
         self.real_int8 = budget_mode == "direct_int8"
         if self.real_int8:
-            if not (shared_tier and self.alpha_exact_tokens and v_dim == k_dim == 128):
-                raise ValueError("direct_int8 requires a 128-dimensional v2 exact pool and shared tier")
+            if not (shared_tier and v_dim == k_dim == 128):
+                raise ValueError("direct_int8 requires 128-dimensional entries and the shared tier")
             if max_seq_length * (B_prime + 1) >= 2**31:
                 raise ValueError("int32 arrival order could overflow during level-0 reinsertion")
         self.storage_bits = storage_bits
@@ -1133,7 +1135,10 @@ class LogStructuredKVCache(nn.Module):
             persistent=False,
         )
         if self.real_int8:
-            for name in ("level_k", "level_v", "alpha_k_raw", "alpha_v"):
+            names = ("level_k", "level_v")
+            if self.alpha_exact_tokens:
+                names += ("alpha_k_raw", "alpha_v")
+            for name in names:
                 codes = getattr(self, name)
                 self.register_buffer(name + "_scale", torch.zeros(*codes.shape[:-1], codes.size(-1) // 32,
                                      dtype=torch.bfloat16, device=device), persistent=False)
@@ -7729,8 +7734,10 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
         commit_k_raw = k if k_raw is None else k_raw
         ctx.input_count = len(ctx.needs_input_grad)
         ctx.span_ends = None if span_ends is None else tuple(map(tuple, span_ends))
-        if cache.alpha_exact_tokens and (not cache.semantic_replay_updates or second_order_scale != 0.):
-            raise ValueError("AlphaLogKV training requires semantic_replay_updates and second_order_scale=0")
+        if (cache.alpha_exact_tokens or cache.beta_adaptive_merge or cache.shared_tier) and (
+            not cache.semantic_replay_updates or second_order_scale != 0.
+        ):
+            raise ValueError("Alpha or adaptive ladder training requires semantic_replay_updates and second_order_scale=0")
 
         T = q.size(2)
         train_block = int(train_block)
