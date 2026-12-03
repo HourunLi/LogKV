@@ -1,4 +1,4 @@
-"""Symmetric group-32 storage for the inference ladder and the flat Alpha pool."""
+"""Symmetric group-32 storage for the inference ladder and Alpha pool."""
 
 import torch
 
@@ -17,8 +17,6 @@ def decode(codes, scales, dtype):
 def ladder_rows(cache, fields, indices):
     rows = [x[indices] if x is not None else None for x in fields]
     if cache.real_int8:
-        if len(rows) > 13:
-            rows[13] = rows[13].float()
         for i, scales in enumerate((cache.level_k_scale, cache.level_v_scale)):
             rows[i] = decode(rows[i], scales.reshape(-1, scales.size(-1))[indices], torch.float32)
     return tuple(rows)
@@ -44,11 +42,14 @@ def exact_group(cache, g):
 
 def exact_prefix(cache, width):
     """Padded read workspace for scoring/pack; only the quota sum is resident."""
-    if not cache.real_int8:
+    if not (cache.real_int8 and cache.group_budgets):
         pos = cache.alpha_pos if cache.group_budgets else cache.alpha_pos[:, None]
         valid = cache.alpha_valid if cache.group_budgets else cache.alpha_valid[:, None]
-        return (cache.alpha_k_raw[:, :, :width], cache.alpha_v[:, :, :width],
-                pos[..., :width].expand(-1, cache.n_groups, -1), valid[..., :width].expand(-1, cache.n_groups, -1))
+        keys, values = cache.alpha_k_raw[:, :, :width], cache.alpha_v[:, :, :width]
+        if cache.real_int8:
+            keys = decode(keys, cache.alpha_k_raw_scale[:, :, :width], cache.recent_k.dtype)
+            values = decode(values, cache.alpha_v_scale[:, :, :width], cache.recent_v.dtype)
+        return keys, values, pos[..., :width].expand(-1, cache.n_groups, -1), valid[..., :width].expand(-1, cache.n_groups, -1)
     b, g = cache.batch_size, cache.n_groups
     keys = cache.recent_k.new_zeros(b, g, width, cache.k_dim)
     values = cache.recent_v.new_zeros(b, g, width, cache.v_dim)

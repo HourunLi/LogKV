@@ -585,7 +585,6 @@ def _task_manager(metadata):
         return None  # simple_evaluate builds its own, with lm-eval's tasks only.
     return TaskManager(include_path=str(EVAL_TASKS_DIR), metadata=dict(metadata or {}))
 from litgpt.generate.base import generate as litgpt_generate
-from litgpt.kv_compression import cache_compression_snapshot, summarize_compression
 from litgpt.log_kv_diag import DIAG as LOG_KV_DIAG, diag_mode
 from litgpt.ruler_dataset_cache import evaluation_sample_limit
 from litgpt.ruler_patch import apply_patch
@@ -1257,8 +1256,6 @@ class LogKVLM(LM):
         log_kv_sink_tokens: int = 0,
         log_kv_shared_tier: bool = False,
         log_kv_private_cap: int = 64,
-        log_kv_kvar_bands: int = 0,
-        log_kv_kvar_lambda_path: str | None = None,
         log_kv_group_budgets_path: str | None = None,
         log_kv_gamma_cue_tokens: int = 0,
         log_kv_gamma_literals: bool = False,
@@ -1326,8 +1323,6 @@ class LogKVLM(LM):
         self.log_kv_sink_tokens = int(log_kv_sink_tokens)
         self.log_kv_shared_tier = bool(log_kv_shared_tier)
         self.log_kv_private_cap = int(log_kv_private_cap)
-        self.log_kv_kvar_bands = int(log_kv_kvar_bands)
-        self.log_kv_kvar_lambda_path = log_kv_kvar_lambda_path
         self.log_kv_group_budgets_path = log_kv_group_budgets_path
         self.log_kv_gamma_cue_tokens = int(log_kv_gamma_cue_tokens)
         self.log_kv_gamma_literals = bool(log_kv_gamma_literals)
@@ -1434,7 +1429,6 @@ class LogKVLM(LM):
         # 推理时延指标收集
         self.gen_metrics: list[dict] = []      # generate_until
         self.ppl_metrics: list[dict] = []      # loglikelihood
-        self.compression_metrics: list[dict] = []
 
         # Eval cache is built lazily once and reset per request (see
         # _set_eval_cache) — never re-allocated per sample.
@@ -1514,8 +1508,6 @@ class LogKVLM(LM):
             sink_tokens=self.log_kv_sink_tokens,
             shared_tier=self.log_kv_shared_tier,
             private_cap=self.log_kv_private_cap,
-            kvar_bands=self.log_kv_kvar_bands,
-            kvar_lambda_path=self.log_kv_kvar_lambda_path,
             group_budgets_path=self.log_kv_group_budgets_path,
             gamma_cue_tokens=self.log_kv_gamma_cue_tokens,
             gamma_literals=self.log_kv_gamma_literals,
@@ -1561,8 +1553,27 @@ class LogKVLM(LM):
         return sum(seen.values())
 
     def _report_cache_budget(self) -> None:
-        self.cache_budget.update(persistent_cache_bytes=self._cache_storage_bytes(),
-                                 swa_window_size=self.swa_window_size)
+        config = self.model.config
+        window = self.model.max_seq_length
+        if config.latent_attention is None:
+            heads = config.n_query_groups
+            head_dims = 2 * config.head_size + self.model.rope_cache_length() - config.rope_n_elem
+        else:
+            heads = config.n_head
+            head_dims = config.qk_head_dim + config.v_head_dim
+        # Match the unwindowed native KVCache shapes without allocating Full KV.
+        dense_bytes = config.n_layer * heads * window * head_dims * next(self.model.parameters()).element_size()
+        actual_bytes = self._cache_storage_bytes()
+        retention = actual_bytes / dense_bytes
+        self.cache_budget.update(
+            persistent_cache_bytes=actual_bytes,
+            dense_persistent_cache_bytes=dense_bytes,
+            dense_reference_window_tokens=window,
+            kv_byte_retention_ratio=retention,
+            kv_byte_saving_ratio=1 - retention,
+            kv_byte_compression_factor=dense_bytes / actual_bytes,
+            swa_window_size=self.swa_window_size,
+        )
         first = self.model.transformer.h[0].attn.kv_cache
         if getattr(first, "storage_bits", 0) == 8 and hasattr(first, "alpha_budget_bytes"):
             real = getattr(first, "real_int8", False)
@@ -1805,11 +1816,6 @@ class LogKVLM(LM):
                     _synchronize_inference_device(self._device)
                     forward_time = time.perf_counter() - t0
                 peak_memory = _inference_peak_memory(self._device)
-                self.compression_metrics.append({
-                    "request_type": request_type, "rank": _global_rank(),
-                    "context_len": ctx_len, "cont_len": len(cont_enc),
-                    **cache_compression_snapshot(self.model, seq_len),
-                })
             finally:
                 # In-place state reset (defensive: the next request resets again
                 # via _set_eval_cache). Keeping the buffers avoids re-allocation.
@@ -1982,10 +1988,6 @@ class LogKVLM(LM):
                         **peak_memory,
                     })
                     answers.append(self.tokenizer.decode(torch.tensor(answer, dtype=torch.long)))
-                self.compression_metrics.append({
-                    "request_type": "generate_turns", "rank": _global_rank(), "sample_id": sample_id,
-                    "prompt_len": context_len, "turns": len(asked), **cache_compression_snapshot(self.model, pos),
-                })
             finally:
                 self._reset_eval_cache()
         return separator.join(answers)
@@ -2060,12 +2062,6 @@ class LogKVLM(LM):
                         )
                     _synchronize_inference_device(self._device)
                     peak_memory = _inference_peak_memory(self._device)
-                    # The last output token has not been forwarded into the cache.
-                    self.compression_metrics.append({
-                        "request_type": "generate_until", "rank": dp_rank, "sample_id": sample_id,
-                        "prompt_len": prompt_len, "generated_tokens": int(out.numel()) - prompt_len,
-                        **cache_compression_snapshot(self.model, int(out.numel()) - 1),
-                    })
                 finally:
                     self._reset_eval_cache()
 
@@ -2259,8 +2255,6 @@ def main(
     log_kv_sink_tokens: int = 0,
     log_kv_shared_tier: bool = False,
     log_kv_private_cap: int = 64,
-    log_kv_kvar_bands: int = 0,
-    log_kv_kvar_lambda_path: str | None = None,
     log_kv_group_budgets_path: str | None = None,
     # Gamma cues (on by default): exact-pool selection also values spans that repeat
     # rare tokens of the stream's opening region (up to this many tokens, cut at its
@@ -2383,8 +2377,6 @@ def main(
     log_kv_sink_tokens = int(_o("log_kv_sink_tokens", log_kv_sink_tokens))
     log_kv_shared_tier = bool(_o("log_kv_shared_tier", log_kv_shared_tier))
     log_kv_private_cap = int(_o("log_kv_private_cap", log_kv_private_cap))
-    log_kv_kvar_bands = int(_o("log_kv_kvar_bands", log_kv_kvar_bands))
-    log_kv_kvar_lambda_path = _o("log_kv_kvar_lambda_path", log_kv_kvar_lambda_path)
     log_kv_group_budgets_path = _o("log_kv_group_budgets_path", log_kv_group_budgets_path)
     log_kv_gamma_cue_tokens = int(_o("log_kv_gamma_cue_tokens", log_kv_gamma_cue_tokens))
     log_kv_gamma_literals = bool(_o("log_kv_gamma_literals", log_kv_gamma_literals))
@@ -2600,8 +2592,6 @@ def main(
             log_kv_sink_tokens=log_kv_sink_tokens,
             log_kv_shared_tier=log_kv_shared_tier,
             log_kv_private_cap=log_kv_private_cap,
-            log_kv_kvar_bands=log_kv_kvar_bands,
-            log_kv_kvar_lambda_path=log_kv_kvar_lambda_path,
             log_kv_group_budgets_path=log_kv_group_budgets_path,
             log_kv_gamma_cue_tokens=log_kv_gamma_cue_tokens,
             log_kv_gamma_literals=log_kv_gamma_literals,
@@ -2650,9 +2640,9 @@ def main(
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
-        compression_samples = lm_model.all_gather_results(lm_model.compression_metrics, tag="KV compression")
         speed_samples = lm_model.all_gather_results(
-            [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics}], tag="inference speed",
+            [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics,
+              "cache_budget": lm_model.cache_budget}], tag="inference speed and cache budget",
         )
 
         # 落盘阶段：只有 rank 0 写文件（建目录、写 json/csv/xlsx）。其它 rank 什么都
@@ -2674,29 +2664,14 @@ def main(
                 if inference_summary[kind]["requests"]:
                     print(f"⏱ 推理速度（{kind}，全部 rank 样本，单设备有效吞吐）: "
                           + json.dumps(inference_summary[kind], ensure_ascii=False), flush=True)
-            compression_summary = summarize_compression(compression_samples)
-            compression_report = {
-                "measurement_point": "request_end_before_cache_reset",
-                "slot_definition": "valid stored KV entries across all layers, batches and KV groups; "
-                                   "includes recent, deferred tokens and Alpha pending spans; excludes padding, "
-                                   "virtual attention anchors and workspace",
-                "summary": compression_summary,
-                "by_request_type": {
-                    kind: summarize_compression([row for row in compression_samples if row["request_type"] == kind])
-                    for kind in sorted({row["request_type"] for row in compression_samples})
-                },
-                "samples": compression_samples,
-            }
-            if compression_summary["request_count"]:
+            if cache_budget := next((rank["cache_budget"] for rank in speed_samples if rank["cache_budget"]), {}):
                 print(
-                    f"🧮 KV 槽位压缩（全部 rank，{compression_summary['request_count']} 次调用，结束时快照）: "
-                    f"保留比例 {compression_summary['kv_retention_ratio']:.2%}，"
-                    f"节省比例 {compression_summary['kv_saving_ratio']:.2%}，"
-                    f"压缩倍数 {compression_summary['kv_compression_factor']:.2f}x",
+                    f"🧮 常驻 KV 字节压缩（每设备，Full KV 窗口 {cache_budget['dense_reference_window_tokens']:,} token）: "
+                    f"保留比例 {cache_budget['kv_byte_retention_ratio']:.2%}，"
+                    f"节省比例 {cache_budget['kv_byte_saving_ratio']:.2%}，"
+                    f"压缩倍数 {cache_budget['kv_byte_compression_factor']:.2f}x",
                     flush=True,
                 )
-            else:
-                print("🧮 KV 槽位压缩: 本次没有模型调用，未产生可统计数据", flush=True)
 
             # 🌟 诊断汇总（score/value oracle 归因；见 litgpt.log_kv_diag）：每次调用
             # 对应一个 (task 类型, mode) 组合，独立落一份 JSON —— 不与常规 results 合并，
@@ -2757,8 +2732,7 @@ def main(
                     "log_kv_dense_mode": log_kv_dense_mode,
                     "inference_mlp_chunk_size": lm_model.config.inference_mlp_chunk_size,
                     "swa_window_size": lm_model.swa_window_size,
-                    "cache_budget": lm_model.cache_budget,
-                    "kv_compression": compression_report,
+                    "cache_budget": cache_budget,
                     "inference_metrics": inference_report,
                     "log_kv_B": log_kv_B,
                     "log_kv_recent_size": log_kv_recent_size,
@@ -2801,8 +2775,6 @@ def main(
                     "log_kv_sink_tokens": log_kv_sink_tokens,
                     "log_kv_shared_tier": log_kv_shared_tier,
                     "log_kv_private_cap": log_kv_private_cap,
-                    "log_kv_kvar_bands": log_kv_kvar_bands,
-                    "log_kv_kvar_lambda_path": log_kv_kvar_lambda_path,
                     "log_kv_group_budgets_path": log_kv_group_budgets_path,
                     "log_kv_gamma_cue_tokens": log_kv_gamma_cue_tokens,
                     "log_kv_gamma_literals": log_kv_gamma_literals,
@@ -2826,15 +2798,6 @@ def main(
                 else:
                     output_file = base / f"eval_results_{ts}.json"
                 output_file.parent.mkdir(parents=True, exist_ok=True)
-
-                if compression_samples:
-                    compression_csv = output_file.with_suffix(".kv_compression.csv")
-                    columns = list(dict.fromkeys(key for row in compression_samples for key in row))
-                    with open(compression_csv, "w", encoding="utf-8", newline="") as f:
-                        writer = csv.DictWriter(f, fieldnames=columns)
-                        writer.writeheader()
-                        writer.writerows(compression_samples)
-                    print(f"📊 KV 槽位压缩明细已保存至 {compression_csv}")
 
                 try:
                     with open(output_file, "w", encoding="utf-8") as f:

@@ -67,7 +67,7 @@ L = max(2, ceil(log2(N / (K·B′) + 1)) + slack)
 `log_kv_B` 仍表示经典梯子（两层余量）的字节；开启 Alpha 或 `slack≠2` 时，在这份字节内取
 最大的 B′（精确池同样从中扣除）。32K、K=12、B=128、P=256：`slack 2` 为 B′=125、7 层；
 `slack 0` 为 B′=218、4 层。上表中老内容的 w 约减半，代价是存活条目约多 45%：每步注意力的条目
-更多，`kv_compression_factor` 下降，持久分配字节不变。偏斜簇会更早填满顶层，因此必须与
+更多，持久分配字节不变。偏斜簇会更早填满顶层，因此必须与
 `gamma_top_merge: lightest` 一起使用；默认不启用。
 
 `slack 0` 时，偏斜簇的顶层在 32K 以内就会写满。合成偏斜簇（8 个 KV group，簇权重
@@ -382,12 +382,6 @@ DIAG_ARGS='--limit 100 --metadata {"pretrained":"/home/ma-user/work/bucket-pangu
 
 BENCHMARKS=none NIAH_BENCHMARKS=none bash majob.sh exp/qwen1.7b-32k/arc_gamma_cue_literal_k12_b128_2k.yaml
 ```
-
-## 与槽位压缩率统计的关系
-
-`eval.sh` 报告的 `kv_compression` 统计**存活**条目。旧行为因重复合并而条目偏少，报告的压缩倍数
-偏高；Gamma 把条目数恢复到设计值（接近关 Alpha 时），压缩倍数随之下降，持久分配不变。
-比较不同版本时，应同时看分配字节（`cache_budget`）和存活条目，不能只比压缩倍数。
 
 ## 预算、训练与评测
 

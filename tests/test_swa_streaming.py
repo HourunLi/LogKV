@@ -74,12 +74,15 @@ def test_swa_auto_budget_and_reset():
                     semantic_replay_updates=False, semantic_merge_passes=1,
                     alpha_exact_tokens=0, alpha_span_max_tokens=64, beta_novelty=False, beta_adaptive_merge=False,
                     gamma_level0_reinsert=False, gamma_top_merge="fold", gamma_level_slack=2, gamma_cue_tokens=0,
-                    gamma_literals=False, gamma_cue_guard=False, gamma_query_cue=False, gamma_surprisal=None)
+                    gamma_literals=False, gamma_cue_guard=False, gamma_query_cue=False, gamma_surprisal=None,
+                    budget_mode="classic", B_prime=0, storage_bits=0, sink_tokens=0, shared_tier=False,
+                    private_cap=64, group_budgets_path=None, gamma_query_pool_tokens=0)
     for key, value in settings.items():
         setattr(lm, "log_kv_" + key, value)
     lm._set_eval_cache()
     assert lm.swa_window_size > 0
     assert lm.cache_budget["persistent_cache_bytes"] <= lm.cache_budget["reference_logkv_bytes"]
+    assert lm.cache_budget["dense_persistent_cache_bytes"] == 2 * 2 * 128 * 16 * 4
     assert lm.model.mask_cache is None
     reference = deepcopy(lm.model)
     reference.clear_kv_cache()

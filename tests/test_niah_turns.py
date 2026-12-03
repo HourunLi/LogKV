@@ -11,7 +11,6 @@ import torch
 
 from litgpt.config import Config
 from litgpt.generate.base import generate
-from litgpt.kv_compression import cache_compression_snapshot
 from litgpt.model import GPT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,18 +33,17 @@ def wrapper_class():
     tree = ast.parse((ROOT / "eval.py").read_text())
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "LogKVLM")
-    names = {"_generate_turns", "generate_until", "_reset_eval_cache", "_warn_truncation", "_prefill_chunk", "_forward",
+    names = {"_generate_turns", "generate_until", "_reset_eval_cache", "_warn_truncation", "_prefill_chunk", "_forward", "_forward_chunks",
              "_generate_chunked"}
     cls.bases, cls.decorator_list = [], []
     cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = dict(os=__import__("os"), torch=torch, time=time, litgpt_generate=generate,
-                 cache_compression_snapshot=cache_compression_snapshot,
                  _eval_progress=lambda items, desc: items, _eval_verbose=lambda: False, _global_rank=lambda: 0,
                  _world_size=lambda: 1, _rank_label=lambda: "CPU",
                  _request_sample_id=lambda req, **kwargs: kwargs["global_request_index"])
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {
         "_synchronize_inference_device", "_reset_inference_peak_memory", "_inference_peak_memory",
-        "summarize_inference_metrics",
+        "summarize_inference_metrics", "_before_stop",
     }]
     exec(compile(ast.Module(body=helpers + [cls], type_ignores=[]), str(ROOT / "eval.py"), "exec"), scope)
     old_threads = torch.get_num_threads()
@@ -69,7 +67,7 @@ def make_lm(wrapper_class, backend, recent_size=64, block_size=64):
         lm.model.set_log_kv_cache(batch_size=1, B=2, recent_size=recent_size, prefill_block=2, second_order_scale=0.)
     lm._set_eval_cache = lm._reset_eval_cache
     lm.all_gather_results = lambda items, tag: items
-    lm.compression_metrics, lm.gen_metrics, lm._truncation_counts = [], [], {}
+    lm.gen_metrics, lm._truncation_counts = [], {}
     lm.max_gen_toks = 4
     return lm, reference
 
@@ -128,7 +126,7 @@ def test_turns_match_uncached_greedy_decoding_where_the_cache_is_exact(wrapper_c
     result, = lm.generate_until([request])
 
     assert result.split(SEP) == [" ".join(map(str, answer)) for answer in expected]
-    record, = lm.compression_metrics
+    record = lm.gen_metrics[-1]
     # Every answer but the last is forwarded with the next question.
     processed = len(context) + sum(map(len, questions)) + sum(map(len, expected)) - 1
     assert record["request_type"] == "generate_turns" and record["turns"] == 3
@@ -143,12 +141,19 @@ def test_turns_run_on_a_compressing_cache_and_keep_the_context_query_free(wrappe
     lm._query_line_ends = object()
     lm.model.log_kv_cue_stream = object()
     lm.model.set_gamma_queries = calls.append
+    reset = lm._reset_eval_cache
+    archived = []
+
+    def reset_after_check():
+        archived.append(int(lm.model.transformer.h[0].attn.kv_cache.level_w.count_nonzero()))
+        reset()
+
+    lm._reset_eval_cache = reset_after_check
 
     result, = lm.generate_until([SimpleNamespace(args=(prompt, {"max_gen_toks": 3, "turn_separator": SEP}))])
 
     assert len(result.split(SEP)) == 2 and calls == [[None]]  # no question is known when the context is cached
-    record, = lm.compression_metrics
-    assert 0 < record["kv_retention_ratio"] < 1  # the context was compressed before the questions came
+    assert archived[-1] > 0
 
 
 def test_a_long_context_is_cached_in_chunks_with_the_same_answers(wrapper_class, monkeypatch):
@@ -167,7 +172,7 @@ def test_a_context_longer_than_the_window_loses_its_start(wrapper_class):
     result, = lm.generate_until([SimpleNamespace(args=(prompt, {"max_gen_toks": 2, "turn_separator": SEP}))])
     assert len(result.split(SEP)) == 2
     assert lm._truncation_counts  # warned
-    assert lm.compression_metrics[0]["prompt_len"] == 24 - 3 - 2 * 2
+    assert lm.gen_metrics[0]["context_len"] == 24 - 3 - 2 * 2
 
 
 @pytest.mark.parametrize("backend", ["dense", "logkv"])
@@ -205,7 +210,7 @@ def test_full_eval_can_summarize_ordinary_and_multiturn_generation(wrapper_class
     assert [row["turn_index"] for row in turns] == [1, 2]
     assert all(row["request_type"] == "generate_turns" and row["sample_id"] == 1
                and row["rank"] == 0 and row["context_len"] == 3 for row in turns)
-    assert sum(row["prompt_len"] + row["decode_tokens"] for row in turns) == lm.compression_metrics[-1]["processed_tokens"]
+    assert sum(row["prompt_len"] + row["decode_tokens"] for row in turns) == turns[-1]["processed_tokens"]
     assert all(row["peak_memory_allocated_bytes"] is row["peak_memory_reserved_bytes"] is None
                for row in lm.gen_metrics)
 

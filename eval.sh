@@ -279,8 +279,6 @@ emit("LOG_KV_GAMMA_TOP_MERGE", value_or("log_kv_gamma_top_merge", "lightest"))
 emit("LOG_KV_GAMMA_LEVEL_SLACK", int(value_or("log_kv_gamma_level_slack", 2)))
 emit("LOG_KV_SHARED_TIER", str(bool(value_or("log_kv_shared_tier", False))).lower())
 emit("LOG_KV_PRIVATE_CAP", value_or("log_kv_private_cap", 64))
-emit("LOG_KV_KVAR_BANDS", value_or("log_kv_kvar_bands", 0))
-emit("LOG_KV_KVAR_LAMBDA_PATH", cfg.get("log_kv_kvar_lambda_path") or "")
 emit("LOG_KV_GROUP_BUDGETS_PATH", cfg.get("log_kv_group_budgets_path") or "")
 emit("LOG_KV_SINK_TOKENS", int(value_or("log_kv_sink_tokens", 0)))
 emit("LOG_KV_STORAGE_BITS", int(value_or("log_kv_storage_bits", 0)))
@@ -496,7 +494,6 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_gamma_level_slack "${LOG_KV_GAMMA_LEVEL_SLACK}"
         --log_kv_shared_tier "${LOG_KV_SHARED_TIER}"
         --log_kv_private_cap "${LOG_KV_PRIVATE_CAP}"
-        --log_kv_kvar_bands "${LOG_KV_KVAR_BANDS}"
         --log_kv_sink_tokens "${LOG_KV_SINK_TOKENS}"
         --log_kv_storage_bits "${LOG_KV_STORAGE_BITS}"
         --log_kv_B_prime "${LOG_KV_B_PRIME}"
@@ -513,9 +510,6 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_seg_forget "${LOG_KV_SEG_FORGET}"
         --log_kv_semantic_flush_granularity "${LOG_KV_SEMANTIC_FLUSH_GRANULARITY}"
     )
-    if [ -n "${LOG_KV_KVAR_LAMBDA_PATH}" ]; then
-        LOG_KV_ARG_LIST+=(--log_kv_kvar_lambda_path "${LOG_KV_KVAR_LAMBDA_PATH}")
-    fi
     if [ -n "${LOG_KV_GROUP_BUDGETS_PATH}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_group_budgets_path "${LOG_KV_GROUP_BUDGETS_PATH}")
     fi

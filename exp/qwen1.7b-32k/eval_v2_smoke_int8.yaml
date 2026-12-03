@@ -1,5 +1,5 @@
 config: eval_v2_current_int8_k12.yaml
-eval_tag: v2_smoke_int8_k12
+eval_tag: v2_smoke_int8_k12_s2
 eval_main: false
 eval_lengths: [128k]
 eval_suites: [ruler, babilong]

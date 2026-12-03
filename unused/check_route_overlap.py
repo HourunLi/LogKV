@@ -9,6 +9,10 @@ Backward uses strict deterministic algorithms: FlashAttention's default dQ
 reduction is not bitwise reproducible, even with overlap disabled. Forward
 timings retain the normal execution mode; this setting is only for the check.
 
+The shared-pool mode uses a tiny two-layer GPT to check actual prefill commits
+and decode. Its controls are --clusters, --B and --device.
+
+    python unused/check_route_overlap.py --shared-pool --B 695
     python unused/check_route_overlap.py --blocks 16 --groups 8
 """
 import argparse
@@ -29,7 +33,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from litgpt.alpha_log_kv import CueStream
+from litgpt.config import Config
 from litgpt.log_kv_cache import LogStructuredKVCache, LogKVStreamTrainingAttention
+from litgpt.model import GPT
 
 HOST_STATE = ("_semantic_counts", "_semantic_alive", "_semantic_n_total", "_semantic_p_hi_c",
               "_semantic_level0_phase", "_alpha_spans", "_alpha_positions", "alpha_count")
@@ -70,6 +76,8 @@ def assert_equal(a, b, label):
     # Zero tolerance keeps real stream/replay errors visible, with the mismatch
     # count and greatest absolute/relative differences in the failure report.
     torch.testing.assert_close(a, b, rtol=0, atol=0, msg=lambda message: f"{label}: {message}")
+    if not torch.equal(a.contiguous().view(-1).view(torch.uint8), b.contiguous().view(-1).view(torch.uint8)):
+        raise AssertionError(f"{label}: tensor bytes differ")
 
 
 def backward_exact(loss):
@@ -83,14 +91,95 @@ def backward_exact(loss):
         torch.use_deterministic_algorithms(enabled, warn_only=warn_only)
 
 
+@torch.no_grad()
+def check_prefill_pipeline(device, *, mode="direct_int8", group_budgets_path=None, clusters=2, width=2):
+    """Compare inline commits to overlapping commits in an actual two-layer forward."""
+    device = torch.device(device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("CUDA is required to check prefill overlap")
+    torch.manual_seed(212)
+    block_size, prefill_end = 16, 96
+    cfg = Config(block_size=128, n_layer=2, n_embd=256, n_head=2, n_query_groups=2,
+                 padded_vocab_size=32, rotary_percentage=1.)
+    model = GPT(cfg).to(device=device, dtype=torch.bfloat16).eval()
+    model.set_alpha_span_boundary_ids([0, 4, 7], literal_texts=[f" w{i}" for i in range(32)])
+    ids = torch.randint(32, (1, prefill_end + 3), device=device)
+    starts = list(range(0, prefill_end, block_size)) + [prefill_end, prefill_end + 1, prefill_end + 2]
+    ends = starts[1:] + [ids.size(1)]
+    runs, report = [], {}
+    route = LogStructuredKVCache._route_decision_stream
+
+    for overlap in (False, True):
+        model.set_log_kv_cache(batch_size=1, device=device, dtype=torch.bfloat16,
+            B=128, B_prime=width, recent_size=block_size, prefill_block=block_size,
+            semantic_flush_granularity=block_size, second_order_scale=0, semantic_clusters=True,
+            cluster_k_max=clusters, semantic_anchor_mode="post_rope_mean", alpha_exact_tokens=8,
+            alpha_span_max_tokens=2, beta_adaptive_merge=True, gamma_level0_reinsert=True, gamma_level_slack=0,
+            storage_bits=8, budget_mode=mode, sink_tokens=2, shared_tier=True,
+            group_budgets_path=group_budgets_path, gamma_surprisal="word_first")
+        caches = [block.attn.kv_cache for block in model.transformer.h]
+        for cache in caches:
+            cache._route_overlap = overlap
+            if not overlap:
+                cache.sim_round_ladder = cache.sim_round_pool = None
+        side_flushes = prefill_side_flushes = deferred_blocks = 0
+
+        def count_side(cache, *inputs):
+            nonlocal side_flushes
+            stream = route(cache, *inputs)
+            side_flushes += int(stream is not None)
+            return stream
+
+        def before_second_layer(_layer, inputs):
+            nonlocal deferred_blocks
+            if inputs[0].size(1) == block_size:
+                deferred_blocks += int(caches[0].token_count == caches[1].token_count)
+
+        hook = model.transformer.h[1].register_forward_pre_hook(before_second_layer)
+        try:
+            with patch.object(LogStructuredKVCache, "_route_decision_stream", count_side):
+                logits = []
+                for start, end in zip(starts, ends):
+                    logits.append(model(ids[:, start:end], torch.arange(start, end, device=device)))
+                    assert all(cache.token_count == end - end % 2 for cache in caches), "cache commit missed chunk boundary"
+                    if end == prefill_end:
+                        prefill_side_flushes = side_flushes
+        finally:
+            hook.remove()
+
+        active = overlap and device.type == "cuda"
+        expected_deferred = prefill_end // block_size if active else 0
+        assert deferred_blocks == expected_deferred, f"deferred {deferred_blocks} blocks, expected {expected_deferred}"
+        assert bool(prefill_side_flushes) == active, f"unexpected prefill side-stream flush count: {prefill_side_flushes}"
+        report[f"side_flushes_overlap_{overlap}"] = prefill_side_flushes
+        report[f"deferred_blocks_overlap_{overlap}"] = deferred_blocks
+        runs.append((torch.cat(logits, dim=1), caches))
+
+    (reference, baseline), (actual, fast) = runs
+    assert_equal(reference, actual, "prefill and decode logits")
+    for layer, (inline, deferred) in enumerate(zip(baseline, fast)):
+        if group_budgets_path is None:
+            assert inline.alpha_pos.shape == inline.alpha_valid.shape == (1, inline.alpha_exact_tokens)
+            assert not hasattr(inline, "pool_offsets")
+        compare(inline, deferred, f"prefill layer {layer}")
+    return dict(report, bitwise_equal=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name, default in [("blocks", 8), ("tokens", 2048), ("dim", 128), ("groups", 8), ("heads", 16),
                           ("clusters", 12), ("B", 128), ("exact", 256), ("span", 64), ("cue", 64)]:
         p.add_argument("--" + name, type=int, default=default)
     p.add_argument("--device", default="cuda", help="cpu only dry-runs the harness: no streams, nothing overlaps")
-    p.add_argument("--group-pool", action="store_true", help="exercise the v2 group pool, int8 packing and CUDA side stream")
+    pool = p.add_mutually_exclusive_group()
+    pool.add_argument("--group-pool", action="store_true", help="exercise the v2 group pool, int8 packing and CUDA side stream")
+    pool.add_argument("--shared-pool", action="store_true",
+                      help="check shared-pool int8 side streams and delayed layer commits with a tiny two-layer model")
     args = p.parse_args()
+    if args.shared_pool:
+        report = check_prefill_pipeline(args.device, clusters=args.clusters, width=args.B)
+        print(json.dumps(dict(report, clusters=args.clusters, B_prime=args.B, device=args.device)), flush=True)
+        return
     with TemporaryDirectory() as directory:
         args.group_options = {}
         if args.group_pool:
@@ -98,12 +187,10 @@ def main():
             if args.groups > 1:
                 quota[0] -= 1
                 quota[-1] += 1
-            budgets, coeff = Path(directory) / "groups.json", Path(directory) / "lambda.json"
+            budgets = Path(directory) / "groups.json"
             budgets.write_text(json.dumps([quota]))
-            coeff.write_text("[0.8]")
             args.group_options = dict(storage_bits=8, shared_tier=True, budget_mode="direct_int8", B_prime=args.B,
-                                      gamma_level_slack=0, kvar_bands=8, kvar_lambda_path=str(coeff),
-                                      group_budgets_path=str(budgets))
+                                      gamma_level_slack=0, group_budgets_path=str(budgets))
         check(args)
 
 

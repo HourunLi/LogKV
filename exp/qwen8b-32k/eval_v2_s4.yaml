@@ -1,4 +1,4 @@
-config: eval_v2_s3.yaml
+config: eval_v2_s2.yaml
 eval_tag: v2_s4
 log_kv_group_budgets_path: calibration/v2/8b/current/group_budgets.json
-lambda_gpu: 1
+long_ppl_data: ${LONG_PPL_DATA:-}

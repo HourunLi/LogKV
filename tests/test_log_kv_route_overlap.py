@@ -122,3 +122,5 @@ def test_checker_keeps_zero_tolerance_and_reports_error():
     changed = torch.nextafter(reference, torch.tensor([2.]))
     with pytest.raises(AssertionError, match="(?s)training: dq.*Mismatched elements"):
         assert_equal(reference, changed, "training: dq")
+    with pytest.raises(AssertionError, match="prefill: tensor bytes differ"):
+        assert_equal(torch.tensor([0.]), torch.tensor([-0.]), "prefill")

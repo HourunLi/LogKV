@@ -50,9 +50,6 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
             va[:, :, :pooled, :v.size(-1)] = values.masked_fill(~valid[..., None], 0)
             weights = cache.level_w.flatten(2).gather(2, indices)
             ka[:, :, :pooled, k.size(-1)] = weights.clamp_min(1).log().masked_fill(~valid, -10000).to(k.dtype)
-            if cache.kvar_bands:
-                m2 = gather(cache.level_kvar)
-                ka[:, :, :pooled, k.size(-1)+1:k.size(-1)+9] = (m2 / (16 * weights.clamp_min(1)[..., None])).masked_fill(~valid[..., None], 0)
         if exact:
             raw, values, positions, valid_exact = exact_prefix(cache, exact)
             keys = materialize_anchor_keys(raw, positions[..., None], cache.cos_cache,

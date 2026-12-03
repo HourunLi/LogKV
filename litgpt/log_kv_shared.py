@@ -80,8 +80,6 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     replay = iter(replay_data) if replay_data is not None else None
     if cache._replaying_updates and replay is None:
         raise RuntimeError("missing shared ladder decisions")
-    if cache.kvar_bands and len(block) == 13:
-        block = (*block, block[0].new_zeros((len(block[0]), 8), dtype=torch.float32))
     if record:
         saved = tuple(cache._active_updates.save(x) if x is not None else None for x in block)
 

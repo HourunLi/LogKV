@@ -1,6 +1,0 @@
-config: eval_v2_s5_k48_subset.yaml
-eval_tag: eval_v2_s5_k48_zero_lambda_128k
-eval_lengths: [128k]
-eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
-long_ppl_data: /home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache/long_ppl_data/emozilla--pg19-test
-log_kv_kvar_lambda_path: exp/qwen8b-32k/zero_lambda_36.json

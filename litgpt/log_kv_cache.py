@@ -735,8 +735,6 @@ class LogStructuredKVCache(nn.Module):
         sink_tokens: int = 0,
         shared_tier: bool = False,
         private_cap: int = 64,
-        kvar_bands: int = 0,
-        kvar_lambda_path: str | None = None,
         group_budgets_path: str | None = None,
         layer_idx: int = 0,
         n_layers: int = 1,
@@ -964,24 +962,20 @@ class LogStructuredKVCache(nn.Module):
             self.max_levels = max(2, math.ceil(math.log2(max((max_seq_length + 1) / denom, 1))) + 1)
         self.L_alloc = self.max_levels
         slack = self.gamma_level_slack if self.semantic_clusters else 2
-        import json
-        def calibration(path):
-            with open(path, encoding="utf-8") as stream:
-                rows = json.load(stream)
-            if len(rows) != n_layers:
-                raise ValueError(f"expected {n_layers} calibration layers in {path}")
-            return rows[layer_idx]
 
         self.shared_tier, self.private_cap = shared_tier, private_cap
-        self.kvar_bands = kvar_bands
-        self.kvar_lambda = float(calibration(kvar_lambda_path)) if kvar_lambda_path else 0.0
-        self.group_budgets = calibration(group_budgets_path) if group_budgets_path else None
+        self.group_budgets = None
+        if group_budgets_path:
+            import json
+
+            with open(group_budgets_path, encoding="utf-8") as stream:
+                rows = json.load(stream)
+            if len(rows) != n_layers:
+                raise ValueError(f"expected {n_layers} calibration layers in {group_budgets_path}")
+            self.group_budgets = rows[layer_idx]
         if shared_tier and (budget_mode not in ("direct", "direct_int8") or not gamma_level0_reinsert or semantic_unified_route
                             or not beta_adaptive_merge or private_cap != 64 or semantic_anchor_mode != "post_rope_mean"):
             raise ValueError("shared tier requires the direct, post-RoPE attach ladder with adaptive Beta and cap 64")
-        if kvar_bands or kvar_lambda_path:
-            if not (shared_tier and kvar_bands == 8 and k_dim == 128 and kvar_lambda_path and 0 <= self.kvar_lambda <= 1.5):
-                raise ValueError("variance correction requires eight bands, 128 channels and a calibrated shared ladder")
         if self.group_budgets is not None:
             if (not shared_tier or len(self.group_budgets) != n_groups
                     or any(type(v) != int or v < sink_tokens + alpha_span_max_tokens for v in self.group_budgets)
@@ -989,8 +983,8 @@ class LogStructuredKVCache(nn.Module):
                 raise ValueError("invalid group quotas or unsupported exact pool mode")
         self.real_int8 = budget_mode == "direct_int8"
         if self.real_int8:
-            if not (shared_tier and self.group_budgets and kvar_bands == 8 and v_dim == k_dim == 128):
-                raise ValueError("direct_int8 requires the calibrated 128-dimensional v2 group cache")
+            if not (shared_tier and self.alpha_exact_tokens and v_dim == k_dim == 128):
+                raise ValueError("direct_int8 requires a 128-dimensional v2 exact pool and shared tier")
             if max_seq_length * (B_prime + 1) >= 2**31:
                 raise ValueError("int32 arrival order could overflow during level-0 reinsertion")
         self.storage_bits = storage_bits
@@ -1016,9 +1010,9 @@ class LogStructuredKVCache(nn.Module):
                 while private < 6 and self.K_max * B_prime * (2**private - 1 + 2**(private - 1)) < archived:
                     private += 1
                 levels = private + 1
-            needed = n_groups * self.K_max * levels * (B_prime * (kv_bytes + 42) + 2)
+            needed = n_groups * self.K_max * levels * (B_prime * (kv_bytes + 26) + 2)
             # Reserve group-local exact metadata in the common expanded envelope.
-            metadata_reserve = self.alpha_exact_tokens * (n_groups - 1) * 9
+            metadata_reserve = self.alpha_exact_tokens * (n_groups - 1) * 9 if self.group_budgets else 0
             self.group_metadata_reserve_bytes = batch_size * metadata_reserve
             baseline += metadata_reserve
             needed += self.alpha_exact_tokens * (n_groups * kv_bytes + (n_groups if self.group_budgets else 1) * 9)
@@ -1058,9 +1052,6 @@ class LogStructuredKVCache(nn.Module):
         if self.shared_tier:
             self.register_buffer("tier_cluster", torch.full((batch_size, n_groups, self.K_max * B), -1,
                                                            dtype=torch.int16, device=device), persistent=False)
-        if self.kvar_bands:
-            shape = (batch_size, n_groups, self.K_max, self.L_alloc, B, self.kvar_bands)
-            self.register_buffer("level_kvar", torch.zeros(shape, device=device, dtype=torch.bfloat16 if self.real_int8 else torch.float32), persistent=False)
         self.recent_capacity = self.recent_size * 2 if self.semantic_clusters else self.recent_size
 
         # Total tokens ever committed (scalar bookkeeping only — replaces the
@@ -1096,12 +1087,12 @@ class LogStructuredKVCache(nn.Module):
         if self.alpha_exact_tokens:
             P = max(self.group_budgets) if self.group_budgets else self.alpha_exact_tokens
             pos_shape = (batch_size, n_groups, P) if self.group_budgets else (batch_size, P)
-            if self.real_int8:
+            if self.real_int8 and self.group_budgets:
                 self.exact_offsets = tuple(np.r_[0, np.cumsum(self.group_budgets)].tolist())
                 self.register_buffer("pool_offsets", torch.tensor(self.exact_offsets, dtype=torch.int32, device=device),
                                      persistent=False)
                 pos_shape = (batch_size, self.exact_offsets[-1])
-            kv_shape = pos_shape if self.real_int8 else (batch_size, n_groups, P)
+            kv_shape = pos_shape if self.real_int8 and self.group_budgets else (batch_size, n_groups, P)
             kv_dtype = torch.int8 if self.real_int8 else dtype
             self.register_buffer("alpha_k_raw", torch.zeros(*kv_shape, k_dim, device=device, dtype=kv_dtype), persistent=False)
             self.register_buffer("alpha_v", torch.zeros(*kv_shape, v_dim, device=device, dtype=kv_dtype), persistent=False)
@@ -1734,13 +1725,8 @@ class LogStructuredKVCache(nn.Module):
             k = alpha * a[0] + (1 - alpha) * z[0]
             v = alpha * a[1] + (1 - alpha) * z[1]
             p_lo, p_hi, sum_wp = merge_anchors(a[8], a[9], a[10], z[8], z[9], z[10], a[2], z[2])
-            result = (k, v, w, *self._empty_stats(k, v, w), p_lo, p_hi, sum_wp,
-                      torch.minimum(a[11], z[11]), a[12] & z[12])
-            if self.kvar_bands:
-                delta = (a[0].float() - z[0].float()).reshape(-1, 8, 16).square().sum(-1)
-                m2 = a[13] + z[13] + (a[2] * z[2] / w.clamp_min(1))[:, None] * delta
-                result = (*result, m2)
-            return result
+            return (k, v, w, *self._empty_stats(k, v, w), p_lo, p_hi, sum_wp,
+                    torch.minimum(a[11], z[11]), a[12] & z[12])
         base = (
             a[0].view(n_pairs, 1, 1, -1),
             a[1].view(n_pairs, 1, 1, -1),
@@ -1852,7 +1838,6 @@ class LogStructuredKVCache(nn.Module):
             self.level_sum_wp.view(n),
             self.level_order.view(n),
             self.pad_mask.view(n),
-            *((self.level_kvar.view(n, 8),) if self.kvar_bands else ()),
         )
 
     def _semantic_lane_base(self, b: int, g: int, c: int) -> int:
@@ -2849,9 +2834,10 @@ class LogStructuredKVCache(nn.Module):
     def _semantic_clear_rows(self, rows, levels):
         """Zero `levels` consecutive (b, g, c, level) rows from each start in every entry field."""
         fused = (_triton_updates() if _fused_on(self.level_k) and not self.allocate_second_order else None)
-        if fused is not None and not self.kvar_bands:
+        if fused is not None:
             # One launch for all fields, slot by slot.
-            fused.clear(self._semantic_flat_level_fields(), self.level_imp.view(-1),
+            importance = self.level_imp.view(-1) if self.level_imp is not None else None
+            fused.clear(self._semantic_flat_level_fields(), importance,
                         _upload(rows * self.B, self.level_k.device), levels * self.B)
             return
         rows = _upload((rows[:, None] + np.arange(levels)).reshape(-1), self.level_k.device)
@@ -2859,8 +2845,6 @@ class LogStructuredKVCache(nn.Module):
                   "level_sum_wp", "level_order", "pad_mask"]
         if self.allocate_second_order:
             fields += ["level_sigma_u", "level_sigma2", "level_gamma_a", "level_gamma_b", "level_gamma"]
-        if self.kvar_bands:
-            fields.append("level_kvar")
         for name in fields:
             field = getattr(self, name)
             if field is not None:
@@ -4162,8 +4146,6 @@ class LogStructuredKVCache(nn.Module):
         # here, before the clear below empties their source slots.
         n_head = int(lengths[~late].sum())
         block = self._semantic_stage_block(n_head + n_all, k_raw.dtype, v.dtype)
-        if self.kvar_bands:
-            block[13].zero_()
         fused = self._semantic_fused_stage(k_raw, v)
         if fused is not None and self.semantic_anchor_mode != "post_rope_mean":
             fused.stage(block, fields, k_raw, v, positions, (bi, gi, ti), phase_t, start=n_head,
@@ -4238,8 +4220,6 @@ class LogStructuredKVCache(nn.Module):
             k_dtype = v_dtype = torch.float32
         token = (k_dtype, v_dtype, None, k_dtype, k_dtype, k_dtype, v_dtype, k_dtype,
                  torch.int64, torch.int64, torch.int64, torch.int64, None)
-        if self.kvar_bands:
-            token = (*token, None)
         return tuple(None if field is None else field.new_empty(
             (rows, *field.shape[1:]), dtype=field.dtype if kind is None else torch.promote_types(field.dtype, kind))
             for field, kind in zip(self._semantic_flat_level_fields(), token))
@@ -4325,8 +4305,10 @@ class LogStructuredKVCache(nn.Module):
                             width, self.alpha_span_max_tokens, sink_tokens=self.sink_tokens)
         if cut is None:
             return
-        keys = torch.cat((self.alpha_k_raw[:, :, :width], self.recent_k_raw[:, :, :take]), dim=2)
-        values = torch.cat((self.alpha_v[:, :, :width], self.recent_v[:, :, :take]), dim=2)
+        from litgpt.log_kv_int8 import exact_prefix
+        old_k, old_v, _, _ = exact_prefix(self, width)
+        keys = torch.cat((old_k, self.recent_k_raw[:, :, :take]), dim=2)
+        values = torch.cat((old_v, self.recent_v[:, :, :take]), dim=2)
         device_scores = score_spans(keys, values, cut.merged if self.gamma_query_pool_tokens else cut,
                                     beta_novelty=self.beta_novelty,
                                     centroids=self.centroid, centroid_valid=self.alive,
@@ -4545,6 +4527,7 @@ class LogStructuredKVCache(nn.Module):
     @torch.no_grad()
     def _alpha_route_flush(self, k, v, positions, positions_host, span_ends, *, record):
         from litgpt.alpha_log_kv import add_cue_values, choose_spans, select_spans
+        from litgpt.log_kv_int8 import encode, exact_prefix
         if span_ends is None:
             raise ValueError("AlphaLogKV requires natural span boundaries")
         if self.group_budgets:
@@ -4556,8 +4539,9 @@ class LogStructuredKVCache(nn.Module):
         side = self._route_decision_stream(k, v, positions)
         with torch.cuda.stream(side) if side is not None else contextlib.nullcontext():
             # Snapshots: the pool is rewritten below from these sources.
-            keys = torch.cat((self.alpha_k_raw[:, :, :old_width], k), dim=2)
-            values = torch.cat((self.alpha_v[:, :, :old_width], v), dim=2)
+            old_k, old_v, _, _ = exact_prefix(self, old_width)
+            keys = torch.cat((old_k, k), dim=2)
+            values = torch.cat((old_v, v), dim=2)
             pos = torch.cat((self.alpha_pos[:, :old_width], positions), dim=1)
             with logkv_timed("alpha_select"):
                 prefetched = self._alpha_take_prefetch(old_width, positions_host, span_ends)
@@ -4608,7 +4592,24 @@ class LogStructuredKVCache(nn.Module):
 
         counts = list(map(len, selected.archive))
         width = max(counts, default=0)
-        fused = _triton_updates() if _fused_on(keys) else None
+        fused = _triton_updates() if not self.real_int8 and _fused_on(keys) else None
+
+        def write_pool():
+            if self.real_int8:
+                exact_k, exact_v, exact_pos, valid = gather(
+                    selected.keep, max(map(len, selected.keep), default=0))
+                for name, rows in (("alpha_k_raw", exact_k), ("alpha_v", exact_v)):
+                    codes, scales = encode(rows)
+                    getattr(self, name)[:, :, :rows.size(2)].copy_(codes)
+                    getattr(self, name + "_scale")[:, :, :rows.size(2)].copy_(scales)
+                self.alpha_pos[:, :exact_pos.size(1)].copy_(exact_pos)
+                self.alpha_valid.zero_()
+                self.alpha_valid[:, :valid.size(1)].copy_(valid)
+            else:
+                *_, valid = gather(selected.keep, self.alpha_exact_tokens,
+                                   out=(self.alpha_k_raw, self.alpha_v, self.alpha_pos))
+                self.alpha_valid.copy_(valid)
+
         if side is not None:
             # Archive rows come from the snapshots on the side stream; the pool
             # itself is rewritten on the main stream once the queued attention,
@@ -4629,9 +4630,7 @@ class LogStructuredKVCache(nn.Module):
                 (self.alpha_k_raw, self.alpha_v, self.alpha_pos, self.alpha_valid),
             )
         else:
-            *_, valid = gather(selected.keep, self.alpha_exact_tokens,
-                               out=(self.alpha_k_raw, self.alpha_v, self.alpha_pos))
-            self.alpha_valid.copy_(valid)
+            write_pool()
             if width:
                 ak, av, ap, _ = gather(selected.archive, width)
         self.alpha_count = max(map(len, selected.keep), default=0)
@@ -4658,9 +4657,7 @@ class LogStructuredKVCache(nn.Module):
                 fused.alpha_partition(keys, values, pos, _upload(keep, k.device),
                                       (self.alpha_k_raw, self.alpha_v, self.alpha_pos, self.alpha_valid))
             else:
-                *_, valid = gather(selected.keep, self.alpha_exact_tokens,
-                                   out=(self.alpha_k_raw, self.alpha_v, self.alpha_pos))
-                self.alpha_valid.copy_(valid)
+                write_pool()
 
     def _semantic_commit_joins(
         self,
@@ -5671,7 +5668,7 @@ class LogStructuredKVCache(nn.Module):
     @property
     def v2_replay_config(self):
         return (self.B, self.L_alloc, self.shared_tier, self.private_cap, self.storage_bits, self.sink_tokens,
-                self.kvar_bands, self.kvar_lambda, tuple(self.group_budgets or ()), self.real_int8)
+                tuple(self.group_budgets or ()), self.real_int8)
 
     def _flush_with_replay(self, *args, **kwargs) -> None:
         self._mid_decode_state = None
@@ -7064,8 +7061,6 @@ class LogStructuredKVCache(nn.Module):
             self.level_imp.zero_()
         if self.shared_tier:
             self.tier_cluster.fill_(-1)
-        if self.kvar_bands:
-            self.level_kvar.zero_()
         if self.allocate_second_order:
             self.level_sigma_u.zero_()
             self.level_sigma2.zero_()
@@ -7518,12 +7513,12 @@ def _mid_flash_supported(cache, q, k, v, scale):
             or k.dtype != q.dtype or v.dtype != q.dtype
             or not math.isfinite(scale) or not 1e-3 <= scale <= 1.0
             or q.size(-1) != k.size(-1) or q.size(1) % k.size(1)
-            or max(q.size(-1) + 1 + cache.kvar_bands, v.size(-1)) > 192
+            or max(q.size(-1) + 1, v.size(-1)) > 192
             or cache.slot_k_dim != cache.k_dim or cache.cos_cache.size(1) != cache.rope_n_elem
             or cache.cos_cache.dtype not in (torch.float32, q.dtype)
             or cache.sin_cache.dtype != cache.cos_cache.dtype):
         return False
-    dim = ((max(q.size(-1) + 1 + cache.kvar_bands, v.size(-1)) + 7) // 8) * 8
+    dim = ((max(q.size(-1) + 1, v.size(-1)) + 7) // 8) * 8
     key = (q.device, q.dtype, q.size(0), q.size(1), k.size(1), dim)
     saved = getattr(cache, "_mid_flash_support", None)
     if saved is None or saved[0] != key:
@@ -7561,12 +7556,11 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
             and (cache.semantic_pack_backend == "triton" or _triton_updates() is not None)):
         from litgpt.log_kv_int8_attention import attention
         return attention(cache, q, k, v, scale, causal_tail)
-    flash = _mid_flash_supported(cache, q, k, v, scale)
-    if not flash and not cache.kvar_bands:
+    if not _mid_flash_supported(cache, q, k, v, scale):
         return None
     from litgpt.log_kv_pack import pack_mid_kv
 
-    dim = ((max(q.size(-1) + 1 + cache.kvar_bands, v.size(-1)) + 7) // 8) * 8
+    dim = ((max(q.size(-1) + 1, v.size(-1)) + 7) // 8) * 8
     buffers, skip_pooled, recent_start = None, False, 0
     # A mutable workspace is safe only for immediate inference consumption.
     reuse = plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2 and not k.requires_grad and not v.requires_grad
@@ -7590,14 +7584,7 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
             cache._mid_decode_state = (key, plan, buffers, cache.recent_count)
         qa = F.pad(q, (0, dim - q.size(-1)))
         qa[..., q.size(-1)] = 1.0 / scale
-        if cache.kvar_bands:
-            norm2 = q.float().unflatten(-1, (8, 16)).square().sum(-1)
-            qa[..., q.size(-1) + 1:q.size(-1) + 9] = norm2 * (0.5 * scale * cache.kvar_lambda)
-    if flash:
-        return _packed_flash_attention(qa, ka, va, scale, causal_tail, v.size(-1))
-    mask = causal_lower_right(qa.size(2), ka.size(2)) if causal_tail else None
-    out = F.scaled_dot_product_attention(qa, ka, va, attn_mask=mask, scale=scale, enable_gqa=q.size(1) != k.size(1))
-    return out[..., :v.size(-1)].contiguous()
+    return _packed_flash_attention(qa, ka, va, scale, causal_tail, v.size(-1))
 
 
 def log_kv_chunk_attention(

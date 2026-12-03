@@ -277,22 +277,23 @@ def test_update_replay_retains_segment_pads():
     assert_state(cache, expected)
 
 
-def _shared_group_cache(device, tmp_path, mode="direct", width=2, length=512):
+def _shared_group_cache(device, tmp_path, mode="direct", width=2, length=512, grouped=True,
+                        *, clusters=2, batch=1, groups=2, exact=8):
     import json
 
-    budgets = tmp_path / "groups.json"
-    coeff = tmp_path / "lambda.json"
-    budgets.write_text(json.dumps([[6, 10]]))
-    coeff.write_text("[0.8]")
-    shape = (1, 2, length, 128)
+    budgets = None
+    if grouped:
+        budgets = tmp_path / "groups.json"
+        budgets.write_text(json.dumps([[6, 10]]))
+    shape = (batch, groups, length, 128)
     angles = torch.arange(length, device=device)[:, None].expand(-1, 128).float() * (0.03 if mode == "direct_int8" else 0.)
     return LogStructuredKVCache(shape, shape, B=128, B_prime=width, recent_size=16, semantic_flush_granularity=16,
-        semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean", device=device,
+        semantic_clusters=True, cluster_k_max=clusters, semantic_anchor_mode="post_rope_mean", device=device,
         dtype=torch.float32, cos_cache=angles.cos(), sin_cache=angles.sin(),
-        rope_n_elem=128, allocate_second_order=False, alpha_exact_tokens=8, alpha_span_max_tokens=2,
+        rope_n_elem=128, allocate_second_order=False, alpha_exact_tokens=exact, alpha_span_max_tokens=2,
         beta_adaptive_merge=True, gamma_level0_reinsert=True, gamma_level_slack=0, semantic_replay_updates=True,
-        storage_bits=8, budget_mode=mode, sink_tokens=2, shared_tier=True, kvar_bands=8,
-        kvar_lambda_path=str(coeff), group_budgets_path=str(budgets))
+        storage_bits=8, budget_mode=mode, sink_tokens=2, shared_tier=True,
+        group_budgets_path=str(budgets) if budgets is not None else None)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -356,16 +357,20 @@ def test_group32_codes_and_scales():
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("grouped", [False, True])
 @torch.no_grad()
-def test_real_int8_group_pool_and_private_mass(device, tmp_path):
-    cache = _shared_group_cache(device, tmp_path, mode="direct_int8")
+def test_real_int8_group_pool_and_private_mass(device, tmp_path, grouped):
+    from litgpt.log_kv_int8 import exact_prefix
+
+    cache = _shared_group_cache(device, tmp_path, mode="direct_int8", grouped=grouped)
     torch.manual_seed(42)
-    assert cache.alpha_k_raw.shape == (1, 16, 128)
+    assert cache.alpha_k_raw.shape == ((1, 16, 128) if grouped else (1, 2, 8, 128))
     assert cache.alpha_k_raw.dtype == cache.level_v.dtype == torch.int8
-    assert cache.level_k_scale.dtype == cache.level_kvar.dtype == torch.bfloat16
+    assert cache.level_k_scale.dtype == torch.bfloat16
     groups, clusters, levels, width = cache.level_count.shape[1:] + (cache.B,)
     slots = groups * clusters * width
-    expected_bytes = levels * (313 * slots + 2 * groups * clusters) + 2 * slots + 16 * 281 + 3 * 4
+    metadata = 16 * 9 + 3 * 4 if grouped else 8 * 9
+    expected_bytes = levels * (297 * slots + 2 * groups * clusters) + 2 * slots + 16 * 272 + metadata
     allocated = sum(t.untyped_storage().nbytes() for name, t in cache.named_buffers()
                     if name.startswith(("level_", "alpha_")) or name in ("pad_mask", "tier_cluster", "pool_offsets"))
     assert allocated == expected_bytes
@@ -377,8 +382,12 @@ def test_real_int8_group_pool_and_private_mass(device, tmp_path):
         cache.route_and_flush_batch(k, torch.randn_like(k), pos, positions_host=pos.tolist(), span_ends=[[True] * 16])
     assert cache.tier_cluster.ge(0).any()
     assert cache.level_w[..., :-1, :].max() <= 64
-    for group, (start, end) in enumerate(zip(cache.exact_offsets, cache.exact_offsets[1:])):
-        ids = cache.alpha_pos[0, start:end][cache.alpha_valid[0, start:end]]
+    _, _, exact_pos, exact_valid = exact_prefix(cache, cache.alpha_count)
+    if not grouped:
+        assert exact_pos.stride(1) == 0 and exact_valid.stride(1) == 0
+        assert not hasattr(cache, "pool_offsets") and cache.group_metadata_reserve_bytes == 0
+    for group in range(cache.n_groups):
+        ids = exact_pos[0, group][exact_valid[0, group]]
         assert {0, 1}.issubset(ids.tolist())
         assert cache.level_w[0, group].sum() + ids.numel() == 512
         assert cache.level_sum_wp[0, group].sum() + ids.sum() == sum(range(512))
@@ -388,40 +397,55 @@ def test_real_int8_group_pool_and_private_mass(device, tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
 @pytest.mark.parametrize("rope_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("clusters,width,grouped", [
+    pytest.param(12, 695, False, id="s2-k12"),
+    pytest.param(24, 347, False, id="s2-k24"),
+    pytest.param(48, 173, False, id="s2-k48"),
+    pytest.param(2, 64, True, id="legacy-grouped"),
+])
 @torch.no_grad()
-def test_real_int8_attention_matches_pack(tmp_path, rope_dtype):
+def test_real_int8_attention_matches_pack(tmp_path, rope_dtype, clusters, width, grouped):
     pytest.importorskip("triton")
     from litgpt.log_kv_cache import log_kv_chunk_attention
 
     torch.manual_seed(21)
-    cache = _shared_group_cache("cuda", tmp_path, mode="direct_int8", width=64, length=2048)
+    batch, groups, length = (1, 2, 2048) if grouped else (2, 8, 33792)
+    cache = _shared_group_cache("cuda", tmp_path, mode="direct_int8", width=width, length=length, grouped=grouped,
+                                clusters=clusters, batch=batch, groups=groups, exact=8 if grouped else 4096)
     cache._convert_dtype(torch.bfloat16)
     cache.cos_cache = cache.cos_cache.to(rope_dtype)
     cache.sin_cache = cache.sin_cache.to(rope_dtype)
     for start in range(0, 64, 16):
-        pos = torch.arange(start, start + 16, device="cuda")[None]
-        k = torch.randn(1, 2, 16, 128, device="cuda", dtype=torch.bfloat16)
-        cache.route_and_flush_batch(k, torch.randn_like(k), pos, positions_host=pos.tolist(), span_ends=[[True] * 16])
+        pos = torch.arange(start, start + 16, device="cuda") + 257 * torch.arange(batch, device="cuda")[:, None]
+        k = torch.randn(batch, groups, 16, 128, device="cuda", dtype=torch.bfloat16)
+        cache.route_and_flush_batch(k, torch.randn_like(k), pos, positions_host=pos.tolist(),
+                                    span_ends=[[True] * 16 for _ in range(batch)])
     cache.recent_count = 3
     cache.recent_k[:, :, :3].normal_()
     cache.recent_v[:, :, :3].normal_()
-    assert cache.K_max * cache.L_alloc * cache.B > 512
-    # A live shared-tier row and distinct band moments exercise both logit corrections.
-    top = (0, 0, 0, -1, 0)
+    ladder_rows = cache.K_max * cache.L_alloc * cache.B
+    assert ladder_rows > 512
+    if not grouped:
+        assert ladder_rows % 32 != 0  # The decode tile crosses the ladder/exact boundary.
+        assert cache.alpha_pos.shape == (batch, cache.alpha_exact_tokens)
+        assert 0 < cache.alpha_count < cache.alpha_exact_tokens
+        cache.alpha_valid[0, cache.alpha_count - 1] = False
+    # This row exercises the log-mass term immediately before the exact pool.
+    top = (0, 0, -1, -1, -1)
     cache.level_w[top] = 9
     cache.level_v[top].fill_(64)
     cache.level_v_scale[top].fill_(0.03125)
-    cache.level_kvar[top] = torch.arange(1, 9, device="cuda") * 256
     from litgpt.log_kv_pack import pack_mid_kv
     plan = cache._semantic_attention_plan()
-    fresh = torch.randn(1, 2, 17, 128, dtype=torch.bfloat16, device="cuda")
-    expected_pack = pack_mid_kv(cache, plan, fresh, fresh, 144, backend="torch")
-    actual_pack = pack_mid_kv(cache, plan, fresh, fresh, 144, backend="triton")
+    fresh = torch.randn(batch, 17, groups, 128, dtype=torch.bfloat16, device="cuda").transpose(1, 2)
+    expected_pack = pack_mid_kv(cache, plan, fresh, fresh, 136, backend="torch")
+    actual_pack = pack_mid_kv(cache, plan, fresh, fresh, 136, backend="triton")
     for actual, expected in zip(actual_pack, expected_pack):
         torch.testing.assert_close(actual, expected, rtol=0.008, atol=1e-5)
+    heads = groups * (2 if grouped else 4)
     for queries, tokens, causal in ((1, 1, 1), (1, 2, 0), (4, 4, 4), (5, 5, 5), (17, 17, 17)):
-        q = torch.randn(1, 4, queries, 128, dtype=torch.bfloat16, device="cuda")
-        k = torch.randn(1, 2, tokens, 128, dtype=q.dtype, device=q.device)
+        q = torch.randn(batch, heads, queries, 128, dtype=torch.bfloat16, device="cuda")
+        k = fresh[:, :, :tokens]
         v = torch.randn_like(k)
         cache.semantic_pack_backend = "torch"
         expected = log_kv_chunk_attention(cache, q, k, v, 128**-0.5, second_order_scale=0, causal_tail=causal, reuse_prefix=True)
@@ -446,42 +470,16 @@ def test_real_int8_attention_matches_pack(tmp_path, rope_dtype):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
 @pytest.mark.parametrize("mode", ["direct", "direct_int8"])
-@torch.no_grad()
-def test_prefill_pipeline_matches_inline_flush(mode, tmp_path):
+@pytest.mark.parametrize("grouped", [False, True])
+def test_prefill_pipeline_matches_inline_flush(mode, tmp_path, grouped):
     pytest.importorskip("triton")
-    torch.manual_seed(212)
-    cfg = Config(block_size=128, n_layer=2, n_embd=256, n_head=2, n_query_groups=2,
-                 padded_vocab_size=32, rotary_percentage=1.)
-    model = GPT(cfg).cuda().bfloat16().eval()
-    model.set_alpha_span_boundary_ids([0, 4, 7], literal_texts=[f" w{i}" for i in range(32)])
-    ids = torch.randint(32, (1, 99), device="cuda")
-    budgets, coeff = tmp_path / "budgets.json", tmp_path / "lambda.json"
-    budgets.write_text("[[6,10],[10,6]]")
-    coeff.write_text("[0.8,0.5]")
-    runs = []
-    for overlap in (False, True):
-        model.set_log_kv_cache(batch_size=1, device=ids.device, dtype=torch.bfloat16,
-            B=128, B_prime=2, recent_size=16, prefill_block=16, semantic_flush_granularity=16,
-            second_order_scale=0, semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
-            alpha_exact_tokens=8, alpha_span_max_tokens=2, beta_adaptive_merge=True, gamma_level0_reinsert=True,
-            gamma_level_slack=0, storage_bits=8, budget_mode=mode, sink_tokens=2, shared_tier=True, kvar_bands=8,
-            kvar_lambda_path=str(coeff), group_budgets_path=str(budgets), gamma_surprisal="word_first")
-        caches = [block.attn.kv_cache for block in model.transformer.h]
-        for cache in caches:
-            cache._route_overlap = overlap
-            if not overlap:
-                cache.sim_round_ladder = cache.sim_round_pool = None  # Full-buffer reference for simulated int8.
-        # Six complete blocks, an odd prefill tail, then pending-token decode.
-        logits = [model(ids[:, a:b], torch.arange(a, b, device="cuda"))
-                  for a, b in ((0, 97), (97, 98), (98, 99))]
-        layers = [{name: t.clone() for name, t in cache.named_buffers() if not name.startswith("sim_round_")}
-                  for cache in caches]
-        runs.append((torch.cat(logits, 1), layers, [deepcopy(c._alpha_positions) for c in caches]))
-    torch.testing.assert_close(runs[0][0], runs[1][0], atol=0, rtol=0)
-    for base, fast in zip(runs[0][1], runs[1][1]):
-        for name in base:
-            torch.testing.assert_close(base[name], fast[name], atol=0, rtol=0, msg=name)
-    assert runs[0][2] == runs[1][2]
+    from unused.check_route_overlap import check_prefill_pipeline
+
+    budgets = None
+    if grouped:
+        budgets = tmp_path / "budgets.json"
+        budgets.write_text("[[6,10],[10,6]]")
+    check_prefill_pipeline("cuda", mode=mode, group_budgets_path=budgets)
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
 def test_simulated_int8_unstable_row_is_rounded_again():

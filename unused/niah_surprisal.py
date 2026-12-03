@@ -35,6 +35,14 @@ positions and the cache settings) for the CPU replay of exact-pool policies, unu
 With a LogKV cache, every record also says, per asked value, the share of layers whose real cache
 holds all of its tokens exact (exact pool or recent window) right after the prefill ("exact_layers";
 the summary's "real cache" line). With a surprisal-admission YAML the surprisal is the cache's own.
+
+--trace-first-merge compares dense and v2 greedy outputs on the same checkpoint. It reports
+failures with exact key/value provenance through the first lossy merge, legal Beta cuts that
+could retain the singleton, and an equal-persistent-byte H₂O capacity estimate. This mode
+reads intermediate metadata and synchronizes the GPU, so its timings are diagnostic only.
+
+    bash diag.sh unused/niah_surprisal.py --config exp/qwen1.7b-32k/eval_v2_final.yaml \
+        --trace-first-merge --out niah_first_merge.jsonl
 """
 from __future__ import annotations
 
@@ -45,14 +53,16 @@ import math
 import re
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import litgpt.alpha_log_kv as al  # noqa: E402
 
 NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids|words) for (\S+) is: (\S+)\.")
 SCORES = ("max", "top4", "mean", "sum", "uni_max")
@@ -64,6 +74,7 @@ BASES = {"niah_single_1": dict(type_haystack="repeat", type_needle_v="numbers"),
          "niah_single_3": dict(type_haystack="essay", type_needle_v="uuids"),
          "niah_single_2_words": dict(type_haystack="essay", type_needle_v="words"),
          "niah_multikey_1": dict(type_haystack="essay", type_needle_v="numbers", num_needle_k=4),
+         "niah_multikey_2": dict(type_haystack="needle", type_needle_v="numbers"),
          "niah_multivalue": dict(type_haystack="essay", type_needle_v="numbers", num_needle_v=4),
          "niah_multiquery": dict(type_haystack="essay", type_needle_v="numbers", num_needle_q=4)}
 VARIANTS = ("qend", "preamble", "paraphrase")
@@ -139,10 +150,12 @@ def unigram_code_length(ids, vocab: int) -> np.ndarray:
 
 
 def cut(ids, boundary, max_span: int) -> tuple[np.ndarray, np.ndarray]:
+    from litgpt.alpha_log_kv import _new_runs
+
     """Alpha's candidate spans [start, stop) over the whole prompt: natural boundaries and the span cap."""
     ids = np.asarray(ids, dtype=np.int64)
     ends = boundary[ids]
-    _, starts, stops, _ = al._new_runs(np.arange(len(ids)), ends, 0, 0, max_span)
+    _, starts, stops, _ = _new_runs(np.arange(len(ids)), ends, 0, 0, max_span)
     return starts, stops
 
 
@@ -170,14 +183,18 @@ def needle_rank(scores, starts, stops, target: int, archived) -> dict:
                 score=round(float(scores[target]), 3))
 
 
-def locate(prompt, offsets, asked=()):
+def locate(prompt, offsets, asked=(), *, asked_only=False):
     """Every needle in prompt order: its sentence's and its value's token indices, the value, and whether
     the question asks for it (``asked``: the sample's answers); plus the first needle's relative depth."""
     needles = []
     for match in NEEDLE_RE.finditer(prompt):
+        if asked_only and match.group(2) not in asked:
+            continue
         s, e = match.span()
+        ks, ke = match.span(1)
         vs, ve = match.span(2)
         needles.append(dict(needle=[i for i, (a, b) in enumerate(offsets) if a < e and b > s],
+                            key=[i for i, (a, b) in enumerate(offsets) if a < ke and b > ks],
                             value=[i for i, (a, b) in enumerate(offsets) if a < ve and b > vs],
                             text=match.group(2), asked=match.group(2) in asked))
     if not needles:
@@ -342,26 +359,311 @@ def prompt_ids(sample, tokenizer, hf_tokenizer):
     return prompt, ids, [(0, 0)] * shift + [tuple(o) for o in encoded["offset_mapping"]]
 
 
+class FirstMergeTrace:
+    """Observe the committed cuts and tier steps without substituting them."""
+
+    def __init__(self, positions):
+        self.positions = set(positions)
+        self.layers = {}
+        self.events = {}
+        self.append = None
+
+    def install(self, model, stack):
+        from litgpt import log_kv_shared as shared
+        from litgpt.log_kv_cache import LogStructuredKVCache, _triton_updates
+
+        stack.enter_context(patch.object(LogStructuredKVCache, "_semantic_append_entries_batched",
+                                        self.wrap_append(LogStructuredKVCache._semantic_append_entries_batched)))
+        stack.enter_context(patch.object(shared, "merge_blocks", self.wrap_beta(shared.merge_blocks, fused=False)))
+        stack.enter_context(patch.object(shared, "_tier", self.wrap_cpu_tier(shared._tier)))
+        if (fused := _triton_updates()) is not None:
+            stack.enter_context(patch.object(fused, "shared_beta", self.wrap_beta(fused.shared_beta, fused=True)))
+            stack.enter_context(patch.object(fused, "shared_tier_batch", self.wrap_gpu_tier(fused.shared_tier_batch)))
+        self.layers = {block.attn.kv_cache: layer for layer, block in enumerate(model.transformer.h)}
+
+    def wrap_append(self, run):
+        def append(cache, lanes, counts, block, **kwargs):
+            if cache not in self.layers:
+                return run(cache, lanes, counts, block, **kwargs)
+            # Mirror only the integer schedule in append_shared. Actual K/V and cuts
+            # are read at the native merge call, including after Gamma reinsertion.
+            active = np.flatnonzero(counts)
+            lengths = np.asarray(counts)[active]
+            plan = {}
+            for level in range(cache.L_alloc - 2):
+                filled = np.array([cache._semantic_level_count(*lanes[i], level) for i in active])
+                overflow = np.maximum(0, filled + lengths - cache.B)
+                active = active[overflow > 0]
+                lengths = (overflow[overflow > 0] + 1) // 2
+                if not len(active):
+                    break
+                plan[2 ** (level + 2)] = (level, [lanes[i] for i in active], (lengths * 2).tolist())
+            self.append = cache, plan
+            try:
+                return run(cache, lanes, counts, block, **kwargs)
+            finally:
+                self.append = None
+        return append
+
+    @staticmethod
+    def rows(block):
+        return torch.stack((block[2].long(), block[8], block[9]), dim=-1).tolist()
+
+    def record(self, cache, group, cluster, level, children, alternatives=None):
+        mass = sum(w for w, _, _ in children)
+        if mass <= 1:
+            return
+        layer = self.layers[cache]
+        for w, lo, _ in children:
+            if w == 1 and lo in self.positions:
+                event = dict(cluster=cluster, level=level, parent_w=mass, children=children,
+                             committed_tokens=cache.token_count, legal_beta_cuts=None)
+                if alternatives is not None:
+                    chosen, legal = alternatives
+                    event.update(chosen_beta_cut=chosen, legal_beta_cuts=legal[lo])
+                self.events.setdefault((layer, group, lo), event)
+
+    def observe_beta(self, cache, level, lanes, lengths, rows, cuts, mass_limit):
+        cursor = cut_index = 0
+        for (_, group, cluster), length in zip(lanes, lengths):
+            for start in range(cursor, cursor + length, 4):
+                entries = rows[start:min(start + 4, cursor + length)]
+                chosen = cuts[cut_index]
+                cut_index += 1
+                if len(entries) == 2:
+                    self.record(cache, group, cluster, level, entries, (chosen, {row[1]: [] for row in entries}))
+                    continue
+                weights = [row[0] for row in entries]
+                legal = {row[1]: [] for row in entries if row[0] == 1 and row[1] in self.positions}
+                for split in (1, 2, 3):
+                    left, right = sum(weights[:split]), sum(weights[split:])
+                    if max(left, right) <= mass_limit:
+                        for i, row in enumerate(entries):
+                            if row[1] in legal and (left if i < split else right) == 1:
+                                legal[row[1]].append(split)
+                for side in (entries[:chosen], entries[chosen:]):
+                    self.record(cache, group, cluster, level, side, (chosen, legal))
+            cursor += length
+        if cursor != len(rows) or cut_index != len(cuts):
+            raise RuntimeError("diagnostic lane layout disagrees with v2 Beta cuts")
+
+    def wrap_beta(self, run, *, fused):
+        def merge(*args, **kwargs):
+            out, cuts = run(*args, **kwargs)
+            if self.append is not None:
+                cache, plan = self.append
+                level, lanes, lengths = plan[kwargs["mass_limit"]]
+                layout_lengths = list(kwargs["lengths"] if fused else args[1])
+                if lengths != layout_lengths:
+                    raise RuntimeError("diagnostic carry lengths disagree with v2")
+                self.observe_beta(cache, level, lanes, lengths, self.rows(args[0]), cuts.tolist(),
+                                  kwargs["mass_limit"])
+            return out, cuts
+        return merge
+
+    @staticmethod
+    def tier_state(cache):
+        return torch.stack((cache.level_w[:, :, :, -1].long(), cache.level_p_lo[:, :, :, -1],
+                            cache.level_p_hi[:, :, :, -1], cache.tier_cluster.reshape_as(cache.level_w[:, :, :, -1])),
+                           dim=-1).flatten(2, 3).tolist()
+
+    def observe_tier(self, cache, state, lanes, lengths, rows, steps):
+        cursor = 0
+        for (batch, group, cluster), count in zip(lanes, lengths):
+            slots = state[batch][group]
+            for row, (left, slot) in zip(rows[cursor:cursor + count], steps[cursor:cursor + count]):
+                if left >= 0:
+                    a, b = slots[left], slots[slot]
+                    if a[3] != b[3]:
+                        raise RuntimeError("shared tier merged entries from different clusters")
+                    self.record(cache, group, a[3], cache.L_alloc - 1, [a[:3], b[:3]])
+                    slots[left] = [a[0] + b[0], min(a[1], b[1]), max(a[2], b[2]), a[3]]
+                slots[slot] = [*row, cluster]
+            cursor += count
+
+    def wrap_gpu_tier(self, run):
+        def tier(cache, jobs):
+            state = self.tier_state(cache) if cache in self.layers else None
+            run(cache, jobs)
+            if state is not None:
+                for lanes, lengths, block, steps, _ in jobs:
+                    self.observe_tier(cache, state, lanes, lengths, self.rows(block), steps.tolist())
+        return tier
+
+    def wrap_cpu_tier(self, run):
+        def tier(cache, lane, rows, plans, replay):
+            state = self.tier_state(cache) if cache in self.layers else None
+            run(cache, lane, rows, plans, replay)
+            if state is not None:
+                self.observe_tier(cache, state, [lane], [len(rows[2])], self.rows(rows), plans[-1])
+        return tier
+
+    def snapshot(self, model):
+        records = []
+        for layer, block in enumerate(model.transformer.h):
+            cache = block.attn.kv_cache
+            recent = set(cache._recent_pos_host[0][:cache.recent_count])
+            pending = block.attn._log_kv_pending
+            if pending is not None:
+                recent.update(pending[3].reshape(-1).tolist())
+            singleton = (cache.level_w[0] == 1).nonzero()
+            positions = cache.level_p_lo[0][tuple(singleton.T)].tolist()
+            tags = cache.tier_cluster[0].tolist()
+            exact = {}
+            for (group, cluster, level, slot), pos in zip(singleton.tolist(), positions):
+                if pos in self.positions:
+                    if level == cache.L_alloc - 1:
+                        cluster = tags[group][cluster * cache.B + slot]
+                    exact[group, pos] = dict(cluster=cluster, level=level)
+            for group in range(cache.n_groups):
+                pool = set(cache._alpha_positions[group if cache.group_budgets else 0])
+                for pos in sorted(self.positions):
+                    first = self.events.get((layer, group, pos))
+                    ladder = exact.get((group, pos))
+                    if sum((first is not None, ladder is not None, pos in recent, pos in pool)) != 1:
+                        raise RuntimeError(f"inconsistent token provenance at layer {layer}, group {group}, position {pos}")
+                    location = "merged" if first is not None else "ladder" if ladder else "recent" if pos in recent else "alpha"
+                    records.append(dict(layer=layer, group=group, position=pos, location=location,
+                                        singleton_ladder=ladder, first_merge=first))
+        return records
+
+
+def matched_capacity(dense, logkv):
+    """An upper bound for exact H2O K/V using the dense dtype and GQA layout."""
+    per_token, remainder = divmod(dense["persistent_cache_bytes"], dense["positions"])
+    if remainder or not per_token:
+        raise RuntimeError("dense cache is not a uniform per-token K/V buffer")
+    raw_capacity = logkv["persistent_cache_bytes"] // per_token
+    total = min(dense["positions"], raw_capacity)
+    return dict(dense_kv_bytes_per_token=per_token, h2o_exact_tokens_upper_bound=total,
+                h2o_exact_tokens_before_context_cap=raw_capacity,
+                h2o_exact_tokens_outside_recent=max(0, total - logkv["recent"]),
+                excludes_h2o_score_and_index_metadata=True, dense=dense, logkv=logkv)
+
+
+def trace_first_merges(lm, hf_tokenizer, args):
+    if lm.log_kv_dense_mode or lm.swa_window_size is not None or not lm.log_kv_shared_tier:
+        raise ValueError("--trace-first-merge requires a v2 shared-tier LogKV configuration")
+    lm._set_eval_cache()
+    first = lm.model.transformer.h[0].attn.kv_cache
+    quotas = first.group_budgets or [first.alpha_exact_tokens] * first.n_groups
+    logkv = dict(lm.cache_budget, group_budgets=quotas, recent=first.recent_size,
+                 gamma_surprisal=lm.log_kv_gamma_surprisal)
+    del first
+    lm.model.clear_kv_cache()
+    lm._eval_cache_ready = False
+    lm.log_kv_dense_mode = True
+    lm.cache_budget.clear()
+    lm._set_eval_cache()
+    dense = dict(lm.cache_budget, positions=lm.model.max_seq_length)
+    tasks = args.tasks.split(",")
+    eligible = []
+    stats = {task: dict(screened=0, dense_correct=0, logkv_tested=0, traced_failures=0) for task in tasks}
+    with open(args.out, "x") as out:
+        def write(record):
+            out.write(json.dumps(record) + "\n")
+            out.flush()
+
+        write(dict(kind="budget", config=args.config, checkpoint=lm.checkpoint_dir, **matched_capacity(dense, logkv)))
+        for task in tasks:
+            for sample in niah_samples(task, hf_tokenizer, args.length, args.samples):
+                prompt, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
+                if len(ids) + args.max_new > lm.model.max_seq_length:
+                    raise ValueError("diagnostic prompt would be truncated; lower --length")
+                request = SimpleNamespace(args=(prompt, dict(max_gen_toks=args.max_new, do_sample=False)),
+                                          task_name=task, doc_id=sample["index"])
+                answers = sample["outputs"]
+                dense_output, = lm.generate_until([request])
+                stats[task]["screened"] += 1
+                if all(a.lower() in dense_output.lower() for a in answers):
+                    stats[task]["dense_correct"] += 1
+                    needles, _ = locate(prompt, offsets, answers, asked_only=True)
+                    eligible.append((request, answers, len(ids), needles, dense_output))
+        lm.model.clear_kv_cache()
+        lm._eval_cache_ready = False
+        lm.log_kv_dense_mode = False
+        lm.cache_budget.clear()
+        lm._set_eval_cache()
+        for request, answers, length, needles, dense_output in eligible:
+            task_stats = stats[request.task_name]
+            if task_stats["traced_failures"] >= args.failures:
+                continue
+            positions = {pos for needle in needles for field in ("key", "value") for pos in needle[field]}
+            tracer = FirstMergeTrace(positions)
+            seen, snapshot = 0, None
+            with ExitStack() as stack:
+                tracer.install(lm.model, stack)
+
+                def end_prefill(model, inputs, kwargs, _):
+                    nonlocal seen, snapshot
+                    seen += (inputs[0] if inputs else kwargs["idx"]).size(-1)
+                    if seen == length:
+                        snapshot = tracer.snapshot(model)
+                        tracer.layers.clear()
+
+                hook = lm.model.register_forward_hook(end_prefill, with_kwargs=True)
+                stack.callback(hook.remove)
+                logkv_output, = lm.generate_until([request])
+            task_stats["logkv_tested"] += 1
+            if snapshot is None:
+                raise RuntimeError("diagnostic did not observe completion of prefill")
+            missing = [a for a in answers if a.lower() not in logkv_output.lower()]
+            if not missing:
+                continue
+            missing_needles = [needle for needle in needles if needle["text"] in missing]
+            targets = {pos for needle in missing_needles for field in ("key", "value") for pos in needle[field]}
+            trace = [row for row in snapshot if row["position"] in targets]
+            merges = [row["first_merge"] for row in trace if row["first_merge"] is not None]
+            summary = dict(target_copies=len(trace), first_merges=len(merges),
+                           beta_first_merges=sum(event["legal_beta_cuts"] is not None for event in merges),
+                           legal_singleton_cuts=sum(bool(event["legal_beta_cuts"]) for event in merges))
+            write(dict(kind="failure", task=request.task_name, index=request.doc_id, prompt_tokens=length,
+                       dense_output=dense_output, logkv_output=logkv_output, missing=missing,
+                       needles=missing_needles, trace_summary=summary, trace=trace))
+            task_stats["traced_failures"] += 1
+        write(dict(kind="summary", tasks=stats))
+        print(json.dumps(stats), flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None, help="experiment YAML, as for eval.sh")
     p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*)")
     p.add_argument("--hf-tokenizer", default=None,
                    help="HF tokenizer dir (default: the one eval.sh would use, else the checkpoint's own)")
-    p.add_argument("--tasks", default="niah_single_2,niah_single_2_words,niah_single_2_words_qend")
+    p.add_argument("--tasks", default=None)
     p.add_argument("--length", type=int, default=32768)
-    p.add_argument("--samples", type=int, default=32, help="samples per task")
+    p.add_argument("--samples", type=int, default=None, help="samples screened per task (trace: 8, otherwise: 32)")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--out", default="niah_surprisal.jsonl")
+    p.add_argument("--out", default=None)
     p.add_argument("--save-surprisal", default=None,
                    help=".npz of every prompt's ids and token surprisal, for unused/pool_policy_sim.py")
     p.add_argument("--report", default=None, help="a finished run's .jsonl: write its summary, load no model")
+    p.add_argument("--trace-first-merge", action="store_true",
+                   help="trace v2 merge provenance on paired dense-correct and LogKV-miss samples")
+    p.add_argument("--failures", type=int, default=2, help="maximum traced failures per task")
+    p.add_argument("--max-new", type=int, default=128, help="generation budget for paired tracing")
     args = p.parse_args()
     if args.report:
         write_summary(args.report, report(args.report))
         return
     if not args.config:
         p.error("--config is required (or --report <run>.jsonl)")
+    if args.trace_first_merge:
+        args.tasks = args.tasks or "niah_multikey_1,niah_multivalue,niah_multiquery,niah_multikey_2"
+        args.samples = 8 if args.samples is None else args.samples
+        args.out = args.out or "niah_first_merge.jsonl"
+        if args.samples < 1 or args.failures < 1 or args.max_new < 1:
+            p.error("--samples, --failures and --max-new must be positive")
+        if torch.device(args.device).type == "cuda" and not torch.cuda.is_available():
+            p.error("CUDA is unavailable in this environment")
+        if Path(args.out).exists():
+            p.error(f"output already exists: {args.out}")
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    else:
+        args.tasks = args.tasks or "niah_single_2,niah_single_2_words,niah_single_2_words_qend"
+        args.samples = 32 if args.samples is None else args.samples
+        args.out = args.out or "niah_surprisal.jsonl"
 
     import train_retention as tr
     cfg = tr.load_config(args.config)
@@ -372,6 +674,9 @@ def main():
     if hf_dir is None:
         raise SystemExit("no HF tokenizer found: pass --hf-tokenizer <dir with tokenizer.json>")
     hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir)
+    if args.trace_first_merge:
+        trace_first_merges(lm, hf_tokenizer, args)
+        return
     boundary = np.zeros(max(lm.tokenizer.vocab_size, lm.config.padded_vocab_size), dtype=bool)
     boundary[list(lm.tokenizer.alpha_span_boundary_ids)] = True
     max_span, recent = int(lm.log_kv_alpha_span_max_tokens), int(lm.log_kv_recent_size)

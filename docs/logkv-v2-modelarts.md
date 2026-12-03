@@ -1,34 +1,32 @@
 # ModelArts 逐步运行 LogKV v2
 
-在仓库根目录逐条运行；每条成功后再进行下一条。使用已有 LitGPT Base 和 Gamma checkpoint。正式书源沿用 docs/eval-512k-1m.md 的 PG19 训练集普通文件目录，原始 ProLong 沿用 8B Gamma 配置的 longcontext/prolong/data。两个目录须已挂载。λ 自动选 PG19 test 中两本 128K 至不足 256K 的书，正式 books 评测使用至少 256K 的书。已按相同配置生成的数据和预计算表直接复用。
+在仓库根目录逐条运行。正式实验使用 Qwen3-8B，1.7B 用于 smoke。S2 使用统一 Alpha 位置名单，S5 的 K=24、48 继承 S2。三组 K/B′ 为 **12/695、24/347、48/173**。正式评测与 CPT 无需 S4 probe 或组配额文件。
+
+准备 LitGPT Base 和 Gamma checkpoint、已挂载的 ProLong 原始数据，以及 [长文本评测缓存](eval-512k-1m.md)。Books PPL 使用 PG19 书源，256K 曲线使用至少 256K token 的书。要跑总 PPL，在评测 YAML 中设置 `long_ppl_data`。128K 和 256K 可使用已有的 `long_ppl_data/emozilla--pg19-test` 缓存。正式评测前确认总 PPL 有满足该档长度的文档，InfiniteBench 到 256K 所需的十个文件也已就绪。
+
+已排除评测用书的 256K LitData 可复用。如果 `packing.json` 显示多数块由短文档拼接，按 [数据准备说明](logkv-v2.md#phase-2) 用 `--min_document_tokens 262144` 打包到新目录，再更新 `data_dir`。使用对应训练 YAML 重新生成 surprisal 表。新表和 CPT checkpoint 已使用独立目录。与训练同规模的 ProLong LitData 可复用。
 
 ## 0．目标 GPU 检查
 
-检查配置、缓存和回放。确认 CUDA 用例通过。
+用两层合成模型检查 K=12、B′=695 的统一位置实体 int8。检查器比较主流即时提交与侧流加延后一层提交的 logits 和缓存字节。通过时输出 `bitwise_equal: true`、`side_flushes_overlap_True > 0` 和 `deferred_blocks_overlap_True = 6`。可用 `--clusters` 和 `--B` 选择其他两组。
 
 ```bash
-python -m pytest -q -rs tests/test_alpha_log_kv.py tests/test_beta_log_kv.py tests/test_log_kv_update_replay.py tests/test_exp_configs.py tests/test_exp_configs_qwen8b.py
+python unused/check_route_overlap.py --shared-pool --B 695
 ```
 
-检查侧流，确认 bitwise_equal 为 true 且确有侧流 flush。
+用合成输入核对三组 K/B′ 的实体 int8 Triton 打包和单 token 融合解码。命令应通过六个用例，无需加载权重或评测数据。
 
 ```bash
-python unused/check_route_overlap.py --group-pool --clusters 12 --B 660
+python -m pytest -q -rs tests/test_log_kv_update_replay.py -k 'real_int8_attention_matches_pack and s2'
+```
+
+完整检查覆盖配置、实体 int8 质量守恒和侧流延迟 flush 回放。
+
+```bash
+python -m pytest -q -rs tests/test_alpha_log_kv.py tests/test_beta_log_kv.py tests/test_log_kv_update_replay.py tests/test_exp_configs.py tests/test_exp_configs_qwen8b.py tests/test_semantic_eval_flags.py
 ```
 
 ## S．1.7B smoke
-
-旧权重拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen1.7b-32k/eval_v2_smoke_int8.yaml
-```
-
-旧权重 probe 并生成组配额
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen1.7b-32k/eval_v2_smoke_int8.yaml
-```
 
 128K 模拟 int8
 
@@ -40,18 +38,6 @@ bash eval.sh exp/qwen1.7b-32k/eval_v2_smoke_sim.yaml
 
 ```bash
 bash eval.sh exp/qwen1.7b-32k/eval_v2_smoke_int8.yaml
-```
-
-Base 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
-```
-
-Base 生成组配额
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
 ```
 
 从 ProLong 打包 24 个 smoke 块
@@ -74,100 +60,62 @@ bash majob.sh exp/qwen1.7b-32k/arc_v2_smoke_mini.yaml
 
 ## 1．8B 旧权重比较
 
-单节点多卡可用下面一条命令替代后面三条单卡 λ 命令。各书的 128K 前向只运行一次；拟合按层分给所有可见 GPU。临时盘预留至少 40 GiB，等待此命令结束后再使用三个 λ 文件。
+用相同样本比较候选 K。可以先跑小样本，再跑带 PG19 总 PPL 和 Books PPL 的六档实体 int8 评测。保留各长度的逐套件指标，PPL 越低越好。
 
-```bash
-python logkv_v2_calibrate.py lambda-parallel exp/qwen8b-32k/eval_v2_s4.yaml exp/qwen8b-32k/eval_v2_s5_k24.yaml exp/qwen8b-32k/eval_v2_s5_k48.yaml
-```
-
-同一 8 卡作业中，以下三项分别使用可见 GPU 1、2、3。先用 `nvidia-smi` 确认三张卡空闲；每项独占一张。若平台每个作业只暴露一张卡，则使用该作业的逻辑 GPU 0。
-
-K=12 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/eval_v2_s4.yaml
-```
-
-K=24 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/eval_v2_s5_k24.yaml
-```
-
-K=48 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/eval_v2_s5_k48.yaml
-```
-
-三个 K 共用一次 probe
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/eval_v2_s4.yaml
-```
-
-eval_full_word_first：128K、1M，每任务 50 条。已有同口径基线可跳过基线行。
+以下三条用于补齐旧缓存、S1 和 S2 的子集参考。它们默认跑 128K、1M，每任务最多 50 条。
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_full_word_first_subset.yaml
 ```
 
-eval_v2_s1
+S1，K=12、B′=633
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_v2_s1_subset.yaml
 ```
 
-eval_v2_s2
+S2，K=12、B′=695，启用共享层
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_v2_s2_subset.yaml
 ```
 
-eval_v2_s3
-
-```bash
-bash eval.sh exp/qwen8b-32k/eval_v2_s3_subset.yaml
-```
-
-eval_v2_s4
-
-```bash
-bash eval.sh exp/qwen8b-32k/eval_v2_s4_subset.yaml
-```
-
-eval_v2_s5_k24
+S5 的 128K 和 1M 子集，K=24、B′=347
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_v2_s5_k24_subset.yaml
 ```
 
-eval_v2_s5_k48
+S5 的 128K 和 1M 子集，K=48、B′=173
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_v2_s5_k48_subset.yaml
 ```
 
-比较各套件结果，下面三个分支只执行胜出的一个。每个分支按 Phase 1 完整评测、Phase 2 CPT、Phase 2b 重校准、Phase 3 同样本对照排序。
+子集含 RULER、BABILong、Books PPL、NIAH turns 和 LongBench v2，每任务最多 50 条。8B smoke 记录一个完整优化器步的 CUDA 峰值，主机内存峰值从 ModelArts 资源监控读取。
 
-## 胜出 K=12、B′=660
+### 8B 旧 Gamma 权重的实体 int8
+
+选对应 K 运行 32K–1M 六档。每档含总 PPL 和 Books PPL。与外部 baseline 对齐时，使用新结果中的 `cache_budget.persistent_cache_bytes`。
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_v2_current_int8_k12.yaml
+```
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_v2_current_int8_k24.yaml
+```
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_v2_current_int8_k48.yaml
+```
+
+## 胜出 K=12、B′=695
 
 胜出配置完整评测
 
 ```bash
-bash eval.sh exp/qwen8b-32k/eval_v2_s4_full.yaml
-```
-
-8B Base 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/arc_v2_256k.yaml
-```
-
-8B Base 生成组配额
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/arc_v2_256k.yaml
+bash eval.sh exp/qwen8b-32k/eval_v2_s2_full.yaml
 ```
 
 导出正式评测书名
@@ -212,22 +160,10 @@ python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_256k.yaml
 bash majob.sh exp/qwen8b-32k/arc_v2_256k.yaml
 ```
 
-最终权重重拟合 λ
+正式 CPT 权重实体 int8 全量评测，含 512K 和 1M
 
 ```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/eval_v2_final.yaml
-```
-
-最终权重重做 probe
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/eval_v2_final.yaml
-```
-
-正式全套评测，含 512K 和 1M
-
-```bash
-bash eval.sh exp/qwen8b-32k/eval_v2_final.yaml
+bash eval.sh exp/qwen8b-32k/eval_v2_final_int8_k12.yaml
 ```
 
 Phase 3 模拟 int8，128K 和 1M，侧流开启
@@ -242,24 +178,12 @@ Phase 3 真实 int8，使用相同权重与任务
 bash eval.sh exp/qwen8b-32k/eval_v2_final_int8_k12_paired.yaml
 ```
 
-## 胜出 K=24、B′=329
+## 胜出 K=24、B′=347
 
 胜出配置完整评测
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_v2_s5_k24_full.yaml
-```
-
-8B Base 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/arc_v2_256k_k24.yaml
-```
-
-8B Base 生成组配额
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/arc_v2_256k_k24.yaml
 ```
 
 导出正式评测书名
@@ -304,22 +228,10 @@ python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_256k_k24.yaml
 bash majob.sh exp/qwen8b-32k/arc_v2_256k_k24.yaml
 ```
 
-最终权重重拟合 λ
+正式 CPT 权重实体 int8 全量评测，含 512K 和 1M
 
 ```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/eval_v2_final_k24.yaml
-```
-
-最终权重重做 probe
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/eval_v2_final_k24.yaml
-```
-
-正式全套评测，含 512K 和 1M
-
-```bash
-bash eval.sh exp/qwen8b-32k/eval_v2_final_k24.yaml
+bash eval.sh exp/qwen8b-32k/eval_v2_final_int8_k24.yaml
 ```
 
 Phase 3 模拟 int8，128K 和 1M，侧流开启
@@ -334,24 +246,12 @@ Phase 3 真实 int8，使用相同权重与任务
 bash eval.sh exp/qwen8b-32k/eval_v2_final_int8_k24_paired.yaml
 ```
 
-## 胜出 K=48、B′=164
+## 胜出 K=48、B′=173
 
 胜出配置完整评测
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_v2_s5_k48_full.yaml
-```
-
-8B Base 拟合 λ
-
-```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/arc_v2_256k_k48.yaml
-```
-
-8B Base 生成组配额
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/arc_v2_256k_k48.yaml
 ```
 
 导出正式评测书名
@@ -396,22 +296,10 @@ python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_256k_k48.yaml
 bash majob.sh exp/qwen8b-32k/arc_v2_256k_k48.yaml
 ```
 
-最终权重重拟合 λ
+正式 CPT 权重实体 int8 全量评测，含 512K 和 1M
 
 ```bash
-python logkv_v2_calibrate.py lambda exp/qwen8b-32k/eval_v2_final_k48.yaml
-```
-
-最终权重重做 probe
-
-```bash
-python logkv_v2_calibrate.py probe exp/qwen8b-32k/eval_v2_final_k48.yaml
-```
-
-正式全套评测，含 512K 和 1M
-
-```bash
-bash eval.sh exp/qwen8b-32k/eval_v2_final_k48.yaml
+bash eval.sh exp/qwen8b-32k/eval_v2_final_int8_k48.yaml
 ```
 
 Phase 3 模拟 int8，128K 和 1M，侧流开启
@@ -428,8 +316,10 @@ bash eval.sh exp/qwen8b-32k/eval_v2_final_int8_k48_paired.yaml
 
 ## Dense 参考
 
-按显存可容纳的 128K 补原 Gamma 权重的 dense 参考行。
+先补原 Gamma 权重在 128K 的 Full KV 参考。所有对照使用相同的 fp64 RoPE 角度表和逐长度 YaRN。
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_full_cpt_dense_subset.yaml
 ```
+
+结果表的四行分别是 Dense CPT、旧 Gamma 权重与旧缓存、旧 Gamma 权重与新缓存、新 CPT 权重与新缓存。未实测的 Dense 长度留空。模拟与真实 int8 的配对结果另记录 `cache_budget`、CUDA 峰值、首 token 延迟和每 token 解码毫秒数。字段口径见 [评测指标](evaluation-metrics.md)。

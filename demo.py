@@ -393,9 +393,9 @@ def surprisal_settings(cfg):
                 "synthetic_facts", "synthetic_questions", "synthetic_kinds", "data_shuffle_seed"):
         if key in cfg:
             selected[key] = cfg[key]
-    for key in ("log_kv_kvar_lambda_path", "log_kv_group_budgets_path"):
-        if selected.get(key):
-            selected[key] = hashlib.sha256(Path(selected[key]).read_bytes()).hexdigest()
+    key = "log_kv_group_budgets_path"
+    if selected.get(key):
+        selected[key] = hashlib.sha256(Path(selected[key]).read_bytes()).hexdigest()
     return selected
 
 
@@ -652,8 +652,6 @@ def main(
     log_kv_sink_tokens: int = 0,
     log_kv_shared_tier: bool = False,
     log_kv_private_cap: int = 64,
-    log_kv_kvar_bands: int = 0,
-    log_kv_kvar_lambda_path: str | None = None,
     log_kv_group_budgets_path: str | None = None,
     # Gamma cues (on by default): exact-pool selection also values spans that repeat
     # rare tokens of the stream's opening region (up to this many tokens, cut at its
@@ -785,8 +783,6 @@ def main(
     log_kv_sink_tokens = int(_o("log_kv_sink_tokens", log_kv_sink_tokens))
     log_kv_shared_tier = bool(_o("log_kv_shared_tier", log_kv_shared_tier))
     log_kv_private_cap = int(_o("log_kv_private_cap", log_kv_private_cap))
-    log_kv_kvar_bands = int(_o("log_kv_kvar_bands", log_kv_kvar_bands))
-    log_kv_kvar_lambda_path = _o("log_kv_kvar_lambda_path", log_kv_kvar_lambda_path)
     log_kv_group_budgets_path = _o("log_kv_group_budgets_path", log_kv_group_budgets_path)
     log_kv_gamma_cue_tokens = int(_o("log_kv_gamma_cue_tokens", log_kv_gamma_cue_tokens))
     log_kv_gamma_literals = bool(_o("log_kv_gamma_literals", log_kv_gamma_literals))
@@ -1088,8 +1084,6 @@ def main(
             log_kv_sink_tokens=log_kv_sink_tokens,
             log_kv_shared_tier=log_kv_shared_tier,
             log_kv_private_cap=log_kv_private_cap,
-            log_kv_kvar_bands=log_kv_kvar_bands,
-            log_kv_kvar_lambda_path=log_kv_kvar_lambda_path,
             log_kv_group_budgets_path=log_kv_group_budgets_path,
             log_kv_gamma_surprisal=log_kv_gamma_surprisal,
             log_kv_gamma_cue_tokens=log_kv_gamma_cue_tokens,
@@ -1300,8 +1294,6 @@ def main(
             sink_tokens=log_kv_sink_tokens,
             shared_tier=log_kv_shared_tier,
             private_cap=log_kv_private_cap,
-            kvar_bands=log_kv_kvar_bands,
-            kvar_lambda_path=log_kv_kvar_lambda_path,
             group_budgets_path=log_kv_group_budgets_path,
             gamma_cue_tokens=log_kv_gamma_cue_tokens,
             gamma_literals=log_kv_gamma_literals,

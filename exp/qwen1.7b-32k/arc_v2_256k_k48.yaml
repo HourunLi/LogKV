@@ -1,10 +1,8 @@
 config: arc_v2_256k.yaml
-expid: qwen1.7b-256k-v2-k48
-save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen1.7b-256k-v2-k48
-merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen1.7b-256k-v2-k48
-tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen1.7b-256k-v2-k48
+expid: qwen1.7b-256k-v2-k48-s2
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen1.7b-256k-v2-k48-s2
+merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen1.7b-256k-v2-k48-s2
+tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen1.7b-256k-v2-k48-s2
 log_kv_cluster_k_max: 48
-log_kv_B_prime: 164
-log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/base_k48_surprisal
-log_kv_kvar_lambda_path: calibration/v2/base/k48/lambda.json
-log_kv_group_budgets_path: calibration/v2/base/k48/group_budgets.json
+log_kv_B_prime: 173
+log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/base_k48_surprisal_s2

@@ -1,6 +1,6 @@
 config: arc_v2_256k_k48.yaml
-expid: qwen1.7b-256k-v2-k48-smoke
-save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen1.7b-256k-v2-k48-smoke
+expid: qwen1.7b-256k-v2-k48-smoke-s2
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen1.7b-256k-v2-k48-smoke-s2
 auto_resume: false
 save_ckpt: false
 enable_tensorboard: false

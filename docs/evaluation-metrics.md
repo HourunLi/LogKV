@@ -4,41 +4,27 @@
 通用 `litgpt evaluate`、`LLM.benchmark()` 和历史导出文件不自动采用这里的口径。
 本页定义指标，不记录未经核验的质量、速度或显存结论。
 
-## KV 槽位压缩率
+## 常驻 KV 字节压缩率
 
-`eval.sh` 默认同时报告有效 KV 槽位压缩，无需重新训练或增加开关。先用 4 条 32K 样本检查输出：
+每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，
+含预分配槽位、近期窗口、量化 scale 和路由元数据，按底层 storage 去重。分母 (D) 是同一模型、
+batch 和激活精度下，无滑窗 Full KV 在同一评测窗口需要的 K、V 字节数。长文本评测的窗口为标称长度
+加 1024 个位置。权重、共享 RoPE 表和临时工作区单独计量。
 
-```bash
-DIAG_ARGS='--limit 4 --metadata {"pretrained":"/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-1.7B-Base/","max_seq_lengths":[32768]}' \
-  bash eval.sh exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml niah_single_2 none
-```
+终端打印每设备的三个比例，结果 JSON 的 `cache_budget` 保存比例和计算依据。
 
-每次模型调用结束、重置缓存之前统计。令 `S` 为全部层、batch、KV groups 的有效存储条目总数，
-包含层级缓存、recent（含注意力层暂存、待提交的尾 token）和 Alpha 精确池（未闭合片段已在池内），排除无效 padding。
-`D` 是相同层数、batch、KV groups 下，已进入模型的真实 token 数对应的 dense 槽位总数：
-
-| 输出字段 | 定义 | 含义 |
-|---|---|---|
-| `kv_retention_ratio` | `S / D` | 保留比例，越低越省 |
-| `kv_saving_ratio` | `1 - S / D` | 节省比例，越高越省 |
-| `kv_compression_factor` | `D / S` | 压缩倍数，例如保留 25% 即 4 倍 |
-
-控制台打印全部 rank 的汇总；结果 JSON 的 `kv_compression` 保存汇总、按调用类型分组及逐次明细，
-同目录的 `*.kv_compression.csv` 保存明细。汇总使用 `ΣS / ΣD`，不直接平均各样本比例；选择题每个
-选项、rolling PPL 每个窗口各算一次模型调用。生成任务的分母为截断后的 prompt 加已回填的生成
-token 数，**不包含最后一个尚未写入 KV 的输出 token**。这是请求结束时的快照，不是 prefill
-结束值或生成期间的平均值；短输入可能尚未发生压缩，需结合明细中的 `processed_tokens` 解读。
-
-此处统计存储条目，`multi` 的虚拟 attention 锚点不重复计数。槽位比例不是显存比例：预分配空位、
-元数据、额外 K 副本、打包工作区及临时峰值不在该指标内；v2 的字节口径见下表。
-
-| `cache_budget` 字段 | 字节口径 |
+| `cache_budget` 字段 | 定义 |
 |---|---|
+| `kv_byte_retention_ratio` | `C / D`，保留比例 |
+| `kv_byte_saving_ratio` | `1 - C / D`，节省比例，缓存大于 Full KV 时为负 |
+| `kv_byte_compression_factor` | `D / C`，压缩倍数 |
+| `persistent_cache_bytes` | `C`，实际注册缓存字节 |
+| `dense_persistent_cache_bytes` | `D`，同窗口 Full KV 字节 |
+| `dense_reference_window_tokens` | Full KV 参考窗口的 token 数 |
 | `classic_reference_bytes_per_layer` | 旧阶梯折算的逐层参考额度，包含旧 pack 折算额 |
-| `group_metadata_reserve_bytes_per_layer` | 分组精确池相对共享位置和有效位增加的逐层额度 |
-| `expanded_budget_per_layer` | 上述两项之和，三组候选使用同一逐长度上限 |
-| `simulated_persistent_bytes_per_layer` | 各层阶梯与精确池按目标 int8 布局计算的逻辑字节，排除新 pack 工作区和分组池 padding |
-| `persistent_cache_bytes` | 所有层已注册 cache buffer 的实际存储字节，同一 storage 去重，排除 RoPE 表 |
+| `group_metadata_reserve_bytes_per_layer` | 历史分组精确池的额外额度，当前统一位置池为 0 |
+| `expanded_budget_per_layer` | 上述两项之和，当前三组候选使用同一逐长度上限 |
+| `simulated_persistent_bytes_per_layer` | 阶梯与精确池按目标 int8 布局计算的逻辑字节 |
 
 ## 训练与推理速度
 
@@ -86,7 +72,7 @@ rank 的耗时，平均每卡值再除以卡数。计时同步 GPU，包含取�
 会话，`turn_index` 从 1 开始，`context_len` 是截断后的共享上下文长度。每轮
 `prompt_len` 只计本轮实际送入模型的前缀：首轮为共享上下文加问题，后续轮为上一答案
 尚未前向的末 token 加当前问题，按长度分桶也使用此长度。每轮首 token 计入 prefill，
-其余生成 token 计入 decode；文本解码与轮间统计不计时。压缩率仍在会话结束时记录一次。
+其余生成 token 计入 decode；文本解码与轮间统计不计时。
 
 默认保留首次调用/首步，因此初始化、编译预热可能抬高首条耗时；对比稳定速度时可从
 明细选取相同长度、预热后的记录。边界同步和跨卡统计有少量开销，不逐 decode token
@@ -119,8 +105,7 @@ HotpotQA 为 `extended-qa-fit-v1`）和
 | 产物 | 内容与限制 |
 |---|---|
 | `save_path/training_metrics.jsonl` | rank 0 追加写入；记录 step、启动起点、时间、world size、阶段计时与吞吐。`train/run_time_s` 是有效 step 耗时之和，不含启动、步间日志或保存耗时 |
-| 评测结果 JSON | `cache_budget`、`kv_compression`、`inference_metrics` 与任务结果；速度明细分为 `generate_until` 和 `loglikelihood`，后者还包含 rolling PPL 调用 |
-| `*.kv_compression.csv` | 请求结束时的槽位压缩快照明细 |
+| 评测结果 JSON | `cache_budget`、`inference_metrics` 与任务结果；速度明细分为 `generate_until` 和 `loglikelihood`，后者还包含 rolling PPL 调用 |
 | `*.inference_metrics.xlsx` | `speed_summary`；有相应请求时另写 `generate_until`、`gen_by_bucket`、`loglikelihood` |
 
 XLSX 导出依赖 pandas 和可用的 Excel writer；导出失败会告警，不能假定每次都有该文件。
@@ -131,18 +116,17 @@ XLSX 导出依赖 pandas 和可用的 Excel writer；导出失败会告警，不
 训练日志中的 token 计数是输入张量元素数，不是单独统计的非 padding 或有效 loss token；
 `samples` 是各 micro-batch 样本数之和。选择题多个选项和 PPL 多个窗口不能视为独立文档数。
 
-## 三种内存口径
+## 常驻缓存与运行峰值
 
-1. **有效槽位**：只反映保留多少条目，不包含预分配空位、元数据、K 副本或工作区。
-2. **持久分配字节**：`cache_budget` 统计注册缓存 buffer；SWA 的 `swa_window_size=0`
-   按此对齐。详见 [SWA 对照](swa-niah-comparison.md)。
-3. **运行峰值**：CUDA allocator peak 包含驻留权重、缓存与调用中的临时张量，
-   但不是整个设备的总占用。Alpha 内部预算另计最大可复用 pack 容量，见
-   [精确池预算](alpha-logkv.md#同预算与复杂度)。
+`cache_budget` 的常驻字节用于同预算 baseline。SWA 的 `swa_window_size=0` 按此对齐。
+[同预算 SWA 配置](swa-niah-comparison.md)
 
-因此 `kv_saving_ratio=75%` 不能写成“节省 75% 显存”；固定比特数的 KV 量化也不能仅用槽位数比较。
+CUDA allocator 峰值还包含评测时驻留的权重与临时张量。Alpha 内部预算另计最大可复用的 pack
+容量。[精确池预算](alpha-logkv.md#同预算与复杂度)
 
 ## 新旧结果的区别
+
+历史结果中的 `kv_compression` 和 `*.kv_compression.csv` 采用请求结束时的有效槽位口径。
 
 旧版本 `decode_ms_per_token` 曾把 prefill 算入总生成耗时；当前定义已改为
 `1000 × decode_time_s / decode_tokens`，其中 `decode_tokens=generated_tokens−1`。
@@ -163,7 +147,7 @@ XLSX 导出依赖 pandas 和可用的 Excel writer；导出失败会告警，不
 
 ## 实现依据与小检查
 
-- [评测入口](../eval.py)：`cache_compression_snapshot`、`summarize_inference_metrics`、结果汇集与导出。
+- [评测入口](../eval.py)：`_report_cache_budget`、`summarize_inference_metrics`、结果汇集与导出。
 - [生成计时](../litgpt/generate/base.py)：`generate_fn` 的首 token 和后续 token 时间。
 - [训练入口](../demo.py)：`_training_speed_metrics` 与 optimizer step 边界。
 - [多针 NIAH 任务](../eval_tasks/niah_multi/niah_multi.py)：生成预留、长度跳过与草堆不足告警；

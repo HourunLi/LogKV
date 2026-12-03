@@ -185,14 +185,15 @@ def test_launchers_stop_on_missing_heads_and_name_the_yaml_that_trains_them(tmp_
     assert _heads_check(run, script).stdout.strip().endswith("ok")
 
 
-@pytest.mark.parametrize("k,width", [(12, 660), (24, 329), (48, 164)])
-def test_8b_v2_launchers_forward_selected_calibration(k, width):
+@pytest.mark.parametrize("k,width", [(12, 695), (24, 347), (48, 173)])
+def test_8b_v2_launchers_forward_shared_pool_and_budget(k, width):
     suffix = "" if k == 12 else f"_k{k}"
     folder = Path(__file__).resolve().parents[1] / "exp/qwen8b-32k"
-    for script, name, stage in (("majob.sh", f"arc_v2_256k{suffix}", "base"),
-                                ("eval.sh", f"eval_v2_final_int8_k{k}", "final")):
+    for script, name, mode in (("majob.sh", f"arc_v2_256k{suffix}", "direct"),
+                               ("eval.sh", f"eval_v2_current_int8_k{k}", "direct_int8"),
+                               ("eval.sh", f"eval_v2_final_int8_k{k}", "direct_int8")):
         args = _eval_arguments(folder / f"{name}.yaml", script)
         for key, value in (("log_kv_cluster_k_max", str(k)), ("log_kv_B_prime", str(width)),
-                           ("log_kv_kvar_lambda_path", f"calibration/v2/8b/{stage}/k{k}/lambda.json"),
-                           ("log_kv_group_budgets_path", f"calibration/v2/8b/{stage}/k{k}/group_budgets.json")):
+                           ("log_kv_budget_mode", mode)):
             assert args[args.index("--" + key) + 1] == value
+        assert "--log_kv_group_budgets_path" not in args

@@ -202,7 +202,7 @@ essay 草堆总量有限，1M 时可能不足，此时会告警，该长度的�
 
 ## 评测输出与性能口径
 
-`eval.sh` 自动报告 KV 有效槽位压缩率和推理时延；训练自动写入
+`eval.sh` 自动报告常驻 KV 字节压缩率和推理时延；训练自动写入
 `save_path/training_metrics.jsonl`。输出文件、计算公式、计时边界以及新旧指标差异统一见
 [评测指标与性能口径](docs/evaluation-metrics.md)。
 

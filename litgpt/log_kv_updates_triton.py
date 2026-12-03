@@ -164,7 +164,7 @@ def stage(out, fields, k, v, positions, tokens, order, *, start=0, ladder_rows=N
 @triton.jit(do_not_specialize=["N"])
 def _clear(F, IMP, ROWS, N, W: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr, BT: tl.constexpr,
            BD: tl.constexpr):
-    """Zero W consecutive slots from each ROWS start in the 8 first-order fields and importance."""
+    """Zero W consecutive slots from each ROWS start, including importance when present."""
     r = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
     live = r < N * W
     row = tl.load(ROWS + r // W, live, 0).to(tl.int64) + r % W
@@ -173,7 +173,8 @@ def _clear(F, IMP, ROWS, N, W: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
         dim = DK if f == 0 else DV if f == 1 else 1
         mask = live[:, None] & (d < dim)[None, :]
         tl.store(F[f] + row[:, None] * dim + d[None, :], tl.zeros([BT, BD], F[f].dtype.element_ty), mask)
-    tl.store(IMP + row, tl.zeros([BT], IMP.dtype.element_ty), live)
+    if IMP is not None:
+        tl.store(IMP + row, tl.zeros([BT], IMP.dtype.element_ty), live)
 
 
 def clear(fields, importance, starts, width):
@@ -189,7 +190,8 @@ def clear(fields, importance, starts, width):
 
 @triton.jit(do_not_specialize=["NS", "NP", "NV", "NG"])
 def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, CUT_STATS, NS, NP, NV, NG,
-                DK: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr, REPLAY: tl.constexpr, BANDS: tl.constexpr = 0, MASS_LIMIT: tl.constexpr = 0, COUNT_CUTS: tl.constexpr = False):
+                DK: tl.constexpr, DV: tl.constexpr, BD: tl.constexpr, REPLAY: tl.constexpr,
+                MASS_LIMIT: tl.constexpr = 0, COUNT_CUTS: tl.constexpr = False):
     group = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, BD).to(tl.int64)
     zero = tl.arange(0, 1).to(tl.int64)
@@ -255,14 +257,6 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, CUT_STATS, NS, NP, NV, NG
             tl.store(O[0] + (dest + side) * DK + d, ko, write & (d < DK))
             tl.store(O[1] + (dest + side) * DV + d, vo, write & (d < DV))
             tl.store(O[2] + dest + side, mass, write)
-            if BANDS:
-                bands = tl.arange(0, 8)
-                child = _read(F[8], S[8], SI, GI, index, NS, bands, valid, 8).to(tl.float32)
-                delta = tl.reshape((k - ko[None, :]) * (k - ko[None, :]), (4, 8, 16))
-                part = child + ww[:, None] * tl.sum(delta, 2)
-                member = left if side == 0 else right
-                m2 = tl.sum(tl.where(member[:, None], part, 0.0), 0)
-                tl.store(O[8] + (dest + side) * 8 + bands, m2, write)
         # Read each metadata field once and reduce both output segments from
         # registers; preserve the same four-row reduction order as K/V.
         for f in tl.static_range(3, 8):
@@ -307,15 +301,14 @@ def shared_beta(block, cuts, mass_limit, cut_stats=None, lengths=None):
         cuts = torch.empty(len(layout), device=indices.device, dtype=torch.uint8)
     elif cuts.shape != (len(layout),) or cuts.dtype != torch.uint8 or cuts.device != indices.device:
         raise ValueError("recorded Beta cuts do not match the compaction layout")
-    columns = (*_FIELDS, 13) if len(block) == 14 else _FIELDS
-    inputs = tuple(block[i].contiguous() for i in columns)
+    inputs = tuple(block[i].contiguous() for i in _FIELDS)
     out = tuple(x.new_empty((n // 2, *x.shape[1:]), dtype=torch.float32 if i < 2 else x.dtype)
                 for i, x in enumerate(inputs))
     _beta_merge[(len(layout),)](inputs, inputs, out, indices, indices, indices, indices, layout, cuts, cuts if cut_stats is None else cut_stats,
                                  n, n // 2, 0, len(layout), dk, dv, triton.next_power_of_2(max(dk, dv)),
-                                 replay, len(block) == 14, mass_limit, cut_stats is not None, num_warps=4, enable_fp_fusion=False)
+                                 replay, mass_limit, cut_stats is not None, num_warps=4, enable_fp_fusion=False)
     result = [None] * len(block)
-    for i, tensor in zip(columns, out):
+    for i, tensor in zip(_FIELDS, out):
         result[i] = tensor
     return tuple(result), cuts
 
@@ -617,7 +610,7 @@ def _store_group32(C, S, row, d, value, D: tl.constexpr):
 @triton.jit
 def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
-                 BD: tl.constexpr, BANDS: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr):
+                 BD: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr):
     program = tl.program_id(0)
     lane = tl.load(GROUP + program).to(tl.int64)
     BASE = lane * K * L * B
@@ -689,11 +682,6 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                 if INT8:
                     x *= tl.load(SCALES[f] + a * (dim // 32) + d // 32).to(tl.float32)
                     y *= tl.load(SCALES[f] + z * (dim // 32) + d // 32).to(tl.float32)
-                if BANDS and f == 0:
-                    band = tl.arange(0, 8)
-                    ss = tl.sum(tl.reshape((x-y)*(x-y), (8, 16)), 1)
-                    m2 = tl.load(F[8] + a * 8 + band).to(tl.float32) + tl.load(F[8] + z * 8 + band).to(tl.float32)
-                    tl.store(F[8] + a * 8 + band, m2 + ss * tl.div_rn(wa * wz, tl.maximum(total, 1.0)))
                 combined = alpha*x + (1.-alpha)*y
                 if INT8:
                     _store_group32(F[f], SCALES[f], a, d, combined, BD)
@@ -721,9 +709,6 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                 _store_group32(F[f], SCALES[f], z, d, val, BD)
             else:
                 tl.store(F[f] + z * dim + d, val, d < dim)
-        if BANDS:
-            band = tl.arange(0, 8)
-            tl.store(F[8] + z * 8 + band, tl.load(S[8] + step * 8 + band))
         tag = tl.where(slot == dest, cluster.to(tl.int32), tag)
         age = tl.where(slot == dest, new_age, age)
         w = tl.where(slot == dest, tl.load(S[2] + step), w)
@@ -735,8 +720,7 @@ def shared_tier_batch(cache, jobs):
     """One program per (batch, KV group); stable order preserves the serial insertion plan."""
     from litgpt.log_kv_cache import _upload
     fields = cache._semantic_flat_level_fields()
-    columns = (*_FIELDS, 13) if cache.kvar_bands else _FIELDS
-    payload = tuple(torch.cat([block[i] for _, _, block, _, _ in jobs]).contiguous() for i in columns)
+    payload = tuple(torch.cat([block[i] for _, _, block, _, _ in jobs]).contiguous() for i in _FIELDS)
     sizes = [len(block[0]) for _, _, block, _, _ in jobs]
     replay = jobs[0][-1]
     parts = [steps for _, _, _, steps, _ in jobs]
@@ -756,10 +740,10 @@ def shared_tier_batch(cache, jobs):
         raise ValueError("shared tier sort key exceeds its cluster, position or slot field")
     scales = (cache.level_k_scale, cache.level_v_scale) if cache.real_int8 else (fields[2], fields[2])
     dirty = cache.sim_round_ladder
-    _shared_tier[(len(unique),)](tuple(fields[i] for i in columns), payload, scales, dirty if dirty is not None else fields[2], cache.tier_cluster, steps,
+    _shared_tier[(len(unique),)](tuple(fields[i] for i in _FIELDS), payload, scales, dirty if dirty is not None else fields[2], cache.tier_cluster, steps,
                                  group, offsets, order, clusters, cache.K_max, cache.B, cache.L_alloc, cap,
                                  triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
-                                 triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), cache.kvar_bands, replay, cache.real_int8, dirty is not None,
+                                 triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
                                  num_warps=8, enable_fp_fusion=False)
     if not replay:
         for dest, source in zip(parts, steps.split(sizes)):

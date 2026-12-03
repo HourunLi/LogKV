@@ -1,5 +1,4 @@
-config: eval_v2_s4.yaml
-eval_tag: v2_s5_k24
+config: eval_v2_s2.yaml
+eval_tag: v2_s5_k24_s2
 log_kv_cluster_k_max: 24
-log_kv_B_prime: 329
-log_kv_kvar_lambda_path: calibration/v2/current/lambda_k24.json
+log_kv_B_prime: 347

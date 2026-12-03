@@ -1,13 +1,11 @@
 config: arc_gamma_k12_b128_p1024_2k.yaml
-expid: qwen8b-256k-v2-k12
-save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-v2-k12
-merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen8b-256k-v2-k12
-tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen8b-256k-v2-k12
+expid: qwen8b-256k-v2-k12-s2
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-v2-k12-s2
+merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen8b-256k-v2-k12-s2
+tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen8b-256k-v2-k12-s2
 log_kv_cluster_k_max: 12
-log_kv_B_prime: 660
-log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_base_k12_surprisal
-log_kv_kvar_lambda_path: calibration/v2/8b/base/k12/lambda.json
-log_kv_group_budgets_path: calibration/v2/8b/base/k12/group_budgets.json
+log_kv_B_prime: 695
+log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_base_k12_surprisal_s2
 data_dir: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_filtered
 context_length: 262144
 rope_adjustments: {factor: 8, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
@@ -30,10 +28,9 @@ log_kv_storage_bits: 8
 log_kv_sink_tokens: 4
 log_kv_shared_tier: true
 log_kv_private_cap: 64
-log_kv_kvar_bands: 8
 log_kv_gamma_cue_tokens: 0
 log_kv_gamma_query_cue: false
-# Final evaluation uses the recalibrated eval_v2_final YAML.
+# Evaluate the saved checkpoint with the eval_v2_final YAML.
 eval_lengths: []
 benchmark: none
 niah_benchmark: none

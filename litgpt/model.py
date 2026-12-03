@@ -215,9 +215,9 @@ class GPT(nn.Module):
         deferred = None
         if input_pos is not None and T > 4 and idx.is_cuda and not self.training and not torch.is_grad_enabled():
             first = self.transformer.h[0].attn
-            if isinstance(first.kv_cache, LogStructuredKVCache) and first.kv_cache.group_budgets and first.kv_cache._route_overlap:
+            if isinstance(first.kv_cache, LogStructuredKVCache) and first.kv_cache.shared_tier and first.kv_cache._route_overlap:
                 if all(isinstance(block.attn.kv_cache, LogStructuredKVCache)
-                       and block.attn.kv_cache.group_budgets and block.attn.kv_cache._route_overlap
+                       and block.attn.kv_cache.shared_tier and block.attn.kv_cache._route_overlap
                        and block.attn._log_kv_pending is None
                        and block.attn.kv_cache.token_count == first.kv_cache.token_count
                        and T <= min(block.attn.log_kv_prefill_block, block.attn.kv_cache.recent_size)
@@ -614,8 +614,6 @@ class GPT(nn.Module):
         sink_tokens: int = 0,
         shared_tier: bool = False,
         private_cap: int = 64,
-        kvar_bands: int = 0,
-        kvar_lambda_path: str | None = None,
         group_budgets_path: str | None = None,
         gamma_cue_tokens: int = 0,
         gamma_literals: bool = False,
@@ -728,8 +726,6 @@ class GPT(nn.Module):
                 sink_tokens=sink_tokens,
                 shared_tier=shared_tier,
                 private_cap=private_cap,
-                kvar_bands=kvar_bands,
-                kvar_lambda_path=kvar_lambda_path,
                 group_budgets_path=group_budgets_path,
                 gamma_cue_tokens=gamma_cue_tokens,
                 gamma_literals=gamma_literals,
@@ -824,8 +820,6 @@ class GPT(nn.Module):
         sink_tokens: int = 0,
         shared_tier: bool = False,
         private_cap: int = 64,
-        kvar_bands: int = 0,
-        kvar_lambda_path: str | None = None,
         group_budgets_path: str | None = None,
         gamma_cue_tokens: int = 0,
         gamma_literals: bool = False,
@@ -930,8 +924,6 @@ class GPT(nn.Module):
                 sink_tokens=sink_tokens,
                 shared_tier=shared_tier,
                 private_cap=private_cap,
-                kvar_bands=kvar_bands,
-                kvar_lambda_path=kvar_lambda_path,
                 group_budgets_path=group_budgets_path,
                 gamma_cue_tokens=gamma_cue_tokens,
                 gamma_literals=gamma_literals,
@@ -1813,8 +1805,6 @@ class CausalSelfAttention(nn.Module):
         sink_tokens: int = 0,
         shared_tier: bool = False,
         private_cap: int = 64,
-        kvar_bands: int = 0,
-        kvar_lambda_path: str | None = None,
         group_budgets_path: str | None = None,
         gamma_cue_tokens: int = 0,
         gamma_literals: bool = False,
@@ -1900,8 +1890,6 @@ class CausalSelfAttention(nn.Module):
             sink_tokens=sink_tokens,
             shared_tier=shared_tier,
             private_cap=private_cap,
-            kvar_bands=kvar_bands,
-            kvar_lambda_path=kvar_lambda_path,
             group_budgets_path=group_budgets_path,
             gamma_cue_tokens=gamma_cue_tokens,
             gamma_literals=gamma_literals,

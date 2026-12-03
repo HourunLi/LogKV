@@ -1,3 +1,3 @@
 config: eval_v2_s5_k48.yaml
-eval_tag: v2_current_int8_k48
+eval_tag: v2_current_int8_k48_s2
 log_kv_budget_mode: direct_int8

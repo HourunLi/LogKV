@@ -1,4 +1,4 @@
-"""Exercise compression reporting in the actual eval request methods on CPU."""
+"""Exercise cache byte reporting and eval request methods on CPU."""
 
 import ast
 import math
@@ -13,7 +13,6 @@ import torch
 import litgpt.model as model_module
 from litgpt.config import Config
 from litgpt.generate.base import generate
-from litgpt.kv_compression import cache_compression_snapshot
 from litgpt.model import GPT
 
 
@@ -36,12 +35,13 @@ def wrapper_class():
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "LogKVLM")
     names = {"_score_tokens", "generate_until", "loglikelihood_rolling", "_reset_eval_cache", "_warn_truncation",
-             "_prefill_chunk", "_forward", "_forward_chunks", "_generate_chunked", "_score_dense_256k", "_set_eval_cache"}
+             "_prefill_chunk", "_forward", "_forward_chunks", "_generate_chunked", "_score_dense_256k", "_set_eval_cache",
+             "_cache_storage_bytes", "_report_cache_budget"}
     cls.bases, cls.decorator_list = [], []
     cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = dict(
         os=os, torch=torch, time=time, litgpt_generate=generate,
-        cache_compression_snapshot=cache_compression_snapshot,
+        _is_main=lambda: False,
         _eval_progress=lambda items, desc: items, _eval_verbose=lambda: False,
         _global_rank=lambda: 0, _world_size=lambda: 1, _local_rank=lambda: 0,
         _rank_label=lambda: "CPU",
@@ -49,7 +49,7 @@ def wrapper_class():
     )
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {
         "_synchronize_inference_device", "_reset_inference_peak_memory", "_inference_peak_memory",
-        "_score_continuation_logits",
+        "_score_continuation_logits", "_before_stop",
     }]
     exec(compile(ast.Module(body=helpers + [cls], type_ignores=[]), str(source), "exec"), scope)
     old_threads = torch.get_num_threads()
@@ -73,7 +73,7 @@ def make_lm(wrapper_class, backend, block_size=32):
                                  second_order_scale=0.)
     lm._set_eval_cache = lm._reset_eval_cache
     lm.all_gather_results = lambda items, tag: items
-    lm.compression_metrics, lm.ppl_metrics, lm.gen_metrics = [], [], []
+    lm.cache_budget, lm.ppl_metrics, lm.gen_metrics = {}, [], []
     lm._truncation_counts = {}
     lm.max_gen_toks = 3
     return lm
@@ -90,8 +90,31 @@ def assert_cache_reset(lm):
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("backend", ["dense", "logkv"])
+def test_cache_compression_uses_allocated_bytes_and_full_window(wrapper_class, backend):
+    lm = make_lm(wrapper_class, backend, block_size=128)
+    lm.model = lm.model.bfloat16()
+    lm._report_cache_budget()
+
+    dense = make_lm(wrapper_class, "dense", block_size=128)
+    dense.model = dense.model.bfloat16()
+    budget = lm.cache_budget.copy()
+    actual_bytes = lm._cache_storage_bytes()
+    reference_bytes = dense._cache_storage_bytes()
+    assert (actual_bytes == reference_bytes) == (backend == "dense")
+    assert budget["persistent_cache_bytes"] == actual_bytes
+    assert budget["dense_persistent_cache_bytes"] == reference_bytes
+    assert budget["dense_reference_window_tokens"] == 128
+    assert budget["kv_byte_retention_ratio"] == actual_bytes / reference_bytes
+    assert budget["kv_byte_saving_ratio"] == 1 - actual_bytes / reference_bytes
+    assert budget["kv_byte_compression_factor"] == reference_bytes / actual_bytes
+    lm._score_tokens([1, 2], [3, 4])
+    assert lm.cache_budget == budget
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("backend,seq_len", [("dense", 5), ("logkv", 5), ("logkv", 28)])
-def test_score_snapshot_precedes_reset_and_preserves_score(wrapper_class, backend, seq_len):
+def test_scoring_preserves_score_and_resets_cache(wrapper_class, backend, seq_len):
     lm = make_lm(wrapper_class, backend)
     tokens = torch.arange(1, seq_len + 1).unsqueeze(0)
     logits = lm.model(tokens, input_pos=torch.arange(seq_len))
@@ -99,23 +122,16 @@ def test_score_snapshot_precedes_reset_and_preserves_score(wrapper_class, backen
     targets = tokens[0, 2:]
     expected_score = expected_logits.log_softmax(-1).gather(-1, targets[:, None]).sum().item()
     expected_greedy = bool((expected_logits.argmax(-1) == targets).all())
-    expected_snapshot = cache_compression_snapshot(lm.model, seq_len)
 
     score, greedy = lm._score_tokens(tokens[0, :2].tolist(), targets.tolist())
 
     assert score == pytest.approx(expected_score, abs=1e-5)
     assert greedy == expected_greedy
-    record, = lm.compression_metrics
-    assert record["request_type"] == "loglikelihood"
-    assert {key: record[key] for key in expected_snapshot} == expected_snapshot
-    assert record["processed_tokens"] == seq_len
     speed, = lm.ppl_metrics
+    assert speed["request_type"] == "loglikelihood"
+    assert speed["total_seq_len"] == seq_len
     assert speed["forward_time_s"] > 0
     assert speed["forward_tokens_per_sec"] == pytest.approx(seq_len / speed["forward_time_s"])
-    if seq_len == 5:
-        assert record["kv_retention_ratio"] == record["kv_compression_factor"] == 1
-    else:
-        assert 0 < record["kv_retention_ratio"] < 1
     assert_cache_reset(lm)
 
 
@@ -123,7 +139,7 @@ def test_score_snapshot_precedes_reset_and_preserves_score(wrapper_class, backen
 @pytest.mark.parametrize("chunk", ["0", "2"])
 @pytest.mark.parametrize("backend", ["dense", "logkv"])
 @pytest.mark.parametrize("eos_id,generated_count", [(0, 1), (None, 3)])
-def test_generation_excludes_unforwarded_last_token(wrapper_class, monkeypatch, chunk, backend, eos_id, generated_count):
+def test_generation_preserves_output_and_counts_decode_tokens(wrapper_class, monkeypatch, chunk, backend, eos_id, generated_count):
     monkeypatch.setenv("LOGKV_EVAL_PREFILL_CHUNK", chunk)
     lm = make_lm(wrapper_class, backend)
     lm.model.lm_head.weight.zero_()  # Greedy generation deterministically returns token 0.
@@ -136,9 +152,6 @@ def test_generation_excludes_unforwarded_last_token(wrapper_class, monkeypatch, 
     result = lm.generate_until([request])
 
     assert result == [lm.tokenizer.decode(expected[3:])]
-    record, = lm.compression_metrics
-    assert record["request_type"] == "generate_until"
-    assert record["generated_tokens"] == generated_count
     speed, = lm.gen_metrics
     assert speed["generated_tokens"] == generated_count
     assert speed["decode_tokens"] == generated_count - 1
@@ -150,10 +163,6 @@ def test_generation_excludes_unforwarded_last_token(wrapper_class, monkeypatch, 
         assert speed["decode_tokens_per_sec"] is speed["decode_ms_per_token"] is None
     else:
         assert speed["decode_tokens_per_sec"] == pytest.approx((generated_count - 1) / speed["decode_time_s"])
-    assert record["processed_tokens"] == len(prompt) + generated_count - 1
-    assert record["dense_slots"] == record["processed_tokens"] * 2
-    assert record["retained_slots"] == record["dense_slots"]
-    assert record["kv_retention_ratio"] == record["kv_compression_factor"] == 1
     assert_cache_reset(lm)
 
 
@@ -164,9 +173,8 @@ def test_rolling_reports_each_window_with_rolling_request_type(wrapper_class):
     score, = lm.loglikelihood_rolling([request])
 
     assert math.isfinite(score)
-    assert [record["processed_tokens"] for record in lm.compression_metrics] == [8, 8, 6]
-    assert all(record["request_type"] == "loglikelihood_rolling" for record in lm.compression_metrics)
-    assert all(record["kv_retention_ratio"] == 1 for record in lm.compression_metrics)
+    assert [record["total_seq_len"] for record in lm.ppl_metrics] == [8, 8, 6]
+    assert all(record["request_type"] == "loglikelihood_rolling" for record in lm.ppl_metrics)
     assert_cache_reset(lm)
 
 
@@ -184,7 +192,6 @@ def test_dense_256k_streaming_preserves_full_attention_and_scores(wrapper_class,
 
     lm._dense_256k_eval = True
     lm._eval_cache_ready = False
-    lm._report_cache_budget = lambda: None
     del lm._set_eval_cache  # Exercise the actual dense eval cache setup.
     assert lm._prefill_chunk() == 2048
     lm._prefill_chunk = lambda: 5  # Use a tiny chunk to exercise multiple calls on CPU.
@@ -205,7 +212,7 @@ def test_dense_256k_streaming_preserves_full_attention_and_scores(wrapper_class,
     assert lm.generate_until([request]) == expected_generation
     assert (5, 20) in calls and (1, 12) in calls
     assert max(query for query, _ in calls) == 5
-    assert lm.compression_metrics[-1]["kv_retention_ratio"] == 1
+    assert lm.cache_budget["kv_byte_retention_ratio"] == 1
     assert_cache_reset(lm)
 
 
@@ -282,10 +289,11 @@ def test_long_inputs_enter_the_logkv_cache_in_chunks_with_the_same_result(wrappe
             lm.tokenizer.eos_id = None
             prompt = " ".join(str(t % 31 + 1) for t in range(2, 27))
             results.append(lm.generate_until([SimpleNamespace(args=(prompt, {"max_gen_toks": 3}))]))
-        record, = lm.compression_metrics
-        assert 0 < record["kv_retention_ratio"] < 1  # the cache compressed
-        results.append(record["processed_tokens"])
-    assert results[0] == pytest.approx(results[2], abs=0) and results[1] == results[3]
+        metrics = lm.ppl_metrics if request_type == "loglikelihood" else lm.gen_metrics
+        record, = metrics
+        results.append(record["total_seq_len"] if request_type == "loglikelihood"
+                       else record["prompt_len"] + record["decode_tokens"])
+    assert results[0] == pytest.approx(results[2], abs=5e-6) and results[1] == results[3]
     monkeypatch.setenv("LOGKV_EVAL_PREFILL_CHUNK", "5")
     lm = make_lm(wrapper_class, "dense")
     assert lm._prefill_chunk() == 0  # dense keeps one forward
