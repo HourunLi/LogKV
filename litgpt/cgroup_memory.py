@@ -54,16 +54,20 @@ class ContainerMemory:
         self.scope, self.limit, (_, self.current, self.peak) = memory_scope()
         self.kernel_peak = (self.scope / self.peak).is_file()
         self.high = 0
+        self.run_high = 0
         self.done = Event()
         self.sample()
         print(f"Host memory cgroup={self.scope} limit_bytes={self.limit} "
-              f"peak_source={self.peak if self.kernel_peak else 'sampled (1s)'} peak_bytes={self.high}", flush=True)
+              f"peak_source={self.peak if self.kernel_peak else 'sampled (1s)'} peak_bytes={self.high} "
+              f"sampled_run_peak_bytes={self.run_high}", flush=True)
         self.worker = Thread(target=self.monitor, daemon=True)
         self.worker.start()
 
     def sample(self):
-        counter = self.peak if self.kernel_peak else self.current
-        self.high = max(self.high, int((self.scope / counter).read_text()))
+        current = int((self.scope / self.current).read_text())
+        self.run_high = max(self.run_high, current)
+        peak = int((self.scope / self.peak).read_text()) if self.kernel_peak else current
+        self.high = max(self.high, peak)
 
     def monitor(self):
         seconds = 0
@@ -71,7 +75,8 @@ class ContainerMemory:
             self.sample()
             seconds += 1
             if seconds % 30 == 0:
-                print(f"Host memory cgroup peak_bytes={self.high} limit_bytes={self.limit}", flush=True)
+                print(f"Host memory cgroup peak_bytes={self.high} limit_bytes={self.limit} "
+                      f"sampled_run_peak_bytes={self.run_high}", flush=True)
 
     def finish(self):
         self.done.set()
@@ -79,6 +84,7 @@ class ContainerMemory:
         self.sample()
         return {"train/container_memory_limit_bytes": self.limit,
                 "train/container_host_peak_bytes": self.high,
+                "train/container_host_sampled_run_peak_bytes": self.run_high,
                 "train/container_host_peak_source": self.peak if self.kernel_peak else "sampled_1s"}
 
 

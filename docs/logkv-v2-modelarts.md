@@ -142,12 +142,13 @@ python logkv_v2_data.py packing exp/qwen8b-32k/arc_v2_256k.yaml
 python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_smoke_mini.yaml
 ```
 
-K=12 单步 smoke 自动记录容器内存上限、容器主机内存峰值、各 rank 中最大的 CUDA allocated/reserved 峰值和最慢 rank 的完整一步耗时。结果写到训练日志和训练输出目录的 `training_metrics.jsonl`。主机端优先使用 cgroup 生命周期峰值，旧内核缺少峰值计数器时每秒采样。无可见上限时记录 null。
+K=12 mini smoke 将末 8 层的 checkpoint 输入保留在显存，前 28 层的输入和全部 replay 记录放在主机内存。256K BF16 下每张卡约多保留 16 GiB，8 卡合计约少占 128 GiB 主机内存。训练日志和 `training_metrics.jsonl` 记录本次主机内存采样峰值、各 rank 中最大的 CUDA allocated/reserved 峰值，以及完整一步耗时。见 [指标口径](evaluation-metrics.md)。
 
-如果首个优化器步中途退出，训练日志里的 `Host memory before torchrun` 和 `Host memory after torchrun failure` 会显示退出前后的容器内存计数。cgroup v2 的 `oom_kill` 增量表示该 cgroup 内有进程被内核的 OOM killer 杀掉。可在同一个容器里运行 `python -I litgpt/cgroup_memory.py` 查看当前计数。
+如果首个优化器步中途退出，训练日志里的 `Host memory before torchrun` 和 `Host memory after torchrun failure` 会显示退出前后的容器内存计数。cgroup v1 的 `memory.oom_control` 和 v2 的 `memory.events` 都可查看 `oom_kill` 计数。可在同一个容器里运行 `python -I litgpt/cgroup_memory.py` 查看当前计数。
 
 ```bash
-bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini.yaml
+GPUS_PER_NODE=8 LOGKV_REPLAY_VERIFY=0 LOGKV_REPLAY_MEMORY=0 \
+  bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini.yaml
 ```
 
 8 卡预计算 9600 个不同块，本地 /tmp 需有超过 5.04 GB 空间

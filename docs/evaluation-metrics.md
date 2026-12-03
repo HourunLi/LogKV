@@ -40,6 +40,10 @@ rank 的耗时，平均每卡值再除以卡数。计时同步 GPU，包含取�
 排除步间日志、checkpoint 和统计汇总；只计完成的 optimizer step。原有各阶段 host 计时
 仍只是 CPU 墙钟范围，详细 CUDA 阶段采样仍由 `log_kv_profile_steps` 控制。
 
+启用 `smoke_memory_log` 后，`train/container_host_sampled_run_peak_bytes` 是本次训练每秒读取的
+cgroup 主机内存最大值，采样从 Fabric 启动后覆盖到最后一步结束。`train/container_host_peak_bytes`
+优先记录内核的 cgroup 历史峰值，其中可能包含同一 Notebook 的之前运行。
+
 推理 JSON 的 `inference_metrics` 和 `*.inference_metrics.xlsx` 保存全部 rank 的明细与汇总：
 
 | 字段 | 口径 |

@@ -119,7 +119,7 @@ def _offload_checkpoint_inputs(fn, model_ref, offload_routes, *args, **kwargs):
         _offload_routes.reset(token)
 
 
-def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, offload_routes=None):
+def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, offload_routes=None, input_gpu_layers=0):
     """Attach to existing Fabric/PyTorch wrappers, preserving checkpoint options."""
     updates = []
     blocks = [module for module in model.modules() if isinstance(module, block_type)]
@@ -128,6 +128,10 @@ def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, o
                 and isinstance(module._checkpoint_wrapped_module, block_type)]
     if not blocks or len(wrappers) != len(blocks):
         raise RuntimeError("LogKV routing replay requires a checkpoint wrapper for every Block")
+    if type(input_gpu_layers) is not int or not 0 <= input_gpu_layers <= len(wrappers):
+        raise ValueError(f"checkpoint_input_gpu_layers must be an integer between 0 and {len(wrappers)}")
+    if input_gpu_layers and not offload_inputs:
+        raise ValueError("checkpoint_input_gpu_layers requires checkpoint_input_offload")
     for wrapper in wrappers:
         fn = wrapper.checkpoint_fn
         if not isinstance(fn, partial) or fn.func is not checkpoint or fn.keywords.get("use_reentrant") is not False:
@@ -139,9 +143,11 @@ def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, o
         updates.append((wrapper, partial(fn.func, *fn.args, **options)))
     if offload_routes is None:
         offload_routes = offload_inputs
-    model_ref = weakref.ref(model) if offload_inputs else None
-    for wrapper, fn in updates:
-        if offload_inputs or offload_routes:
+    offload_model_ref = weakref.ref(model) if offload_inputs else None
+    cpu_input_layers = len(wrappers) - input_gpu_layers
+    for index, (wrapper, fn) in enumerate(updates):
+        model_ref = offload_model_ref if index < cpu_input_layers else None
+        if model_ref is not None or offload_routes:
             fn = partial(_offload_checkpoint_inputs, fn, model_ref, offload_routes)
         wrapper.checkpoint_fn = fn
     return len(wrappers)

@@ -33,4 +33,5 @@ def test_container_memory(tmp_path, monkeypatch, capsys, version):
     (mount / usage).write_text("60")
     assert monitor.finish() == {"train/container_memory_limit_bytes": 100,
                                 "train/container_host_peak_bytes": 60 if v2 else 80,
+                                "train/container_host_sampled_run_peak_bytes": 60,
                                 "train/container_host_peak_source": "sampled_1s" if v2 else peak}
