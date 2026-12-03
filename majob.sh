@@ -558,8 +558,10 @@ else
     fi
 
     if [ "${SMOKE_MEMORY_LOG}" = true ]; then
+        # Load this before training so the failure report can run even if the checkout is unmounted.
+        SMOKE_MEMORY_REPORT=$(<litgpt/cgroup_memory.py)
         echo "Host memory before torchrun"
-        "${PYTHON_BIN}" -I litgpt/cgroup_memory.py
+        (cd / && "${PYTHON_BIN}" -I -c "${SMOKE_MEMORY_REPORT}")
     fi
 
     "${PYTHON_BIN}" -m torch.distributed.run \
@@ -574,7 +576,7 @@ else
     if [ $TRAIN_STATUS -ne 0 ]; then
         if [ "${SMOKE_MEMORY_LOG}" = true ]; then
             echo "Host memory after torchrun failure"
-            "${PYTHON_BIN}" -I litgpt/cgroup_memory.py
+            (cd / && "${PYTHON_BIN}" -I -c "${SMOKE_MEMORY_REPORT}")
         fi
         echo "❌ [Node ${NODE_RANK}] 训练失败 (Exit Code: ${TRAIN_STATUS})，停止流水线，不进入评测。"
         echo "   请查看上方训练进程的第一个 Traceback；不能把非零退出码默认当作 NCCL 正常退出。"

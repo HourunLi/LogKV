@@ -125,6 +125,7 @@ def test_majob_preserves_training_failure_before_output_check(tmp_path, status, 
     shell = f'TEST_TRAIN_STATUS={status}\nSMOKE_MEMORY_LOG={str(smoke_memory_log).lower()}\n' + '''
 CONFIG_FILE="config with spaces.yaml"
 SAVE_DIR=$1
+TEST_PYTHON=$2
 NODE_RANK=0
 NUM_NODES=1
 GPUS_PER_NODE=8
@@ -140,20 +141,31 @@ ensure_checkpoint_tokenizer() { return 0; }
 check_tensorboard() { return 0; }
 sleep() { :; }
 checked_python() {
+    if [ "$1" = -I ]; then
+        [ "$PWD" = / ] || return 99
+        "$TEST_PYTHON" "$@"
+        return
+    fi
     printf '<%s>\\n' "$@"
+    if [ "$TEST_TRAIN_STATUS" -ne 0 ]; then
+        mv litgpt "$SAVE_DIR/unavailable-litgpt"
+    fi
     return "$TEST_TRAIN_STATUS"
 }
 '''
+    checkout = tmp_path / 'checkout'
+    (checkout / 'litgpt').mkdir(parents=True)
+    (checkout / 'litgpt' / 'cgroup_memory.py').write_text('print("cgroup snapshot")')
     if artifact:
         (tmp_path / 'lit_model.pth').write_bytes(b'weights')
-    result = subprocess.run(['bash', '-c', shell + stage + '\necho ENTERED_EVAL', 'bash', str(tmp_path)],
-                            text=True, capture_output=True)
+    result = subprocess.run(['bash', '-c', shell + stage + '\necho ENTERED_EVAL', 'bash', str(tmp_path), sys.executable],
+                            cwd=checkout, text=True, capture_output=True)
     assert result.returncode == expected, result.stdout + result.stderr
     assert '<-m>\n<torch.distributed.run>' in result.stdout
     assert '<config with spaces.yaml>' in result.stdout
     assert ('Host memory before torchrun' in result.stdout) == smoke_memory_log
     assert ('Host memory after torchrun failure' in result.stdout) == (smoke_memory_log and status != 0)
-    assert result.stdout.count('<-I>\n<litgpt/cgroup_memory.py>') == (1 + bool(status) if smoke_memory_log else 0)
+    assert result.stdout.count('cgroup snapshot') == (1 + bool(status) if smoke_memory_log else 0)
     assert ('ENTERED_EVAL' in result.stdout) == (expected == 0)
     if status:
         assert '训练失败' in result.stdout and '训练进程返回成功' not in result.stdout

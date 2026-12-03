@@ -81,17 +81,24 @@ def checkpoint_record_routes(cache, signature, log):
     with logkv_timed("checkpoint_record"):
         if any(part is None for part in log):
             raise RuntimeError("LogKV checkpoint forward did not produce a complete routing record")
+        offload = _offload_routes.get() and len(log) == 5 and log[0].is_cuda
         if len(log) == 5 and os.environ.get("LOGKV_REPLAY_MEMORY") == "1" and int(os.environ.get("RANK", "0")) == 0:
             import psutil
 
             updates = log[4]
             sizes = [t.numel() * t.element_size() for t in updates.tensors]
             snapshot = sum(sizes[i] for flush in updates.flushes.values() for i in flush[2])
-            peak = torch.cuda.max_memory_allocated(log[0].device) if log[0].is_cuda else 0
+            device = log[0].device
+            cuda_stats = "cuda_peak_bytes=0"
+            if device.type == "cuda":
+                free, total = torch.cuda.mem_get_info(device)
+                cuda_stats = (f"cuda_peak_bytes={torch.cuda.max_memory_allocated(device)} "
+                              f"cuda_peak_reserved_bytes={torch.cuda.max_memory_reserved(device)} "
+                              f"cuda_free_bytes={free} cuda_total_bytes={total}")
             print(f"LogKV layer cache={id(cache)} snapshot_bytes={snapshot} "
                   f"other_tensor_bytes={sum(sizes) - snapshot} rss_bytes={psutil.Process().memory_info().rss} "
-                  f"cuda_peak_bytes={peak}", flush=True)
-        if _offload_routes.get() and len(log) == 5 and log[0].is_cuda:
+                  f"replay_device={'cpu' if offload else device.type} {cuda_stats}", flush=True)
+        if offload:
             updates = log[4]
             updates.wait(log[0].device)
             log = (*log[:4], type(updates)(updates.flushes, [t.cpu() for t in updates.tensors]))
@@ -119,7 +126,9 @@ def _offload_checkpoint_inputs(fn, model_ref, offload_routes, *args, **kwargs):
         _offload_routes.reset(token)
 
 
-def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, offload_routes=None, input_gpu_layers=0):
+def enable_logkv_checkpoint_replay(
+    model, block_type, *, offload_inputs=False, offload_routes=None, input_gpu_layers=0, route_gpu_layers=0,
+):
     """Attach to existing Fabric/PyTorch wrappers, preserving checkpoint options."""
     updates = []
     blocks = [module for module in model.modules() if isinstance(module, block_type)]
@@ -128,10 +137,14 @@ def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, o
                 and isinstance(module._checkpoint_wrapped_module, block_type)]
     if not blocks or len(wrappers) != len(blocks):
         raise RuntimeError("LogKV routing replay requires a checkpoint wrapper for every Block")
-    if type(input_gpu_layers) is not int or not 0 <= input_gpu_layers <= len(wrappers):
-        raise ValueError(f"checkpoint_input_gpu_layers must be an integer between 0 and {len(wrappers)}")
-    if input_gpu_layers and not offload_inputs:
-        raise ValueError("checkpoint_input_gpu_layers requires checkpoint_input_offload")
+    if offload_routes is None:
+        offload_routes = offload_inputs
+    for name, count, offload in (("checkpoint_input", input_gpu_layers, offload_inputs),
+                                 ("checkpoint_route", route_gpu_layers, offload_routes)):
+        if type(count) is not int or not 0 <= count <= len(wrappers):
+            raise ValueError(f"{name}_gpu_layers must be an integer between 0 and {len(wrappers)}")
+        if count and not offload:
+            raise ValueError(f"{name}_gpu_layers requires {name}_offload")
     for wrapper in wrappers:
         fn = wrapper.checkpoint_fn
         if not isinstance(fn, partial) or fn.func is not checkpoint or fn.keywords.get("use_reentrant") is not False:
@@ -141,13 +154,14 @@ def enable_logkv_checkpoint_replay(model, block_type, *, offload_inputs=False, o
             raise RuntimeError("LogKV routing replay cannot replace a custom/debug checkpoint context")
         options["context_fn"] = logkv_checkpoint_contexts
         updates.append((wrapper, partial(fn.func, *fn.args, **options)))
-    if offload_routes is None:
-        offload_routes = offload_inputs
     offload_model_ref = weakref.ref(model) if offload_inputs else None
-    cpu_input_layers = len(wrappers) - input_gpu_layers
+    # Spread GPU placement across the forward pass, starting at the first block.
+    gpu_input_indices = {i * len(wrappers) // input_gpu_layers for i in range(input_gpu_layers)}
+    gpu_route_indices = {i * len(wrappers) // route_gpu_layers for i in range(route_gpu_layers)}
     for index, (wrapper, fn) in enumerate(updates):
-        model_ref = offload_model_ref if index < cpu_input_layers else None
-        if model_ref is not None or offload_routes:
-            fn = partial(_offload_checkpoint_inputs, fn, model_ref, offload_routes)
+        model_ref = None if index in gpu_input_indices else offload_model_ref
+        route_on_cpu = offload_routes and index not in gpu_route_indices
+        if model_ref is not None or route_on_cpu:
+            fn = partial(_offload_checkpoint_inputs, fn, model_ref, route_on_cpu)
         wrapper.checkpoint_fn = fn
     return len(wrappers)

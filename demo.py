@@ -681,6 +681,7 @@ def main(
     checkpoint_input_offload: bool = False,
     checkpoint_input_gpu_layers: int = 0,
     checkpoint_route_offload: bool | None = None,
+    checkpoint_route_gpu_layers: int = 0,
     train_mlp_chunk_size: int = 0,
     # Reshard parameters/gradients promptly and avoid AdamW's tensor-list workspace.
     fsdp_low_memory: bool = False,
@@ -846,6 +847,7 @@ def main(
     checkpoint_input_offload = bool(_o("checkpoint_input_offload", checkpoint_input_offload))
     checkpoint_input_gpu_layers = _o("checkpoint_input_gpu_layers", checkpoint_input_gpu_layers)
     checkpoint_route_offload = _o("checkpoint_route_offload", checkpoint_route_offload)
+    checkpoint_route_gpu_layers = _o("checkpoint_route_gpu_layers", checkpoint_route_gpu_layers)
     activation_checkpointing = bool(_o("activation_checkpointing", activation_checkpointing))
     fsdp_low_memory = bool(_o("fsdp_low_memory", fsdp_low_memory))
     run_eval = _o("run_eval", run_eval)
@@ -985,12 +987,15 @@ def main(
             and log_kv_semantic_clusters and log_kv_cluster_k_max > 1):
         checkpoint_blocks = enable_logkv_checkpoint_replay(
             model, Block, offload_inputs=checkpoint_input_offload, offload_routes=checkpoint_route_offload,
-            input_gpu_layers=checkpoint_input_gpu_layers,
+            input_gpu_layers=checkpoint_input_gpu_layers, route_gpu_layers=checkpoint_route_gpu_layers,
         )
         fabric.print(f"LogKV checkpoint routing replay: enabled for {checkpoint_blocks} Blocks (strict, no rerouting fallback)")
         if checkpoint_input_gpu_layers:
-            fabric.print(f"LogKV checkpoint inputs: first {checkpoint_blocks - checkpoint_input_gpu_layers} Blocks on CPU, "
-                         f"last {checkpoint_input_gpu_layers} Blocks on CUDA")
+            fabric.print(f"LogKV checkpoint inputs: {checkpoint_blocks - checkpoint_input_gpu_layers} Blocks on CPU, "
+                         f"{checkpoint_input_gpu_layers} Blocks on CUDA, spread from block 1", flush=True)
+        if checkpoint_route_gpu_layers:
+            fabric.print(f"LogKV replay records: {checkpoint_blocks - checkpoint_route_gpu_layers} Blocks on CPU, "
+                         f"{checkpoint_route_gpu_layers} Blocks on CUDA, spread from block 1", flush=True)
 
     # ── Optimizer with weight decay groups ──
     decay_params = []

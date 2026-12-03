@@ -1,5 +1,6 @@
 config: arc_v2_smoke.yaml
 log_kv_surprisal_precomputed: /home/ma-user/work/bucket-pangu-green/lihourun/longcontext/prolong/v2/8b_base_k12_surprisal_smoke16_s2
 smoke_memory_log: true
-# Retain the last eight BF16 block inputs on GPU to lower pinned host RAM on 8 x A800.
-checkpoint_input_gpu_layers: 8
+# Keep one in three BF16 block inputs on GPU from the first block to reduce host RAM throughout forward.
+checkpoint_input_gpu_layers: 12
+checkpoint_route_gpu_layers: 18

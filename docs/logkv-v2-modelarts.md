@@ -142,12 +142,12 @@ python logkv_v2_data.py packing exp/qwen8b-32k/arc_v2_256k.yaml
 python logkv_v2_data.py precompute exp/qwen8b-32k/arc_v2_smoke_mini.yaml
 ```
 
-K=12 mini smoke 将末 8 层的 checkpoint 输入保留在显存，前 28 层的输入和全部 replay 记录放在主机内存。256K BF16 下每张卡约多保留 16 GiB，8 卡合计约少占 128 GiB 主机内存。训练日志和 `training_metrics.jsonl` 记录本次主机内存采样峰值、各 rank 中最大的 CUDA allocated/reserved 峰值，以及完整一步耗时。见 [指标口径](evaluation-metrics.md)。
+K=12 mini smoke 从第 1 层起，每 3 层保留 1 层的 checkpoint 输入，每 2 层保留 1 层的 replay 记录到显存。256K BF16 的 12 层 checkpoint 输入约占每卡 24 GiB，18 层 replay 的体积取决于实际记录。`LOGKV_REPLAY_MEMORY=1` 在 rank 0 的逐层日志中显示 `replay_device`、当前设备空闲显存与 PyTorch 的预留显存峰值。`training_metrics.jsonl` 记录本次主机内存采样峰值、各 rank 中最大的 CUDA allocated/reserved 峰值，以及完整一步耗时。见 [指标口径](evaluation-metrics.md)。
 
 如果首个优化器步中途退出，训练日志里的 `Host memory before torchrun` 和 `Host memory after torchrun failure` 会显示退出前后的容器内存计数。cgroup v1 的 `memory.oom_control` 和 v2 的 `memory.events` 都可查看 `oom_kill` 计数。可在同一个容器里运行 `python -I litgpt/cgroup_memory.py` 查看当前计数。
 
 ```bash
-GPUS_PER_NODE=8 LOGKV_REPLAY_VERIFY=0 LOGKV_REPLAY_MEMORY=0 \
+GPUS_PER_NODE=8 LOGKV_REPLAY_VERIFY=0 LOGKV_REPLAY_MEMORY=1 \
   bash majob.sh exp/qwen8b-32k/arc_v2_smoke_mini.yaml
 ```
 

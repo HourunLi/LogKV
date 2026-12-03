@@ -94,8 +94,12 @@ def test_oplog_replay_without_saved_updates_is_exact(device):
 
 
 @pytest.mark.parametrize('device', DEVICES)
-@pytest.mark.parametrize('offload_inputs,input_gpu_layers', [(False, 0), (True, 0), (True, 1)])
-def test_checkpoint_saved_updates_match_reference_gradients_and_release(device, offload_inputs, input_gpu_layers):
+@pytest.mark.parametrize('offload_inputs,input_gpu_layers,route_gpu_layers', [
+    (False, 0, 0), (True, 0, 0), (True, 1, 0), (True, 0, 1), (True, 1, 1),
+])
+def test_checkpoint_saved_updates_match_reference_gradients_and_release(
+    device, offload_inputs, input_gpu_layers, route_gpu_layers,
+):
     torch.manual_seed(14)
     config = Config(block_size=64, n_layer=2, n_embd=32, n_head=4, n_query_groups=2,
                     vocab_size=41, padding_multiple=1, rotary_percentage=1.)
@@ -110,11 +114,16 @@ def test_checkpoint_saved_updates_match_reference_gradients_and_release(device, 
             device=torch.device(device))
         apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
         enable_logkv_checkpoint_replay(model, Block, offload_inputs=offload_inputs,
-                                       input_gpu_layers=input_gpu_layers if i else 0)
-        if i and input_gpu_layers:
+                                       input_gpu_layers=input_gpu_layers if i else 0,
+                                       route_gpu_layers=route_gpu_layers if i else 0)
+        if i and (input_gpu_layers or route_gpu_layers):
             first, last = (block.checkpoint_fn for block in model.transformer.h)
-            assert first.args[1]() is model and last.args[1] is None
-            assert first.args[2] is last.args[2] is True  # Both layers still offload replay tensors.
+            assert last.args[1]() is model and last.args[2] is True
+            if input_gpu_layers and route_gpu_layers:
+                assert first.func is torch.utils.checkpoint.checkpoint
+            else:
+                assert (first.args[1] is None) == bool(input_gpu_layers)
+                assert first.args[2] is (not route_gpu_layers)
     xs = [torch.randint(41, (1, n), device=device) for n in (40, 48)]
     targets = [torch.randint(41, x.shape, device=device) for x in xs]
     outputs, grads, refs = [], [], []
