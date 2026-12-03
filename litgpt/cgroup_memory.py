@@ -1,0 +1,73 @@
+"""Read host memory charged to the training container (all its local ranks)."""
+from pathlib import Path
+from threading import Event, Thread
+
+
+def memory_scope(proc=Path("/proc/self")):
+    memberships = {}
+    for line in (proc / "cgroup").read_text().splitlines():
+        _, controllers, path = line.split(":", 2)
+        memberships[controllers] = Path(path)
+    for line in (proc / "mountinfo").read_text().splitlines():
+        mount, fs = line.split(" - ", 1)
+        kind, _, options = fs.split()[:3]
+        if kind == "cgroup2" and "" in memberships:
+            path = memberships[""]
+            names = ("memory.max", "memory.current", "memory.peak")
+        elif kind == "cgroup" and "memory" in options.split(","):
+            path = next((p for c, p in memberships.items() if "memory" in c.split(",")), None)
+            if path is None:
+                continue
+            names = ("memory.limit_in_bytes", "memory.usage_in_bytes", "memory.max_usage_in_bytes")
+        else:
+            continue
+        root, target = (Path(p.replace(r"\040", " ")) for p in mount.split()[3:5])
+        relative = path.relative_to(root) if path.is_relative_to(root) else path.relative_to("/")
+        if ".." in relative.parts:
+            continue
+        leaf = target / relative
+        scope, limit = None, None
+        for directory in (leaf, *leaf.parents):
+            if (directory / names[1]).is_file():
+                value = (directory / names[0]).read_text().strip() if (directory / names[0]).is_file() else "max"
+                bound = None if value == "max" or int(value) >= 2**60 else int(value)
+                if scope is None or bound is not None and (limit is None or bound < limit):
+                    scope, limit = directory, bound
+            if directory == target:
+                break
+        if scope is not None:
+            return scope, limit, names
+    raise OSError("no readable memory cgroup for this process")
+
+
+class ContainerMemory:
+    def __init__(self):
+        self.scope, self.limit, (_, self.current, self.peak) = memory_scope()
+        self.kernel_peak = (self.scope / self.peak).is_file()
+        self.high = 0
+        self.done = Event()
+        self.sample()
+        print(f"Host memory cgroup={self.scope} limit_bytes={self.limit} "
+              f"peak_source={self.peak if self.kernel_peak else 'sampled (1s)'} peak_bytes={self.high}", flush=True)
+        self.worker = Thread(target=self.monitor, daemon=True)
+        self.worker.start()
+
+    def sample(self):
+        counter = self.peak if self.kernel_peak else self.current
+        self.high = max(self.high, int((self.scope / counter).read_text()))
+
+    def monitor(self):
+        seconds = 0
+        while not self.done.wait(1):
+            self.sample()
+            seconds += 1
+            if seconds % 30 == 0:
+                print(f"Host memory cgroup peak_bytes={self.high} limit_bytes={self.limit}", flush=True)
+
+    def finish(self):
+        self.done.set()
+        self.worker.join()
+        self.sample()
+        return {"train/container_memory_limit_bytes": self.limit,
+                "train/container_host_peak_bytes": self.high,
+                "train/container_host_peak_source": self.peak if self.kernel_peak else "sampled_1s"}

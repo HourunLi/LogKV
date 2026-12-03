@@ -675,6 +675,7 @@ def main(
     synthetic_facts: str = "2,8",
     synthetic_questions: str = "1,3",
     synthetic_kinds: str | None = None,
+    smoke_memory_log: bool = False,
     log_kv_profile_steps: list[int] | None = None,
     activation_checkpointing: bool = True,
     checkpoint_input_offload: bool = False,
@@ -930,6 +931,13 @@ def main(
         f"global_batch_size={global_batch_size}, gradient_accumulation_steps={gradient_accumulation_steps}"
     )
     fabric.print("Tensorboard root:", tensorboard_root)
+    container_memory = None
+    if fabric.global_rank == 0 and _o("smoke_memory_log", smoke_memory_log):
+        from litgpt.cgroup_memory import ContainerMemory
+        try:
+            container_memory = ContainerMemory()
+        except OSError as exc:
+            print(f"Host memory telemetry unavailable: {exc}", flush=True)
     # Checkpoint 去向尽早入日志：save_path 为相对路径时跟随作业的 cwd，
     # 训练完“找不到 checkpoint”十有八九是在另一个目录里找。save_ckpt=False
     # 时这里就是唯一会明说“不会保存”的地方。
@@ -1509,11 +1517,15 @@ def main(
             timing_metrics.update(speed_metrics)
             if fabric.global_rank == 0:
                 fabric.log_dict(timing_metrics, step=global_step + 1)
+                host_metrics = {}
+                if container_memory is not None and global_step + 1 == max_steps:
+                    host_metrics = container_memory.finish()
+                    print(f"Host memory at step completion: {host_metrics}", flush=True)
                 with speed_log_path.open("a", encoding="utf-8") as speed_log:
                     speed_log.write(json.dumps({
                         "step": global_step + 1, "run_start_step": run_start_step,
                         "timestamp": now.isoformat(), "world_size": fabric.world_size,
-                        **timing_metrics,
+                        **timing_metrics, **host_metrics,
                     }) + "\n")
             for name, val in avgs.items():
                 fabric.log(f"train/{name}", val, step=global_step + 1)

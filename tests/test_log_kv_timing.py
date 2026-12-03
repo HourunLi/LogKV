@@ -150,6 +150,7 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
         save_ckpt=True, save_interval=3, save_path="unused", _unique_save_dir=lambda path: path,
         _save_training_checkpoint=save,
         torch=torch, json=json, run_start_step=2, run_time_s=0., run_tokens=0,
+        log_kv_surprisal_precomputed=None, container_memory=Mock(finish=lambda: {"train/container_host_peak_bytes": 80}),
         speed_log_path=tmp_path / "training_metrics.jsonl",
     )
     speed_helper = next(node for node in source.body
@@ -176,6 +177,7 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
     assert [row["step"] for row in rows] == [3, 4]
     assert rows[-1]["train/run_time_s"] == 18
     assert rows[-1]["train/run_tokens"] == 16
+    assert rows[-1]["train/container_host_peak_bytes"] == 80
     assert rows[-1]["run_start_step"] == 2
 
 
