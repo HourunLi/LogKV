@@ -40,6 +40,15 @@ def memory_scope(proc=Path("/proc/self")):
     raise OSError("no readable memory cgroup for this process")
 
 
+def report_memory():
+    scope, limit, (_, current, peak) = memory_scope()
+    print(f"Host memory cgroup={scope} limit_bytes={limit}")
+    for name in (current, peak, "memory.events", "memory.oom_control", "memory.failcnt"):
+        counter = scope / name
+        if counter.is_file():
+            print(f"{name}: " + ", ".join(counter.read_text().splitlines()))
+
+
 class ContainerMemory:
     def __init__(self):
         self.scope, self.limit, (_, self.current, self.peak) = memory_scope()
@@ -71,3 +80,10 @@ class ContainerMemory:
         return {"train/container_memory_limit_bytes": self.limit,
                 "train/container_host_peak_bytes": self.high,
                 "train/container_host_peak_source": self.peak if self.kernel_peak else "sampled_1s"}
+
+
+if __name__ == "__main__":
+    try:
+        report_memory()
+    except OSError as exc:
+        print(f"Host memory telemetry unavailable: {exc}")

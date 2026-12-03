@@ -117,11 +117,12 @@ def test_semantic_fast_enables_auto_resume():
 
 
 @pytest.mark.parametrize('status,artifact,expected', [(17, False, 17), (17, True, 17), (0, False, 1), (0, True, 0)])
-def test_majob_preserves_training_failure_before_output_check(tmp_path, status, artifact, expected):
+@pytest.mark.parametrize('smoke_memory_log', [False, True])
+def test_majob_preserves_training_failure_before_output_check(tmp_path, status, artifact, expected, smoke_memory_log):
     source = (ROOT / 'majob.sh').read_text()
     stage = source[source.index('if checkpoint_exists "${SAVE_DIR}/lit_model.pth" && checkpoint_finished; then'):
                    source.index('BARRIER_DIR=')]
-    shell = f'TEST_TRAIN_STATUS={status}\n' + '''
+    shell = f'TEST_TRAIN_STATUS={status}\nSMOKE_MEMORY_LOG={str(smoke_memory_log).lower()}\n' + '''
 CONFIG_FILE="config with spaces.yaml"
 SAVE_DIR=$1
 NODE_RANK=0
@@ -150,6 +151,9 @@ checked_python() {
     assert result.returncode == expected, result.stdout + result.stderr
     assert '<-m>\n<torch.distributed.run>' in result.stdout
     assert '<config with spaces.yaml>' in result.stdout
+    assert ('Host memory before torchrun' in result.stdout) == smoke_memory_log
+    assert ('Host memory after torchrun failure' in result.stdout) == (smoke_memory_log and status != 0)
+    assert result.stdout.count('<-I>\n<litgpt/cgroup_memory.py>') == (1 + bool(status) if smoke_memory_log else 0)
     assert ('ENTERED_EVAL' in result.stdout) == (expected == 0)
     if status:
         assert '训练失败' in result.stdout and '训练进程返回成功' not in result.stdout

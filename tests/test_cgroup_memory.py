@@ -1,10 +1,10 @@
 import pytest
 
-from litgpt.cgroup_memory import ContainerMemory, memory_scope
+from litgpt.cgroup_memory import ContainerMemory, memory_scope, report_memory
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_container_memory(tmp_path, monkeypatch, version):
+def test_container_memory(tmp_path, monkeypatch, capsys, version):
     mount = tmp_path / "mount"
     leaf = mount / "job"
     leaf.mkdir(parents=True)
@@ -18,11 +18,17 @@ def test_container_memory(tmp_path, monkeypatch, version):
     (leaf / usage).write_text("10")
     (mount / limit).write_text("100")
     (mount / usage).write_text("40")
+    events = "memory.events" if v2 else "memory.oom_control"
+    (mount / events).write_text("oom_kill 2\n")
     if not v2:
         (mount / peak).write_text("80")
     scope = memory_scope(tmp_path)
     assert scope[:2] == (mount, 100)
     monkeypatch.setattr("litgpt.cgroup_memory.memory_scope", lambda: scope)
+    report_memory()
+    output = capsys.readouterr().out
+    assert f"Host memory cgroup={mount} limit_bytes=100" in output
+    assert f"{usage}: 40" in output and f"{events}: oom_kill 2" in output
     monitor = ContainerMemory()
     (mount / usage).write_text("60")
     assert monitor.finish() == {"train/container_memory_limit_bytes": 100,
