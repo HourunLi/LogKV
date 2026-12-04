@@ -291,13 +291,14 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, CUT_STATS, NS, NP, NV, NG
                      copy_live[:, None] & (d < copy_dim)[None, :])
 
 
-def shared_beta(block, cuts, mass_limit, cut_stats=None, lengths=None):
+def shared_beta(block, cuts, mass_limit, cut_stats=None, lengths=None, *, layout=None):
     """Compact one contiguous private-ladder prefix, optionally consuming recorded cuts."""
     from litgpt.beta_log_kv import make_layout
     n, dk = block[0].shape
     dv = block[1].size(-1)
     indices = torch.arange(n, device=block[0].device)
-    layout = make_layout([n] if lengths is None else lengths, indices.device)
+    if layout is None:
+        layout = make_layout([n] if lengths is None else lengths, indices.device)
     replay = cuts is not None
     if cuts is None:
         cuts = torch.empty(len(layout), device=indices.device, dtype=torch.uint8)

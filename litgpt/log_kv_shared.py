@@ -2,7 +2,7 @@
 import numpy as np
 import torch
 
-from litgpt.beta_log_kv import merge_blocks
+from litgpt.beta_log_kv import make_layout, merge_blocks
 from litgpt.log_kv_int8 import ladder_rows, store_rows
 from litgpt.log_kv_timing import logkv_cache_diagnostics, logkv_timed
 
@@ -98,7 +98,6 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     from litgpt.log_kv_cache import _fused_on, _triton_updates
     fused = _triton_updates() if _fused_on(block[0]) else None
     fields = cache._semantic_flat_level_fields()
-    from litgpt.log_kv_cache import _upload
 
     stage = block
     active = np.flatnonzero(counts)
@@ -118,18 +117,29 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         start = np.cumsum(pool_len) - pool_len
         kept = pool_len - carry
         dst = first + filled - old
-        def spans(lo, size):
-            return np.stack((lo, lo + size), axis=1)
-        stored, take, survive, write, clear = cache._semantic_index_tensors(
-            stage[0].device, spans(first, old), spans(start, carry), spans(start + carry, kept),
-            spans(dst, kept), spans(dst + kept, np.maximum(0, first + filled - dst - kept)))
-        if stored.numel():
+        n_old = int(old.sum())
+        order = np.empty(0, dtype=np.int64)
+        if n_old:
             # Address the concatenation [all old rows | all new rows] in lane order.
             owner = np.repeat(np.arange(len(active)), pool_len)
             within = np.arange(pool_len.sum()) - start[owner]
-            order = np.where(within < old[owner], (np.cumsum(old)-old)[owner] + within,
-                             stored.numel() + (np.cumsum(lengths)-lengths)[owner] + within - old[owner])
-            pool = _take(_cat(ladder_rows(cache, fields, stored), stage), _upload(order, stage[0].device))
+            order = np.where(within < old[owner], (np.cumsum(old) - old)[owner] + within,
+                             n_old + (np.cumsum(lengths) - lengths)[owner] + within - old[owner])
+        over = carry > 0
+        compact_lengths = carry[over]
+        extra = order
+        if not top and compact_lengths.size:
+            layout_cpu = make_layout(compact_lengths, "cpu").numpy().ravel()
+            extra = np.concatenate((order, layout_cpu)) if order.size else layout_cpu
+
+        def spans(lo, size):
+            return np.stack((lo, lo + size), axis=1)
+
+        stored, take, survive, write, clear, metadata = cache._semantic_index_tensors(
+            stage[0].device, spans(first, old), spans(start, carry), spans(start + carry, kept),
+            spans(dst, kept), spans(dst + kept, np.maximum(0, first + filled - dst - kept)), extra=extra)
+        if n_old:
+            pool = _take(_cat(ladder_rows(cache, fields, stored), stage), metadata[:order.size])
         else:
             pool = stage
         store_rows(cache, fields, write, _take(pool, survive))
@@ -143,8 +153,7 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         if not take.numel():
             break
         compact = _take(pool, take)
-        over = carry > 0
-        active, lengths = active[over], carry[over]
+        active, lengths = active[over], compact_lengths
         if top:
             tier_lanes = [lanes[i] for i in active]
             if fused is None:
@@ -167,11 +176,12 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         cuts = None if replay is None else next(replay)
         stats = getattr(cache, "beta_cut_stats", None)
         limit = 2 ** (ell + 2)
+        layout = metadata[order.size:].view(-1, 3)
         with logkv_timed("route_beta", enabled=replay is None):
             if fused is None:
-                stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats)
+                stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats, layout=layout)
             else:
-                stage, cuts = fused.shared_beta(compact, cuts, limit, stats, lengths)
+                stage, cuts = fused.shared_beta(compact, cuts, limit, stats, layout=layout)
         if row_counts is not None:
             row_counts["computed_rows"] += stage[0].size(0)
         if replay is None:

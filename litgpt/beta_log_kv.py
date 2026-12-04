@@ -108,10 +108,11 @@ def apply_cuts(block, layout, cuts):
     return out
 
 
-def merge_blocks(block, lengths, cuts=None, mass_limit=None, cut_stats=None):
+def merge_blocks(block, lengths, cuts=None, mass_limit=None, cut_stats=None, *, layout=None):
     if sum(lengths) != block[0].size(0):
         raise ValueError("Beta lane lengths must cover the compaction input")
-    layout = make_layout(lengths, block[0].device)
+    if layout is None:
+        layout = make_layout(lengths, block[0].device)
     if cuts is None:
         cuts = select_cuts(block, layout, mass_limit, cut_stats) if len(layout) else torch.empty(0, dtype=torch.uint8, device=layout.device)
     elif cuts.shape != (len(layout),) or cuts.dtype != torch.uint8 or cuts.device != layout.device:
