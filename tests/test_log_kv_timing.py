@@ -60,7 +60,7 @@ def test_host_counts_span_accumulation_and_reset_without_cuda_calls():
         assert result["attn_fwd_n"] == 32  # forward and backward reconstruction
         assert result["attn_bwd_n"] == 16
         assert result["attn_s"] == result["plan_s"] + result["pack_s"]
-        assert all(result[f"{stage}_n"] == 0 for stage in timing.ROUTE_PROFILE_STAGES)
+        assert all(result[f"{stage}_n"] == 0 for stage in timing.CACHE_PROFILE_STAGES)
         inactive = {"alpha_select", "ulysses", "checkpoint_record", "checkpoint_reload",
                     "checkpoint_input_save", "checkpoint_input_reload"}
         assert all(result[stage + "_s"] > 0 for stage in timing.CACHE_STAGES if stage not in inactive)
@@ -124,6 +124,10 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
             advance(1)
         return torch.tensor(1., requires_grad=True)
 
+    def backward(loss):
+        with timing.logkv_timed("replay_shared_append"):
+            advance(2)
+
     def save(path, **kwargs):
         advance(100)
         return path
@@ -131,7 +135,7 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
     fabric = Mock()
     fabric.device, fabric.global_rank, fabric.world_size = torch.device("cpu"), 0, 1
     fabric.no_backward_sync.side_effect = lambda *args, **kwargs: nullcontext()
-    fabric.backward.side_effect = lambda loss: advance(2)
+    fabric.backward.side_effect = backward
     model = Mock(side_effect=forward)
     optimizer = Mock()
     optimizer.param_groups = [{"lr": 0.}]
@@ -149,7 +153,7 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
         total_steps=4, warmup_steps=0, learning_rate=.1, min_lr=0.,
         time=SimpleNamespace(perf_counter=lambda: clock[0]), datetime=datetime,
         logkv_begin_step=begin, logkv_timed=timing.logkv_timed, logkv_take_host_stats=timing.logkv_take_host_stats,
-        CACHE_STAGES=timing.CACHE_STAGES, ROUTE_PROFILE_STAGES=timing.ROUTE_PROFILE_STAGES, STEP_STAGES=timing.STEP_STAGES,
+        CACHE_STAGES=timing.CACHE_STAGES, CACHE_PROFILE_STAGES=timing.CACHE_PROFILE_STAGES, STEP_STAGES=timing.STEP_STAGES,
         save_ckpt=True, save_interval=3, save_path="unused", _unique_save_dir=lambda path: path,
         _save_training_checkpoint=save,
         torch=torch, json=json, run_start_step=2, run_time_s=0., run_tokens=0,
@@ -182,9 +186,11 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
         assert metrics["train/tokens_per_sec_per_device"] == pytest.approx(8 / 9)
     rows = [json.loads(line) for line in scope["speed_log_path"].read_text().splitlines()]
     assert [row["step"] for row in rows] == [3, 4]
-    assert rows[0]["train/logkv_route_assign_calls"] == 2
-    assert rows[0]["train/logkv_cuda_route_assign_s"] == pytest.approx(.002)
-    assert "train/logkv_route_assign_calls" not in rows[1]
+    for stage in ("route_assign", "replay_shared_append"):
+        assert rows[0][f"train/logkv_{stage}_calls"] == 2
+        assert rows[0][f"train/logkv_host_{stage}_s"] > 0
+        assert rows[0][f"train/logkv_cuda_{stage}_s"] == pytest.approx(.002)
+        assert f"train/logkv_{stage}_calls" not in rows[1]
     assert rows[-1]["train/run_time_s"] == 18
     assert rows[-1]["train/run_tokens"] == 16
     assert rows[-1]["train/container_host_peak_bytes"] == 80

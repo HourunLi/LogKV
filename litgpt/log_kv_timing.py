@@ -18,10 +18,10 @@ import torch
 CACHE_STAGES = ("route", "replay", "plan", "pack", "attn_fwd", "attn_bwd", "alpha_select", "ulysses",
                 "checkpoint_record", "checkpoint_reload", "checkpoint_input_save", "checkpoint_input_reload",
                 "replay_plan_build")
-ROUTE_PROFILE_STAGES = ("route_assign", "route_readback", "route_commit", "route_shared_append", "route_beta",
-                        "route_shared_tier", "route_update_record")
+CACHE_PROFILE_STAGES = ("route_assign", "route_readback", "route_commit", "route_shared_append", "route_beta",
+                        "route_shared_tier", "route_update_record", "replay_shared_append")
 STEP_STAGES = ("data", "forward", "backward", "optimizer")
-_ALL_STAGES = CACHE_STAGES + ROUTE_PROFILE_STAGES + STEP_STAGES
+_ALL_STAGES = CACHE_STAGES + CACHE_PROFILE_STAGES + STEP_STAGES
 HOST_STATS = {f"{stage}_{suffix}": 0 for stage in _ALL_STAGES for suffix in ("s", "n")}
 _events = []
 _device = None
@@ -41,7 +41,7 @@ def logkv_begin_step(*, profile_cuda=False, device=None):
 
 @contextmanager
 def logkv_timed(stage, *, cuda=True, enabled=True):
-    if not enabled or (_device is None and stage in ROUTE_PROFILE_STAGES):
+    if not enabled or (_device is None and stage in CACHE_PROFILE_STAGES):
         yield
         return
     stream = start = end = None

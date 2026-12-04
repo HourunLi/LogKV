@@ -38,7 +38,7 @@ from litgpt.model import GPT
 from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
 from litgpt.utils import get_log_kv_second_order_scale, load_checkpoint
 from litgpt.log_kv_timing import (
-    CACHE_STAGES, ROUTE_PROFILE_STAGES, STEP_STAGES, logkv_begin_step, logkv_take_host_stats, logkv_timed,
+    CACHE_STAGES, CACHE_PROFILE_STAGES, STEP_STAGES, logkv_begin_step, logkv_take_host_stats, logkv_timed,
 )
 import random
 import numpy as np
@@ -1543,7 +1543,7 @@ def main(
             metrics_txt = " | ".join(f"{k}: {v:.4f}" for k, v in sorted(avgs.items()))
             if metrics_txt:
                 metrics_txt = metrics_txt + " | "
-            cache_stages = CACHE_STAGES + (ROUTE_PROFILE_STAGES if kv["cuda_profiled"] else ())
+            cache_stages = CACHE_STAGES + (CACHE_PROFILE_STAGES if kv["cuda_profiled"] else ())
             kv_txt = "logKV_host: " + " + ".join(
                 f"{stage} {kv[stage + '_s']:.3f}s/{kv[stage + '_n']}" for stage in cache_stages
             ) + " | "

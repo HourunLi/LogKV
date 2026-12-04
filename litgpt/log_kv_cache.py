@@ -2085,7 +2085,8 @@ class LogStructuredKVCache(nn.Module):
         """
         if self.shared_tier:
             from litgpt.log_kv_shared import append_shared
-            with logkv_timed("route_shared_append", enabled=replay_cuts is None):
+            stage = "route_shared_append" if replay_cuts is None else "replay_shared_append"
+            with logkv_timed(stage):
                 append_shared(self, lanes, counts, block, replay_cuts)
             return
         if self.beta_adaptive_merge and self._replaying_updates and replay_cuts is None:

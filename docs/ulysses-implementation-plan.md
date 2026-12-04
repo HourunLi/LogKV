@@ -69,7 +69,7 @@ The batch-one routing preset warms up on step 1 and profiles step 2 on eight GPU
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_route.yaml
 ```
 
-The rank-zero `training_metrics.jsonl` reports host seconds, CUDA spans and call counts for uncapped attach assignment, readback and commit, shared-ladder append, Beta compaction, the Triton shared-tier kernel, and saving update records. Host readback time includes the wait for previously queued GPU work. Commit and append are inclusive, and the deferred shared-tier kernel can start after commit. Divide a bucket's seconds by `train/logkv_route_calls` for its average cost per forward flush.
+The rank-zero `training_metrics.jsonl` reports host seconds, CUDA spans and call counts for uncapped attach assignment, readback and commit, shared-ladder append, Beta compaction, the Triton shared-tier kernel, and saving update records. The `replay` total includes the separately measured `replay_shared_append` calls that consume recorded decisions. Host readback time includes the wait for previously queued GPU work. Commit and append are inclusive, and the deferred shared-tier kernel can start after commit. Divide a forward bucket's seconds by `train/logkv_route_calls` for its average cost per forward flush.
 
 The attention-reuse experiment inherits that preset and enables `checkpoint_reuse_attention_output`. Run both configurations on the same eight GPUs and compare step 2.
 
