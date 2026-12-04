@@ -1,0 +1,5 @@
+config: arc_ulysses_256k_profile_reuse_attention_u2.yaml
+expid: qwen8b-256k-ulysses-k12-profile-reuse-attention-u2-offload
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-profile-reuse-attention-u2-offload
+checkpoint_input_gpu_layers: 0
+checkpoint_route_gpu_layers: 0
