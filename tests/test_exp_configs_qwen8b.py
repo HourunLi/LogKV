@@ -36,6 +36,7 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         expected_batch = {
             "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
             "arc_ulysses_256k_smoke_batch1.yaml": 1,
+            "arc_ulysses_256k_smoke_batch1_eval.yaml": 1,
             "arc_ulysses_256k_smoke_batch4.yaml": 4,
             "arc_ulysses_256k_profile_route.yaml": 1,
             "arc_ulysses_256k_profile_reuse_attention.yaml": 1,

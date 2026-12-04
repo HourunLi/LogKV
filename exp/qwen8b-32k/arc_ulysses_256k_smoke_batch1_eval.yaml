@@ -1,0 +1,11 @@
+config: arc_ulysses_256k_smoke_batch1.yaml
+expid: qwen8b-256k-ulysses-k12-smoke-batch1-eval
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-smoke-batch1-eval
+
+expected_world_size: 8
+ulysses_selection_size: 1
+save_ckpt: true
+checkpoint_reuse_attention_output: true
+log_kv_profile_steps: []
+
+post_train_eval_config: eval_ulysses_k12_smoke.yaml
