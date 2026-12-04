@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
 
 from litgpt.config import Config
 from litgpt.log_kv_cache import LogKVStreamTrainingAttention, log_kv_chunk_attention
@@ -83,9 +84,32 @@ def test_zero_pool_route_profile_counts_only_forward(monkeypatch):
     assert stats["replay_n"] == stats["route_n"]
 
 
-def two_ranks(rank, rendezvous):
-    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
+def test_zero_pool_checkpoint_attention_reuse_matches_loss_and_gradients():
+    torch.manual_seed(54)
+    initial = small_model()
+    inputs = torch.randint(41, (1, 512))
+    targets = torch.randint(41, inputs.shape)
+    results = []
+    for reuse_attention_output in (False, True):
+        model = deepcopy(initial)
+        model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
+        apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
+        enable_logkv_checkpoint_replay(model, Block, offload_inputs=True, reuse_attention_output=reuse_attention_output)
+        logkv_begin_step()
+        loss = model(inputs, targets=targets)
+        loss.backward()
+        results.append((loss.detach(), tuple(p.grad for p in model.parameters()), logkv_take_host_stats()))
 
+    (before_loss, before_grads, before), (after_loss, after_grads, after) = results
+    torch.testing.assert_close(after_loss, before_loss, atol=0, rtol=0)
+    torch.testing.assert_close(after_grads, before_grads, atol=0, rtol=0)
+    assert before["route_n"] == after["route_n"] > 0
+    assert before["replay_n"] == 2 * after["replay_n"] == 2 * after["route_n"]
+    assert 2 * before["attn_fwd_n"] == 3 * after["attn_fwd_n"]
+    assert before["attn_bwd_n"] == after["attn_bwd_n"] > 0
+
+
+def two_ranks(rank, rendezvous, reuse_attention_output):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
     try:
@@ -98,19 +122,23 @@ def two_ranks(rank, rendezvous):
         for model in models:
             model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
             apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
-            enable_logkv_checkpoint_replay(model, Block)
+            enable_logkv_checkpoint_replay(model, Block, reuse_attention_output=reuse_attention_output and model is distributed)
         x = torch.randint(41, (1, 128))
         targets = torch.randint(41, x.shape)
         targets[:, 3:17] = -100
         local = slice(rank * 64, (rank + 1) * 64)
         expected = reference(x, targets=targets)
+        expected.backward()
+        logkv_begin_step()
         loss = distributed(x[:, local], targets=targets[:, local],
                            loss_denominator=(targets != -100).sum() / context.size)
         total = loss.detach().clone()
         dist.all_reduce(total)
         torch.testing.assert_close(total / context.size, expected, rtol=1e-5, atol=1e-6)
-        expected.backward()
         loss.backward()
+        stats = logkv_take_host_stats()
+        assert stats["route_n"] > 0
+        assert stats["replay_n"] == stats["route_n"] * (1 if reuse_attention_output else 2)
         for a, b in zip(reference.parameters(), distributed.parameters()):
             dist.all_reduce(b.grad)
             b.grad.div_(context.size)
@@ -155,8 +183,10 @@ def two_ranks(rank, rendezvous):
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
-def test_two_rank_zero_pool_training_and_cached_eval(tmp_path):
-    torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"),), nprocs=2, join=True)
+@pytest.mark.parametrize("reuse_attention_output", [False, True], ids=["baseline", "reuse-output"])
+def test_two_rank_zero_pool_training_and_cached_eval(tmp_path, reuse_attention_output):
+    torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"), reuse_attention_output),
+                                nprocs=2, join=True)
 
 
 def check_cpt_selection(rank, root):

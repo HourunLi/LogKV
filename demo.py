@@ -693,6 +693,7 @@ def main(
     checkpoint_input_gpu_layers: int = 0,
     checkpoint_route_offload: bool | None = None,
     checkpoint_route_gpu_layers: int = 0,
+    checkpoint_reuse_attention_output: bool = False,
     train_mlp_chunk_size: int = 0,
     # Reshard parameters/gradients promptly and avoid AdamW's tensor-list workspace.
     fsdp_low_memory: bool = False,
@@ -861,6 +862,7 @@ def main(
     checkpoint_input_gpu_layers = _o("checkpoint_input_gpu_layers", checkpoint_input_gpu_layers)
     checkpoint_route_offload = _o("checkpoint_route_offload", checkpoint_route_offload)
     checkpoint_route_gpu_layers = _o("checkpoint_route_gpu_layers", checkpoint_route_gpu_layers)
+    checkpoint_reuse_attention_output = bool(_o("checkpoint_reuse_attention_output", checkpoint_reuse_attention_output))
     activation_checkpointing = bool(_o("activation_checkpointing", activation_checkpointing))
     fsdp_low_memory = bool(_o("fsdp_low_memory", fsdp_low_memory))
     run_eval = _o("run_eval", run_eval)
@@ -905,6 +907,10 @@ def main(
     if rope_adjustments is not None:
         config_obj.rope_adjustments = rope_adjustments
     use_fsdp = context_length > 4096
+    checkpoint_replay_enabled = (not log_kv_dense_mode and use_fsdp and activation_checkpointing
+                                 and log_kv_semantic_clusters and log_kv_cluster_k_max > 1)
+    if checkpoint_reuse_attention_output and not checkpoint_replay_enabled:
+        raise ValueError("checkpoint_reuse_attention_output requires FSDP activation checkpointing with semantic LogKV and K > 1")
     print("Use FSDP:", use_fsdp)
     if not use_fsdp:
         strategy = DDPStrategy(timeout=timedelta(days=3650))
@@ -1011,13 +1017,15 @@ def main(
     if ulysses is not None:
         model.set_ulysses(ulysses)
     model = fabric.setup_module(model)
-    if (not log_kv_dense_mode and use_fsdp and activation_checkpointing
-            and log_kv_semantic_clusters and log_kv_cluster_k_max > 1):
+    if checkpoint_replay_enabled:
         checkpoint_blocks = enable_logkv_checkpoint_replay(
             model, Block, offload_inputs=checkpoint_input_offload, offload_routes=checkpoint_route_offload,
             input_gpu_layers=checkpoint_input_gpu_layers, route_gpu_layers=checkpoint_route_gpu_layers,
+            reuse_attention_output=checkpoint_reuse_attention_output,
         )
         fabric.print(f"LogKV checkpoint routing replay: enabled for {checkpoint_blocks} Blocks (strict, no rerouting fallback)")
+        if checkpoint_reuse_attention_output:
+            fabric.print("LogKV checkpoint attention output reuse: enabled on the forward device")
         if checkpoint_input_gpu_layers:
             fabric.print(f"LogKV checkpoint inputs: {checkpoint_blocks - checkpoint_input_gpu_layers} Blocks on CPU, "
                          f"{checkpoint_input_gpu_layers} Blocks on CUDA, spread from block 1", flush=True)

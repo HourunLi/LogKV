@@ -1,0 +1,4 @@
+config: arc_ulysses_256k_profile_route.yaml
+expid: qwen8b-256k-ulysses-k12-profile-reuse-attention
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-profile-reuse-attention
+checkpoint_reuse_attention_output: true

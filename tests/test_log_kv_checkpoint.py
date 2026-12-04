@@ -25,7 +25,7 @@ from litgpt.log_kv_checkpoint import (
 from litgpt.log_kv_timing import logkv_begin_step, logkv_take_host_stats
 
 
-def _models(*, device="cpu", scale=0., segments=False, mode="mid"):
+def _models(*, device="cpu", scale=0., segments=False, mode="mid", reuse_attention_output=False):
     torch.manual_seed(91)
     config = Config(block_size=32, n_layer=2, n_embd=32, n_head=4, n_query_groups=2,
                     vocab_size=41, padding_multiple=1, rotary_percentage=1.0)
@@ -40,7 +40,7 @@ def _models(*, device="cpu", scale=0., segments=False, mode="mid"):
             device=torch.device(device),
         )
         apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
-    assert enable_logkv_checkpoint_replay(fast, Block) == 2
+    assert enable_logkv_checkpoint_replay(fast, Block, reuse_attention_output=reuse_attention_output) == 2
     return reference, fast
 
 
@@ -83,8 +83,9 @@ def test_checkpoint_replay_matches_loss_gradients_and_halves_routing(scale, segm
     assert _route_pass.get() is None
 
 
-def test_two_outstanding_forwards_and_retained_graph_use_their_own_records():
-    reference, fast = _models()
+@pytest.mark.parametrize("reuse_attention_output", [False, True])
+def test_two_outstanding_forwards_and_retained_graph_use_their_own_records(reuse_attention_output):
+    reference, fast = _models(reuse_attention_output=reuse_attention_output)
     inputs = [torch.randint(41, (1, n)) for n in (20, 24)]
     targets = [torch.randint(41, (1, n)) for n in (20, 24)]
 

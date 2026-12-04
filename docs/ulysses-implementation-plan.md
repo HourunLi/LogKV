@@ -71,6 +71,15 @@ bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_route.yaml
 
 The rank-zero `training_metrics.jsonl` reports host seconds, CUDA spans and call counts for uncapped attach assignment, readback and commit, shared-ladder append, Beta compaction, the Triton shared-tier kernel, and saving update records. Host readback time includes the wait for previously queued GPU work. Commit and append are inclusive, and the deferred shared-tier kernel can start after commit. Divide a bucket's seconds by `train/logkv_route_calls` for its average cost per forward flush.
 
+The attention-reuse experiment inherits that preset and enables `checkpoint_reuse_attention_output`. Run both configurations on the same eight GPUs and compare step 2.
+
+```bash
+GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_route.yaml
+GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_reuse_attention.yaml
+```
+
+Compare `train/logkv_replay_calls`, `train/logkv_attn_fwd_calls`, `train/tokens_per_sec`, and peak CUDA allocated and reserved bytes in each preset's `training_metrics.jsonl`. The experiment retains the attention outputs and packing plans on the forward device. The BF16 outputs alone account for 9 GiB per rank at 256K, batch one, and 36 layers.
+
 The formal training and evaluation presets use matching K and B′ and separate checkpoint paths. For example, K=12 training and the single-device and grouped evaluation paths use these commands.
 
 ```bash

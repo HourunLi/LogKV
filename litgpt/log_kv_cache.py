@@ -7707,6 +7707,8 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
     write payloads and state until this graph's backward completes.
     When a Block checkpoint has LogKV routing contexts installed, its recompute
     reuses the original op-log instead of calculating routing decisions again.
+    With attention reuse enabled, recompute takes the saved output and packing
+    plans directly. Backward still rebuilds the cache block by block.
     Both replay passes share CPU-only parsed schedules owned by this graph;
     neither old K/V nor device addresses are retained in these schedules.
     Cost: one extra streaming pass plus the per-block backwards.
@@ -7735,6 +7737,7 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
     """
 
     @staticmethod
+    @torch.no_grad()
     def forward(ctx, q, k, v, cache, scale, train_block, second_order_scale, k_raw=None, span_ends=None):
         commit_k_raw = k if k_raw is None else k_raw
         ctx.input_count = len(ctx.needs_input_grad)
@@ -7764,19 +7767,16 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
             cache.gamma_literals, cache.gamma_cue_guard, cache.gamma_query_cue, cache.gamma_query_pool_tokens,
             cache.retention_head, cache._retention_tag,
         )
-        checkpoint_log = checkpoint_route_replay(cache, signature)
+        checkpoint_log, saved_attention = checkpoint_route_replay(cache, signature) or (None, None)
         updates = (_SemanticReplayUpdates() if checkpoint_log is None else checkpoint_log[4]) if cache.semantic_replay_updates else None
-        # Token-major backing lets the output projection flatten heads as a view.
-        output = None
-        attention_plans = []
-        # Explicit no_grad: the memory guarantee of this whole scheme rests on
-        # this pass recording nothing (Function.forward already runs detached;
-        # this makes the invariant local and future-proof).
-        with torch.no_grad():
+        needs_op_log = cache.semantic_clusters and cache.K_max > 1
+        if saved_attention is None:
+            # Token-major backing lets the output projection flatten heads as a view.
+            output = None
+            plan_tensors = []
             if updates is not None:
                 updates.wait(q.device)
             cache.reset_parameters()
-            needs_op_log = cache.semantic_clusters and cache.K_max > 1
             if needs_op_log and checkpoint_log is None:
                 cache.begin_op_log()
             # Own the flag rather than trusting the caller, and set it AFTER
@@ -7799,7 +7799,7 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
                 plan = None
                 if cache.semantic_clusters:
                     plan = cache._semantic_attention_plan()
-                attention_plans.append(plan)
+                    plan_tensors.extend(plan)
                 part = log_kv_chunk_attention(
                     cache, q[:, :, start:end], k[:, :, start:end], v[:, :, start:end],
                     scale, second_order_scale, attention_plan=plan,
@@ -7821,6 +7821,8 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
                         span_ends=[row[start:end] for row in ctx.span_ends] if ctx.span_ends is not None else None,
                     )
                 start = end
+        else:
+            output, plan_tensors = saved_attention
         if checkpoint_log is None:
             op_log, op_log_len = cache.take_op_log() if needs_op_log else (None, None)
             op_log_host = getattr(cache, "_last_op_log_host", None) if needs_op_log else None
@@ -7831,12 +7833,14 @@ class LogKVStreamTrainingAttention(torch.autograd.Function):
             if replay_plans is not None:
                 op_log_host = replay_plans.host_log
             record = (op_log, op_log_len, op_log_host, replay_plans)
-            checkpoint_record_routes(cache, signature, record + ((updates,) if updates is not None else ()))
+            checkpoint_record_routes(
+                cache, signature, record + ((updates,) if updates is not None else ()),
+                attention_output=output, plan_tensors=plan_tensors,
+            )
         else:
             op_log, op_log_len, op_log_host, replay_plans = checkpoint_log[:4]
         # Use saved tensors so autograd releases plan storage after backward
         # (and still supports retain_graph), just like the saved Q/K/V.
-        plan_tensors = [tensor for plan in attention_plans if plan is not None for tensor in plan]
         ctx.update_tensor_offset = 3 + int(k_raw is not None) + len(plan_tensors)
         ctx.update_flushes = updates.flushes if updates is not None else None
         ctx.update_config = (cache.semantic_centroid_backend, cache.v2_replay_config,
