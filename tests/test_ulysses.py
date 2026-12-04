@@ -2,7 +2,7 @@ import os
 import sys
 from copy import deepcopy
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -11,6 +11,7 @@ import torch.distributed as dist
 from litgpt.config import Config
 from litgpt.log_kv_cache import LogKVStreamTrainingAttention, log_kv_chunk_attention
 from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
+from litgpt.log_kv_timing import HOST_STATS, ROUTE_PROFILE_STAGES, logkv_begin_step, logkv_take_host_stats
 from litgpt.model import Block, GPT
 from litgpt.ulysses import Ulysses
 
@@ -52,6 +53,34 @@ def test_zero_pool_matches_recorded_replay():
     q, k, v = (torch.zeros(1, h, 8, 128) for h in (4, 2, 2))
     with pytest.raises(ValueError, match="semantic_replay_updates"):
         LogKVStreamTrainingAttention.apply(q, k, v, cache, 0.1, 8, 0., k)
+
+
+def test_zero_pool_route_profile_counts_only_forward(monkeypatch):
+    torch.manual_seed(54)
+    event = Mock()
+    event.elapsed_time.return_value = 1.0
+    monkeypatch.setattr(torch.cuda, "Event", Mock(return_value=event))
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock())
+    synchronize = Mock()
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
+
+    model = small_model()
+    model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
+    inputs = torch.randint(41, (1, 512))
+    logkv_begin_step(profile_cuda=True, device="cuda:0")
+    try:
+        loss = model(inputs).square().mean()
+        forward_calls = {f"{stage}_n": HOST_STATS[f"{stage}_n"] for stage in ROUTE_PROFILE_STAGES}
+        loss.backward()
+        synchronize.assert_not_called()
+    finally:
+        stats = logkv_take_host_stats()
+
+    synchronize.assert_called_once_with(torch.device("cuda:0"))
+    assert {name: stats[name] for name in forward_calls} == forward_calls
+    assert stats["route_assign_n"] == stats["route_readback_n"] == stats["route_commit_n"] == stats["route_n"] > 0
+    assert min(stats["route_beta_n"], stats["route_shared_append_n"], stats["route_update_record_n"]) > 0
+    assert stats["replay_n"] == stats["route_n"]
 
 
 def two_ranks(rank, rendezvous):

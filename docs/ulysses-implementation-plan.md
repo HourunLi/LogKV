@@ -63,6 +63,14 @@ The smoke presets use the Qwen3-8B base checkpoint and the existing packed 256K 
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_smoke_batch4.yaml
 ```
 
+The batch-one routing preset warms up on step 1 and profiles step 2 on eight GPUs.
+
+```bash
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_route.yaml
+```
+
+The rank-zero `training_metrics.jsonl` reports host seconds, CUDA spans and call counts for uncapped attach assignment, readback and commit, shared-ladder append, Beta compaction, the Triton shared-tier kernel, and saving update records. Host readback time includes the wait for previously queued GPU work. Commit and append are inclusive, and the deferred shared-tier kernel can start after commit. Divide a bucket's seconds by `train/logkv_route_calls` for its average cost per forward flush.
+
 The formal training and evaluation presets use matching K and B′ and separate checkpoint paths. For example, K=12 training and the single-device and grouped evaluation paths use these commands.
 
 ```bash

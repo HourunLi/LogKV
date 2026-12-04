@@ -38,7 +38,7 @@ from litgpt.model import GPT
 from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
 from litgpt.utils import get_log_kv_second_order_scale, load_checkpoint
 from litgpt.log_kv_timing import (
-    CACHE_STAGES, STEP_STAGES, logkv_begin_step, logkv_take_host_stats, logkv_timed,
+    CACHE_STAGES, ROUTE_PROFILE_STAGES, STEP_STAGES, logkv_begin_step, logkv_take_host_stats, logkv_timed,
 )
 import random
 import numpy as np
@@ -1535,8 +1535,9 @@ def main(
             metrics_txt = " | ".join(f"{k}: {v:.4f}" for k, v in sorted(avgs.items()))
             if metrics_txt:
                 metrics_txt = metrics_txt + " | "
+            cache_stages = CACHE_STAGES + (ROUTE_PROFILE_STAGES if kv["cuda_profiled"] else ())
             kv_txt = "logKV_host: " + " + ".join(
-                f"{stage} {kv[stage + '_s']:.3f}s/{kv[stage + '_n']}" for stage in CACHE_STAGES
+                f"{stage} {kv[stage + '_s']:.3f}s/{kv[stage + '_n']}" for stage in cache_stages
             ) + " | "
             fabric.print(
                 f"[{now.strftime('%H:%M:%S')}] "
@@ -1560,14 +1561,14 @@ def main(
             ))
             if kv["cuda_profiled"]:
                 fabric.print("logKV_cuda: " + " | ".join(
-                    f"{stage} {kv[stage + '_cuda_s']:.3f}s" for stage in CACHE_STAGES
+                    f"{stage} {kv[stage + '_cuda_s']:.3f}s" for stage in cache_stages
                 ))
                 fabric.print("step_cuda (inclusive): " + " | ".join(
                     f"{stage} {kv[stage + '_cuda_s']:.3f}s" for stage in STEP_STAGES if stage != "data"
                 ))
             timing_metrics = {"train/step_host_s": step_time, "train/logkv_cuda_profiled": int(kv["cuda_profiled"])}
-            for stage in CACHE_STAGES + STEP_STAGES:
-                prefix = "logkv" if stage in CACHE_STAGES else "step"
+            for stage in cache_stages + STEP_STAGES:
+                prefix = "logkv" if stage in cache_stages else "step"
                 timing_metrics[f"train/{prefix}_host_{stage}_s"] = kv[f"{stage}_s"]
                 timing_metrics[f"train/{prefix}_{stage}_calls"] = kv[f"{stage}_n"]
                 if kv["cuda_profiled"] and stage != "data":

@@ -4,6 +4,9 @@ CUDA spans include stream idle/wait time, not just kernel execution. Model-level
 forward/backward spans contain the LogKV spans; never add the two sets together.
 alpha_select covers span selection inside route (do not add that part to the
 route total again) plus the post-flush score prefetch, which runs outside route.
+The detailed route spans are inclusive too. In particular, route_commit can
+contain route_shared_append, which can contain route_beta and route_update_record.
+The host route_readback span includes the wait for previously queued GPU work.
 """
 
 from contextlib import contextmanager
@@ -15,8 +18,11 @@ import torch
 CACHE_STAGES = ("route", "replay", "plan", "pack", "attn_fwd", "attn_bwd", "alpha_select", "ulysses",
                 "checkpoint_record", "checkpoint_reload", "checkpoint_input_save", "checkpoint_input_reload",
                 "replay_plan_build")
+ROUTE_PROFILE_STAGES = ("route_assign", "route_readback", "route_commit", "route_shared_append", "route_beta",
+                        "route_shared_tier", "route_update_record")
 STEP_STAGES = ("data", "forward", "backward", "optimizer")
-HOST_STATS = {f"{stage}_{suffix}": 0 for stage in CACHE_STAGES + STEP_STAGES for suffix in ("s", "n")}
+_ALL_STAGES = CACHE_STAGES + ROUTE_PROFILE_STAGES + STEP_STAGES
+HOST_STATS = {f"{stage}_{suffix}": 0 for stage in _ALL_STAGES for suffix in ("s", "n")}
 _events = []
 _device = None
 
@@ -34,7 +40,10 @@ def logkv_begin_step(*, profile_cuda=False, device=None):
 
 
 @contextmanager
-def logkv_timed(stage, *, cuda=True):
+def logkv_timed(stage, *, cuda=True, enabled=True):
+    if not enabled or (_device is None and stage in ROUTE_PROFILE_STAGES):
+        yield
+        return
     stream = start = end = None
     if cuda and _device is not None:
         stream = torch.cuda.current_stream(_device)
@@ -58,7 +67,7 @@ def logkv_take_host_stats():
     out["cuda_profiled"] = _device is not None
     if _device is not None:
         torch.cuda.synchronize(_device)
-        for stage in CACHE_STAGES + STEP_STAGES:
+        for stage in _ALL_STAGES:
             out[f"{stage}_cuda_s"] = 0.0
         for stage, start, end in _events:
             out[f"{stage}_cuda_s"] += start.elapsed_time(end) / 1000.0

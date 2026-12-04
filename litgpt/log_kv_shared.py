@@ -4,6 +4,7 @@ import torch
 
 from litgpt.beta_log_kv import merge_blocks
 from litgpt.log_kv_int8 import ladder_rows, store_rows
+from litgpt.log_kv_timing import logkv_timed
 
 
 def _cat(a, b):
@@ -81,7 +82,8 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     if cache._replaying_updates and replay is None:
         raise RuntimeError("missing shared ladder decisions")
     if record:
-        saved = tuple(cache._active_updates.save(x) if x is not None else None for x in block)
+        with logkv_timed("route_update_record"):
+            saved = tuple(cache._active_updates.save(x) if x is not None else None for x in block)
 
     from litgpt.log_kv_cache import _fused_on, _triton_updates
     fused = _triton_updates() if _fused_on(block[0]) else None
@@ -153,15 +155,17 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         cuts = None if replay is None else next(replay)
         stats = getattr(cache, "beta_cut_stats", None)
         limit = 2 ** (ell + 2)
-        if fused is None:
-            stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats)
-        else:
-            stage, cuts = fused.shared_beta(compact, cuts, limit, stats, lengths)
+        with logkv_timed("route_beta", enabled=replay is None):
+            if fused is None:
+                stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats)
+            else:
+                stage, cuts = fused.shared_beta(compact, cuts, limit, stats, lengths)
         if replay is None:
             decisions.append(cuts)
         lengths = lengths // 2
     if record:
-        refs = [cache._active_updates.save(x, owned=True) if torch.is_tensor(x) else x for x in decisions]
-        cache._update_actions.append(("shared", (tuple(lanes), tuple(counts), refs), saved))
+        with logkv_timed("route_update_record"):
+            refs = [cache._active_updates.save(x, owned=True) if torch.is_tensor(x) else x for x in decisions]
+            cache._update_actions.append(("shared", (tuple(lanes), tuple(counts), refs), saved))
     if replay is not None and next(replay, None) is not None:
         raise RuntimeError("unused shared ladder replay decision")

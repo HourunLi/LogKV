@@ -60,7 +60,9 @@ def test_host_counts_span_accumulation_and_reset_without_cuda_calls():
         assert result["attn_fwd_n"] == 32  # forward and backward reconstruction
         assert result["attn_bwd_n"] == 16
         assert result["attn_s"] == result["plan_s"] + result["pack_s"]
-        inactive = {"alpha_select", "checkpoint_record", "checkpoint_reload"}
+        assert all(result[f"{stage}_n"] == 0 for stage in timing.ROUTE_PROFILE_STAGES)
+        inactive = {"alpha_select", "ulysses", "checkpoint_record", "checkpoint_reload",
+                    "checkpoint_input_save", "checkpoint_input_reload"}
         assert all(result[stage + "_s"] > 0 for stage in timing.CACHE_STAGES if stage not in inactive)
         assert all(result[stage + "_n"] == 0 for stage in inactive)
         cleared = timing.logkv_take_host_stats()
@@ -115,10 +117,11 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
 
     def begin(**kwargs):
         selections.append(kwargs["profile_cuda"])
-        timing.logkv_begin_step()  # CUDA lifecycle is covered separately.
+        timing.logkv_begin_step(profile_cuda=kwargs["profile_cuda"], device="cuda:0")
 
     def forward(*args, **kwargs):
-        advance(1)
+        with timing.logkv_timed("route_assign"):
+            advance(1)
         return torch.tensor(1., requires_grad=True)
 
     def save(path, **kwargs):
@@ -139,14 +142,14 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
         global_step=2, max_steps=4, training_finished=False, step_active=False,
         profile_steps={3}, micro_batch_idx=0, gradient_accumulation_steps=2,
         loader_iter=iter([torch.ones(1, 5)] * 4), context_length=4, data_epoch=1, num_epochs=1, synthetic_kit=None,
-        log_kv_dense_mode=False, use_fsdp=use_fsdp, fsdp_low_memory=low_memory,
+        log_kv_dense_mode=False, use_fsdp=use_fsdp, fsdp_low_memory=low_memory, ulysses=None,
         fabric=fabric, model=model, optimizer=optimizer, step_stats=step_stats,
         log_kv_second_order_warmup_steps=0, log_kv_second_order_scale=0., entropy_chunk_size=4,
         get_log_kv_second_order_scale=lambda *args: 0., get_lr=lambda *args: .1,
         total_steps=4, warmup_steps=0, learning_rate=.1, min_lr=0.,
         time=SimpleNamespace(perf_counter=lambda: clock[0]), datetime=datetime,
         logkv_begin_step=begin, logkv_timed=timing.logkv_timed, logkv_take_host_stats=timing.logkv_take_host_stats,
-        CACHE_STAGES=timing.CACHE_STAGES, STEP_STAGES=timing.STEP_STAGES,
+        CACHE_STAGES=timing.CACHE_STAGES, ROUTE_PROFILE_STAGES=timing.ROUTE_PROFILE_STAGES, STEP_STAGES=timing.STEP_STAGES,
         save_ckpt=True, save_interval=3, save_path="unused", _unique_save_dir=lambda path: path,
         _save_training_checkpoint=save,
         torch=torch, json=json, run_start_step=2, run_time_s=0., run_tokens=0,
@@ -155,7 +158,11 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
     )
     speed_helper = next(node for node in source.body
                         if isinstance(node, ast.FunctionDef) and node.name == "_training_speed_metrics")
-    exec(compile(ast.Module(body=[speed_helper, loop], type_ignores=[]), "demo.py", "exec"), scope)
+    event = Mock()
+    event.elapsed_time.return_value = 1.0
+    with patch.object(torch.cuda, "Event", return_value=event), \
+            patch.object(torch.cuda, "current_stream"), patch.object(torch.cuda, "synchronize"):
+        exec(compile(ast.Module(body=[speed_helper, loop], type_ignores=[]), "demo.py", "exec"), scope)
     assert selections == [True, False]  # resumed global steps 3 and 4
     assert [call.kwargs["enabled"] for call in fabric.no_backward_sync.call_args_list] == (
         [False] * 4 if use_fsdp and low_memory else [True, False, True, False]
@@ -175,6 +182,9 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
         assert metrics["train/tokens_per_sec_per_device"] == pytest.approx(8 / 9)
     rows = [json.loads(line) for line in scope["speed_log_path"].read_text().splitlines()]
     assert [row["step"] for row in rows] == [3, 4]
+    assert rows[0]["train/logkv_route_assign_calls"] == 2
+    assert rows[0]["train/logkv_cuda_route_assign_s"] == pytest.approx(.002)
+    assert "train/logkv_route_assign_calls" not in rows[1]
     assert rows[-1]["train/run_time_s"] == 18
     assert rows[-1]["train/run_tokens"] == 16
     assert rows[-1]["train/container_host_peak_bytes"] == 80

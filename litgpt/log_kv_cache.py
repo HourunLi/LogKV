@@ -2085,7 +2085,8 @@ class LogStructuredKVCache(nn.Module):
         """
         if self.shared_tier:
             from litgpt.log_kv_shared import append_shared
-            append_shared(self, lanes, counts, block, replay_cuts)
+            with logkv_timed("route_shared_append", enabled=replay_cuts is None):
+                append_shared(self, lanes, counts, block, replay_cuts)
             return
         if self.beta_adaptive_merge and self._replaying_updates and replay_cuts is None:
             raise RuntimeError("Beta update replay requires recorded compaction cuts")
@@ -5304,35 +5305,37 @@ class LogStructuredKVCache(nn.Module):
         width = max(n_seed, 1)
         slots = np.where(np.arange(width) < n_free[..., None],
                          np.argsort(alive, axis=-1, kind="stable")[..., :width], self.K_max)
-        metadata = _upload(np.concatenate((order.reshape(-1), counts, slots.reshape(-1), n_free.reshape(-1))), dev)
-        cut = np.cumsum([order.size, n_batch, slots.size])
-        order_t = metadata[:cut[0]].view(n_batch, tokens)
-        counts_t, slots_t = metadata[cut[0]:cut[1]], metadata[cut[1]:cut[2]].view(slots.shape)
-        n_free_t = metadata[cut[2]:].view(n_batch, n_groups)
+        with logkv_timed("route_assign"):
+            metadata = _upload(np.concatenate((order.reshape(-1), counts, slots.reshape(-1), n_free.reshape(-1))), dev)
+            cut = np.cumsum([order.size, n_batch, slots.size])
+            order_t = metadata[:cut[0]].view(n_batch, tokens)
+            counts_t, slots_t = metadata[cut[0]:cut[1]], metadata[cut[1]:cut[2]].view(slots.shape)
+            n_free_t = metadata[cut[2]:].view(n_batch, n_groups)
 
-        fused = (_triton_route() if _fused_on(dev) and self.semantic_capacity_beta == 0.0
-                 and k_raw.dtype in (torch.float16, torch.bfloat16, torch.float32) else None)
-        assign = None
-        if n_seed or fused is None:
-            assign = self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
-                                                      n_free_t, n_seed, group_start, device_result=True)
-        # During partial seeding, keep the fused assignment arithmetic for groups already full in every row.
-        full = np.asarray(self._semantic_alive, dtype=bool).all(axis=(0, 2)) if group_start is None else None
-        if fused is not None and (not n_seed or (full is not None and full.any())):
-            self._semantic_sync_device_scalars()
-            indices = None if not n_seed else _upload(np.flatnonzero(np.tile(full, self.batch_size)), dev)
-            def active(tensor):
-                return tensor if indices is None else tensor.index_select(0, indices)
-            fast = fused.attach_assign(
-                active(k_raw.detach()), active(positions), active(order_t), active(counts_t), active(lanes(self.centroid)),
-                active(lanes(self.alive)), active(lanes(self.p_hi_c)), active(lanes(self.s_h)),
-                self.seg_eta, self.seg_g0, self.cluster_lambda_rel,
-            )
-            if indices is None:
-                assign = fast
-            else:
-                assign.index_copy_(0, indices, fast)
-        return assign.cpu().numpy(), order, counts
+            fused = (_triton_route() if _fused_on(dev) and self.semantic_capacity_beta == 0.0
+                     and k_raw.dtype in (torch.float16, torch.bfloat16, torch.float32) else None)
+            assign = None
+            if n_seed or fused is None:
+                assign = self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
+                                                          n_free_t, n_seed, group_start, device_result=True)
+            # During partial seeding, keep the fused assignment arithmetic for groups already full in every row.
+            full = np.asarray(self._semantic_alive, dtype=bool).all(axis=(0, 2)) if group_start is None else None
+            if fused is not None and (not n_seed or (full is not None and full.any())):
+                self._semantic_sync_device_scalars()
+                indices = None if not n_seed else _upload(np.flatnonzero(np.tile(full, self.batch_size)), dev)
+                def active(tensor):
+                    return tensor if indices is None else tensor.index_select(0, indices)
+                fast = fused.attach_assign(
+                    active(k_raw.detach()), active(positions), active(order_t), active(counts_t),
+                    active(lanes(self.centroid)), active(lanes(self.alive)), active(lanes(self.p_hi_c)),
+                    active(lanes(self.s_h)), self.seg_eta, self.seg_g0, self.cluster_lambda_rel,
+                )
+                if indices is None:
+                    assign = fast
+                else:
+                    assign.index_copy_(0, indices, fast)
+        with logkv_timed("route_readback"):
+            return assign.cpu().numpy(), order, counts
 
     def _semantic_attach_plan_torch(self, k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed,
                                     group_start=0, *, device_result=False):
@@ -5384,6 +5387,7 @@ class LogStructuredKVCache(nn.Module):
         assign = assign.to(torch.int8)
         return assign if device_result else assign.cpu().numpy()
 
+    @logkv_timed("route_commit")
     def _semantic_attach_commit(self, assign, order, counts, k_raw, v, positions, positions_host, *, record, group=None):
         """Commit attach decisions: one stable sort gives the (lane, cluster, position) plan."""
         n_batch, n_groups = assign.shape[:2]
@@ -5796,14 +5800,15 @@ class LogStructuredKVCache(nn.Module):
             self._update_actions = []
             try:
                 self._route_and_flush_batch(*args, **kwargs)
-                state = tuple(updates.save(getattr(self, name)) for name in self._UPDATE_DEVICE_FIELDS)
-                host_state = tuple(_copy_host(getattr(self, name)) for name in self._UPDATE_HOST_FIELDS)
-                ready = None
-                if k.is_cuda:
-                    ready = torch.cuda.Event()
-                    ready.record(torch.cuda.current_stream(k.device))
-                updates.flushes[key] = (signature, tuple(self._update_actions), state, host_state, starts,
-                                       _copy_host(self._op_log_len_host), ready)
+                with logkv_timed("route_update_record"):
+                    state = tuple(updates.save(getattr(self, name)) for name in self._UPDATE_DEVICE_FIELDS)
+                    host_state = tuple(_copy_host(getattr(self, name)) for name in self._UPDATE_HOST_FIELDS)
+                    ready = None
+                    if k.is_cuda:
+                        ready = torch.cuda.Event()
+                        ready.record(torch.cuda.current_stream(k.device))
+                    updates.flushes[key] = (signature, tuple(self._update_actions), state, host_state, starts,
+                                           _copy_host(self._op_log_len_host), ready)
             finally:
                 self._update_actions = None
 

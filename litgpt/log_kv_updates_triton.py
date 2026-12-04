@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from litgpt.log_kv_timing import logkv_timed
+
 
 _FIELDS = (0, 1, 2, 8, 9, 10, 11, 12)
 
@@ -740,14 +742,18 @@ def shared_tier_batch(cache, jobs):
         raise ValueError("shared tier sort key exceeds its cluster, position or slot field")
     scales = (cache.level_k_scale, cache.level_v_scale) if cache.real_int8 else (fields[2], fields[2])
     dirty = cache.sim_round_ladder
-    _shared_tier[(len(unique),)](tuple(fields[i] for i in _FIELDS), payload, scales, dirty if dirty is not None else fields[2], cache.tier_cluster, steps,
-                                 group, offsets, order, clusters, cache.K_max, cache.B, cache.L_alloc, cap,
-                                 triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
-                                 triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
-                                 num_warps=8, enable_fp_fusion=False)
+    with logkv_timed("route_shared_tier", enabled=not replay):
+        _shared_tier[(len(unique),)](
+            tuple(fields[i] for i in _FIELDS), payload, scales, dirty if dirty is not None else fields[2],
+            cache.tier_cluster, steps, group, offsets, order, clusters, cache.K_max, cache.B, cache.L_alloc, cap,
+            triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
+            triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
+            num_warps=8, enable_fp_fusion=False,
+        )
     if not replay:
-        for dest, source in zip(parts, steps.split(sizes)):
-            dest.copy_(source)
+        with logkv_timed("route_update_record"):
+            for dest, source in zip(parts, steps.split(sizes)):
+                dest.copy_(source)
 
 
 @triton.jit

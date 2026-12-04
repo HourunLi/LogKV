@@ -32,7 +32,12 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
     dense = name in {"dense_niah_base.yaml", "eval_long_dense.yaml", "eval_full_dense.yaml"}
     if not dense:
         assert cfg["fsdp_low_memory"] is True
-        expected_batch = 16 if name.startswith(("arc_v2_", "eval_v2_final")) else 128
+        expected_batch = 16 if name.startswith(("arc_v2_", "eval_v2_final", "arc_ulysses_", "eval_ulysses_")) else 128
+        expected_batch = {
+            "arc_ulysses_256k_smoke_batch1.yaml": 1,
+            "arc_ulysses_256k_smoke_batch4.yaml": 4,
+            "arc_ulysses_256k_profile_route.yaml": 1,
+        }.get(name, expected_batch)
         assert cfg["global_batch_size"] == expected_batch and cfg["micro_batch_size"] == 1
         assert cfg["arch_name"] == "Qwen/Qwen3-8B-Base" and cfg["ckpt_dir"] == BASE_8B
     else:
@@ -55,6 +60,7 @@ def test_8b_batch_is_valid_for_64_ranks():
     setup = compile(ast.Module(body=main.body[start + 1:stop], type_ignores=[]), "demo.py", "exec")
     scope = dict(fabric=SimpleNamespace(world_size=64, print=lambda *args: None),
                  global_batch_size=cfg["global_batch_size"], micro_batch_size=cfg["micro_batch_size"],
+                 _o=lambda name, default: cfg.get(name, default), ulysses_size=1, ulysses_selection_size=None,
                  use_fsdp=True, fsdp_low_memory=cfg["fsdp_low_memory"])
     exec(setup, scope)
     assert scope["gradient_accumulation_steps"] == 2
