@@ -3,6 +3,7 @@ import sys
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
+import warnings
 
 import pytest
 import torch
@@ -57,15 +58,27 @@ def test_zero_pool_matches_recorded_replay():
 
 
 def test_zero_pool_profile_separates_route_and_replay_with_attention_reuse(monkeypatch):
+    from litgpt.log_kv_pack import pack_mid_kv
+
     torch.manual_seed(54)
     event = Mock()
     event.elapsed_time.return_value = 1.0
     cuda = Mock()
     cuda.Event.return_value = event
+    cuda.get_sync_debug_mode.return_value = 0
+
+    def warn_on_sync(mode):
+        if mode == "warn":
+            warnings.warn("called a synchronizing CUDA operation", stacklevel=1)
+
+    cuda.set_sync_debug_mode.side_effect = warn_on_sync
     monkeypatch.setattr("litgpt.log_kv_timing.torch", Mock(device=torch.device, cuda=cuda))
+    monkeypatch.setenv("LOGKV_CACHE_DIAGNOSTICS", "1")
+    monkeypatch.setenv("RANK", "0")
 
     model = small_model()
     model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
+    cache = model.transformer.h[0].attn.kv_cache
     apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
     enable_logkv_checkpoint_replay(model, Block, reuse_attention_output=True)
     inputs = torch.randint(41, (1, 512))
@@ -76,6 +89,8 @@ def test_zero_pool_profile_separates_route_and_replay_with_attention_reuse(monke
                          for stage in CACHE_PROFILE_STAGES if stage.startswith("route_")}
         assert HOST_STATS["replay_shared_append_n"] == 0
         loss.backward()
+        current = torch.zeros_like(cache.recent_k[:, :, :1])
+        packed, _ = pack_mid_kv(cache, cache._semantic_attention_plan(), current, current, 136)
         cuda.synchronize.assert_not_called()
     finally:
         stats = logkv_take_host_stats()
@@ -88,6 +103,15 @@ def test_zero_pool_profile_separates_route_and_replay_with_attention_reuse(monke
     assert stats["replay_shared_append_n"] == stats["route_shared_append_n"]
     assert stats["replay_shared_append_s"] > 0
     assert stats["replay_shared_append_cuda_s"] == pytest.approx(stats["replay_shared_append_n"] / 1000)
+    diag = stats["cache_diagnostics"]
+    assert diag["rows"]["route"] == diag["rows"]["replay"]
+    assert diag["rows"]["replay"]["appends"] == stats["replay_shared_append_n"]
+    assert min(diag["rows"]["replay"][key] for key in ("computed_rows", "moved_rows")) > 0
+    assert diag["packed_prefix_rows_per_block"] == [packed.size(0) * packed.size(1) * (packed.size(2) - 1)]
+    assert {warn["phase"]: warn["calls"] for warn in diag["sync_warnings"]} == {
+        "route": stats["route_n"], "replay": stats["replay_n"],
+    }
+    cuda.set_sync_debug_mode.assert_called_with(0)
 
 
 def test_zero_pool_checkpoint_attention_reuse_matches_loss_and_gradients():

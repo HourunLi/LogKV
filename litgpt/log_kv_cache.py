@@ -60,7 +60,7 @@ from torch.backends.cuda import SDPAParams, can_use_flash_attention
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
 
-from litgpt.log_kv_timing import HOST_STATS as LOGKV_HOST_STATS, logkv_take_host_stats, logkv_timed
+from litgpt.log_kv_timing import HOST_STATS as LOGKV_HOST_STATS, logkv_cache_diagnostics, logkv_take_host_stats, logkv_timed
 from litgpt.log_kv_checkpoint import checkpoint_record_routes, checkpoint_route_replay
 
 from litgpt.log_kv_position import (
@@ -5702,7 +5702,9 @@ class LogStructuredKVCache(nn.Module):
     def _flush_with_replay(self, *args, **kwargs) -> None:
         self._mid_decode_state = None
         replay = any(kwargs.get(name) is not None for name in ("replay_op_log", "replay_op_log_host"))
-        with logkv_timed("replay" if replay else "route"):
+        phase = "replay" if replay else "route"
+        diagnostics = logkv_cache_diagnostics(self)
+        with logkv_timed(phase), diagnostics.warn_on_sync(phase) if diagnostics else contextlib.nullcontext():
             updates = self._active_updates
             if updates is None:
                 return self._route_and_flush_batch(*args, **kwargs)

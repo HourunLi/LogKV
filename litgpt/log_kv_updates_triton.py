@@ -9,7 +9,7 @@ import torch
 import triton
 import triton.language as tl
 
-from litgpt.log_kv_timing import logkv_timed
+from litgpt.log_kv_timing import logkv_cache_diagnostics, logkv_timed
 
 
 _FIELDS = (0, 1, 2, 8, 9, 10, 11, 12)
@@ -750,6 +750,11 @@ def shared_tier_batch(cache, jobs):
             triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
             num_warps=8, enable_fp_fusion=False,
         )
+    diagnostics = logkv_cache_diagnostics(cache)
+    if diagnostics is not None:
+        phase = "replay" if replay else "route"
+        diagnostics.rows[phase]["moved_rows"] += len(steps)
+        diagnostics.tier_merges[phase].append(steps[:, 0])
     if not replay:
         with logkv_timed("route_update_record"):
             for dest, source in zip(parts, steps.split(sizes)):

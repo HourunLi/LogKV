@@ -9,8 +9,11 @@ contain route_shared_append, which can contain route_beta and route_update_recor
 The host route_readback span includes the wait for previously queued GPU work.
 """
 
+from collections import Counter
 from contextlib import contextmanager
+import os
 import time
+import warnings
 
 import torch
 
@@ -25,11 +28,62 @@ _ALL_STAGES = CACHE_STAGES + CACHE_PROFILE_STAGES + STEP_STAGES
 HOST_STATS = {f"{stage}_{suffix}": 0 for stage in _ALL_STAGES for suffix in ("s", "n")}
 _events = []
 _device = None
+_diagnostics = None
+
+
+class _CacheDiagnostics:
+    def __init__(self):
+        self.cache = None
+        self.rows = {phase: Counter() for phase in ("route", "replay")}
+        self.tier_merges = {phase: [] for phase in self.rows}
+        self.prefix_rows = []
+        self.sync_sites = Counter()
+
+    @contextmanager
+    def warn_on_sync(self, phase):
+        mode = torch.cuda.get_sync_debug_mode()
+        warn_always = torch.is_warn_always_enabled()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            torch.set_warn_always(True)
+            try:
+                torch.cuda.set_sync_debug_mode("warn")
+                yield
+            finally:
+                torch.cuda.set_sync_debug_mode(mode)
+                torch.set_warn_always(warn_always)
+        for warning in caught:
+            if "called a synchronizing CUDA operation" in str(warning.message):
+                self.sync_sites[phase, warning.filename, warning.lineno] += 1
+            else:
+                warnings.warn_explicit(warning.message, warning.category, warning.filename, warning.lineno)
+
+    def report(self):
+        for phase, parts in self.tier_merges.items():
+            if parts:
+                self.rows[phase]["computed_rows"] += int(torch.count_nonzero(torch.cat(parts) >= 0).item())
+        return {
+            "rows": self.rows,
+            "packed_prefix_rows_per_block": self.prefix_rows,
+            "sync_warnings": [
+                {"phase": phase, "file": file, "line": line, "calls": calls}
+                for (phase, file, line), calls in sorted(self.sync_sites.items())
+            ],
+        }
+
+
+def logkv_cache_diagnostics(cache):
+    if _diagnostics is not None and cache.shared_tier:
+        if _diagnostics.cache is None:
+            _diagnostics.cache = cache
+        if _diagnostics.cache is cache:
+            return _diagnostics
+    return None
 
 
 def logkv_begin_step(*, profile_cuda=False, device=None):
     """Reset once per optimizer step, before its first accumulation micro-batch."""
-    global _device
+    global _device, _diagnostics
     if _events:
         raise RuntimeError("consume LogKV CUDA timings before beginning another step")
     HOST_STATS.update(dict.fromkeys(HOST_STATS, 0))
@@ -37,6 +91,8 @@ def logkv_begin_step(*, profile_cuda=False, device=None):
     if _device is not None and _device.type != "cuda":
         _device = None
         raise ValueError("log_kv_profile_steps requires a CUDA training device")
+    _diagnostics = (_CacheDiagnostics() if _device is not None and os.environ.get("RANK", "0") == "0"
+                    and os.environ.get("LOGKV_CACHE_DIAGNOSTICS") == "1" else None)
 
 
 @contextmanager
@@ -62,7 +118,7 @@ def logkv_timed(stage, *, cuda=True, enabled=True):
 
 def logkv_take_host_stats():
     """Consume counters; only selected profiling steps synchronize the GPU."""
-    global _device
+    global _device, _diagnostics
     out = dict(HOST_STATS)
     out["cuda_profiled"] = _device is not None
     if _device is not None:
@@ -71,6 +127,9 @@ def logkv_take_host_stats():
             out[f"{stage}_cuda_s"] = 0.0
         for stage, start, end in _events:
             out[f"{stage}_cuda_s"] += start.elapsed_time(end) / 1000.0
+    if _diagnostics is not None:
+        out["cache_diagnostics"] = _diagnostics.report()
+        _diagnostics = None
     # Compatibility for consumers of the old combined input-preparation metric.
     out["attn_s"] = out["plan_s"] + out["pack_s"]
     out["attn_n"] = out["pack_n"]

@@ -4,7 +4,7 @@ import torch
 
 from litgpt.beta_log_kv import merge_blocks
 from litgpt.log_kv_int8 import ladder_rows, store_rows
-from litgpt.log_kv_timing import logkv_timed
+from litgpt.log_kv_timing import logkv_cache_diagnostics, logkv_timed
 
 
 def _cat(a, b):
@@ -54,6 +54,11 @@ def _tier(cache, lane, rows, plans, replay):
         steps = next(replay)
     if len(steps) != len(rows[0]):
         raise RuntimeError("shared tier replay length mismatch")
+    diagnostics = logkv_cache_diagnostics(cache)
+    if diagnostics is not None:
+        counts = diagnostics.rows["route" if replay is None else "replay"]
+        counts["computed_rows"] += sum(left >= 0 for left, _ in steps)
+        counts["moved_rows"] += len(steps)
     start = 0
     for i in range(len(steps) + 1):
         if i < len(steps) and steps[i][0] < 0:
@@ -81,6 +86,11 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     replay = iter(replay_data) if replay_data is not None else None
     if cache._replaying_updates and replay is None:
         raise RuntimeError("missing shared ladder decisions")
+    diagnostics = logkv_cache_diagnostics(cache)
+    row_counts = diagnostics.rows["route" if replay is None else "replay"] if diagnostics is not None else None
+    if row_counts is not None:
+        row_counts["appends"] += 1
+        row_counts["computed_rows"] += block[0].size(0)
     if record:
         with logkv_timed("route_update_record"):
             saved = tuple(cache._active_updates.save(x) if x is not None else None for x in block)
@@ -123,6 +133,8 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         else:
             pool = stage
         store_rows(cache, fields, write, _take(pool, survive))
+        if row_counts is not None:
+            row_counts["moved_rows"] += write.numel()
         if clear.numel():
             for target in fields:
                 if target is not None:
@@ -160,6 +172,8 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
                 stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats)
             else:
                 stage, cuts = fused.shared_beta(compact, cuts, limit, stats, lengths)
+        if row_counts is not None:
+            row_counts["computed_rows"] += stage[0].size(0)
         if replay is None:
             decisions.append(cuts)
         lengths = lengths // 2

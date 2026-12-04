@@ -1585,6 +1585,10 @@ def main(
             timing_metrics.update(speed_metrics)
             if fabric.global_rank == 0:
                 fabric.log_dict(timing_metrics, step=global_step + 1)
+                cache_diagnostics = {}
+                if "cache_diagnostics" in kv:
+                    cache_diagnostics["logkv_cache_diagnostics"] = kv["cache_diagnostics"]
+                    print(f"LogKV cache diagnostics: {json.dumps(kv['cache_diagnostics'])}", flush=True)
                 host_metrics = {}
                 if container_memory is not None and global_step + 1 == max_steps:
                     host_metrics = container_memory.finish()
@@ -1593,7 +1597,7 @@ def main(
                     speed_log.write(json.dumps({
                         "step": global_step + 1, "run_start_step": run_start_step,
                         "timestamp": now.isoformat(), "world_size": fabric.world_size,
-                        **timing_metrics, **host_metrics,
+                        **timing_metrics, **host_metrics, **cache_diagnostics,
                     }) + "\n")
             for name, val in avgs.items():
                 fabric.log(f"train/{name}", val, step=global_step + 1)

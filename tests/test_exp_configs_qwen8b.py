@@ -38,6 +38,8 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
             "arc_ulysses_256k_smoke_batch4.yaml": 4,
             "arc_ulysses_256k_profile_route.yaml": 1,
             "arc_ulysses_256k_profile_reuse_attention.yaml": 1,
+            "arc_ulysses_256k_profile_reuse_attention_u4.yaml": 2,
+            "arc_ulysses_256k_profile_reuse_attention_u2.yaml": 4,
         }.get(name, expected_batch)
         assert cfg["global_batch_size"] == expected_batch and cfg["micro_batch_size"] == 1
         assert cfg["arch_name"] == "Qwen/Qwen3-8B-Base" and cfg["ckpt_dir"] == BASE_8B

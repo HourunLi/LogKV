@@ -63,6 +63,18 @@ def test_adaptive_compaction_conserves_mass_and_never_crosses_lanes():
             torch.testing.assert_close(first, second, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_beta_layout_copy_does_not_use_a_blocking_transfer():
+    lengths = [0, 6, 0, 2]
+    mode = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        layout = make_layout(lengths, "cuda")
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+    torch.testing.assert_close(layout.cpu(), make_layout(lengths, "cpu"), rtol=0, atol=0)
+
+
 def test_compaction_loss_never_exceeds_fixed_pairs():
     torch.manual_seed(83)
     block = list(entry_block([0] * 40, torch.randint(1, 10, (40,)).tolist()))

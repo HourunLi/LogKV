@@ -1,0 +1,5 @@
+config: arc_ulysses_256k_profile_reuse_attention.yaml
+expid: qwen8b-256k-ulysses-k12-profile-reuse-attention-u4
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-profile-reuse-attention-u4
+ulysses_size: 4
+global_batch_size: 2

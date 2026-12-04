@@ -80,6 +80,10 @@ GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_reuse_atte
 
 Compare `train/logkv_replay_calls`, `train/logkv_attn_fwd_calls`, `train/tokens_per_sec`, and peak CUDA allocated and reserved bytes in each preset's `training_metrics.jsonl`. The experiment retains the attention outputs and packing plans on the forward device. The BF16 outputs alone account for 9 GiB per rank at 256K, batch one, and 36 layers.
 
+Beta layouts use the same pinned, non-blocking upload as the rest of the ladder indices. To diagnose remaining synchronization, run B once with `LOGKV_CACHE_DIAGNOSTICS=1`. The step-2 `logkv_cache_diagnostics` entry covers the first shared-tier cache on rank zero. It records route and replay warnings detected by PyTorch, append input and merge-result rows, copy-only survivor and tier-insertion stores, and allocated packed prefix rows per backward block across local KV groups. The prefix count includes masked padding and excludes the current chunk. Use the append counts for per-append averages.
+
+For the throughput sweep, leave diagnostics disabled and run B with the reuse-attention preset at size 8 and its `_u4` and `_u2` variants. The presets use global batches 1, 2 and 4, so each group runs one microstep per optimizer step. Compare step-2 global throughput, peak memory and replay append time per call. The warm steps select different ranges of the same manifest as global batch changes.
+
 The formal training and evaluation presets use matching K and B′ and separate checkpoint paths. For example, K=12 training and the single-device and grouped evaluation paths use these commands.
 
 ```bash

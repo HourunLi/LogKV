@@ -6,6 +6,8 @@ import torch
 
 def make_layout(lengths, device):
     """Host-known lane boundaries; columns are input start, width, output start."""
+    from litgpt.log_kv_cache import _upload
+
     lengths = np.asarray(lengths, dtype=np.int64)
     if np.any((lengths < 0) | (lengths % 2 != 0)):
         raise ValueError("Beta compaction requires even nonnegative lane lengths")
@@ -15,7 +17,7 @@ def make_layout(lengths, device):
     widths = np.minimum(4, np.repeat(lengths, groups) - offsets)
     # Vectorize the host schedule and transfer it once, without per-group
     # Python objects or device-to-host reads of the chosen cuts.
-    return torch.from_numpy(np.column_stack((starts, widths, starts // 2))).to(device)
+    return _upload(np.column_stack((starts, widths, starts // 2)), device)
 
 
 def _group_inputs(block, layout):

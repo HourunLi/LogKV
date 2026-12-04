@@ -14,6 +14,7 @@ from torch.autograd.function import once_differentiable
 from litgpt.log_kv_cache import _fused_on
 from litgpt.log_kv_int8 import exact_prefix, read_ladder
 from litgpt.log_kv_position import materialize_anchor_keys
+from litgpt.log_kv_timing import logkv_cache_diagnostics
 
 
 @lru_cache(maxsize=1)
@@ -126,6 +127,10 @@ def pack_mid_kv(cache, plan, k, v, dim, *, backend=None, buffers=None, skip_pool
         if len(buffers) != 2 or any(buf.ndim != 4 or buf.shape[:2] != k.shape[:2] or buf.size(2) < length or buf.size(3) != dim
                or not buf.is_contiguous() or buf.dtype != k.dtype or buf.device != k.device for buf in buffers):
             raise ValueError("decode workspace does not match the packed layout")
+    diagnostics = logkv_cache_diagnostics(cache)
+    if diagnostics is not None and torch.is_grad_enabled():
+        prefix = plan[0].size(-1) + cache.alpha_count + cache.recent_count
+        diagnostics.prefix_rows.append(k.size(0) * k.size(1) * prefix)
     return _PackMidKV.apply(
         k, v, cache, plan, dim, backend, buffers, skip_pooled, recent_start,
     )
