@@ -142,8 +142,9 @@ fi
 echo "🔍 正在从 $CONFIG_FILE 中提取配置..."
 
 # 支持 `config:` 继承；arc.yaml 这类薄入口本身不再重复写 save_path。
-RAW_SAVE_DIR=$(python - "${CONFIG_FILE}" <<'EOF'
+LAUNCH_SETTINGS=$("${PYTHON_BIN}" - "${CONFIG_FILE}" <<'EOF'
 import os
+import shlex
 import sys
 
 import yaml
@@ -158,9 +159,19 @@ def load(path):
     return cfg
 
 
-print(load(sys.argv[1]).get("save_path"))
+path = sys.argv[1]
+cfg = load(path)
+eval_config = cfg.get("post_train_eval_config")
+for name, value in (
+    ("RAW_SAVE_DIR", cfg.get("save_path") or ""),
+    ("CONFIG_WORLD_SIZE", cfg.get("expected_world_size") or ""),
+    ("POST_TRAIN_EVAL_CONFIG", os.path.join(os.path.dirname(path), eval_config) if eval_config else ""),
+    ("CONFIG_POST_TRAIN_EVAL_SUITES", ",".join(cfg.get("eval_suites") or [])),
+):
+    print(f"{name}={shlex.quote(str(value))}")
 EOF
-)
+) || exit 1
+eval "${LAUNCH_SETTINGS}"
 eval SAVE_DIR="\"${RAW_SAVE_DIR}\""
 
 # 安全检查：如果没提取到，立刻报错退出
@@ -170,6 +181,15 @@ if [ -z "$SAVE_DIR" ] || [ "$SAVE_DIR" == "None" ]; then
 fi
 
 echo "✅ 成功提取模型保存路径: ${SAVE_DIR}"
+
+if [ -n "${CONFIG_WORLD_SIZE}" ] && [ "${CONFIG_WORLD_SIZE}" != "$((NUM_NODES * GPUS_PER_NODE))" ]; then
+    echo "❌ ${CONFIG_FILE} 要求 ${CONFIG_WORLD_SIZE} 张卡，当前为 ${NUM_NODES} 节点 × ${GPUS_PER_NODE} 卡。" >&2
+    exit 1
+fi
+if [ -n "${POST_TRAIN_EVAL_CONFIG}" ] && [ ! -f "${POST_TRAIN_EVAL_CONFIG}" ]; then
+    echo "❌ 找不到评测配置 ${POST_TRAIN_EVAL_CONFIG}" >&2
+    exit 1
+fi
 
 # ==============================================================================
 # 从训练 YAML（跟随 'config:' 继承）提取注意力设置，
@@ -340,7 +360,7 @@ checkpoint_exists() {
 }
 
 checkpoint_finished() {
-    python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" <<'EOF'
+    python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" "${POST_TRAIN_EVAL_CONFIG}" <<'EOF'
 import os
 import sys
 
@@ -348,6 +368,7 @@ import yaml
 
 
 save_dir = sys.argv[1]
+require_final_step = bool(sys.argv[4])
 try:
     max_steps = int(float(sys.argv[2] or 0))
 except (TypeError, ValueError):
@@ -360,7 +381,7 @@ except (TypeError, ValueError):
 meta_path = os.path.join(save_dir, "checkpoint_meta.yaml")
 if not os.path.exists(meta_path):
     # 兼容旧产物：过去 save_path/lit_model.pth 只在最终保存时才出现。
-    sys.exit(0)
+    sys.exit(int(require_final_step))
 
 with open(meta_path, encoding="utf-8") as f:
     meta = yaml.safe_load(f) or {}
@@ -372,6 +393,8 @@ try:
     global_step = int(meta.get("global_step", -1))
 except (TypeError, ValueError):
     global_step = -1
+if require_final_step:
+    sys.exit(0 if max_steps > 0 and global_step >= max_steps and meta.get("finished", False) else 1)
 try:
     completed_epochs = int(meta.get("completed_epochs", -1))
 except (TypeError, ValueError):
@@ -419,10 +442,15 @@ print(
 EOF
 }
 
-if [ "${TRAIN_ONLY}" = true ]; then
+if [ "${TRAIN_ONLY}" = true ] && [ -z "${POST_TRAIN_EVAL_CONFIG}" ]; then
     BENCHMARKS=${BENCHMARKS:-none}
     NIAH_BENCHMARKS=${NIAH_BENCHMARKS:-none}
     EVAL_LENGTHS=${EVAL_LENGTHS:-none}
+fi
+
+if [ -n "${POST_TRAIN_EVAL_CONFIG}" ] && { [ "${SAVE_CKPT}" != true ] || [ "${MAX_STEPS}" -le 0 ]; }; then
+    echo "❌ post_train_eval_config 需要 save_ckpt: true 和正整数 max_steps。" >&2
+    exit 1
 fi
 
 # 流水线前置检查：eval 阶段固定评测 ${SAVE_DIR}，如果既没有现成权重、
@@ -542,6 +570,27 @@ else
     echo "⏩ checkpoint 状态：$(checkpoint_step_label)"
     echo "================================================="
 
+    if [ -n "${POST_TRAIN_EVAL_CONFIG}" ]; then
+        "${PYTHON_BIN}" - "${CONFIG_FILE}" <<'PY_CPT_DATASET' || exit 1
+import sys
+
+from demo import _load_yaml_config, build_train_dataset, expand_env_vars
+
+cfg = expand_env_vars(_load_yaml_config(sys.argv[1], ""))
+if cfg.get("ulysses_size", 1) > 1:
+    required = cfg["max_steps"] * cfg["global_batch_size"]
+    dataset = build_train_dataset(
+        context_length=cfg["context_length"], seed=cfg.get("data_shuffle_seed", 42),
+        tok_dir=cfg.get("tokenizer_dir") or cfg.get("resume_dir") or cfg["ckpt_dir"],
+        data_dir=cfg["data_dir"], dataset_dir=cfg.get("dataset_dir", "data"),
+        data_mix_yaml=cfg.get("data_mix_yaml"), indexed=True,
+    )
+    selection_size = cfg.get("ulysses_selection_size")
+    dataset.select_cpt_blocks(required if selection_size is None else selection_size, required)
+    print(f"CPT dataset preflight passed: {required:,} distinct blocks")
+PY_CPT_DATASET
+    fi
+
     if [ "${ENABLE_TENSORBOARD}" == "true" ]; then
         if ! check_tensorboard >/dev/null 2>&1; then
             echo "🔧 ${PYTHON_BIN} 的 Lightning TensorBoard 后端不可用，正在安装并复检..."
@@ -611,6 +660,21 @@ if checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
         echo "   请在 ${CONFIG_FILE} 中设置 tokenizer_dir 指向基座模型 tokenizer 目录，或手动复制 tokenizer 文件。"
         exit 1
     fi
+fi
+
+if [ -n "${POST_TRAIN_EVAL_CONFIG}" ]; then
+    if ! checkpoint_finished; then
+        echo "❌ CPT 尚未保存最终 checkpoint，跳过评测。$(checkpoint_step_label)" >&2
+        exit 1
+    fi
+    echo "🧭 [Node ${NODE_RANK}] CPT 已完成，按 ${POST_TRAIN_EVAL_CONFIG} 启动评测。"
+    # eval.sh prepends the same CUDA and library paths before launching.
+    PATH="${PATH#/usr/local/cuda-12.8/bin:}" \
+        LD_LIBRARY_PATH="${LD_LIBRARY_PATH#/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64:}" \
+        PYTHON_BIN="${PYTHON_BIN}" GPUS_PER_NODE="${GPUS_PER_NODE}" \
+        EVAL_MASTER_PORT="${EVAL_MASTER_PORT}" NIAH_MASTER_PORT="${NIAH_MASTER_PORT}" \
+        EVAL_CHECKPOINT_DIR="${SAVE_DIR}" EVAL_SUITES="${EVAL_SUITES:-${CONFIG_POST_TRAIN_EVAL_SUITES}}" \
+        exec bash eval.sh "${POST_TRAIN_EVAL_CONFIG}"
 fi
 
 # ==============================================================================

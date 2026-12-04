@@ -722,9 +722,11 @@ def main(
                 "eval_log_kv_* YAML keys are no longer supported; train and eval share the same LogKV config. "
                 f"Remove: {', '.join(_banned)}"
             )
-        _valid = set(inspect.signature(main).parameters)
+        _valid = set(inspect.signature(main).parameters) | {
+            "config", "eval_lengths", "eval_suites", "expected_world_size", "post_train_eval_config",
+        }
         for _k in _yaml:
-            if _k not in ("config", "eval_lengths") and _k not in _valid:
+            if _k not in _valid:
                 print(f"[demo] WARNING: unknown YAML key ignored: {_k}")
 
     def _o(name, current):

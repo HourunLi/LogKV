@@ -1,0 +1,17 @@
+config: arc_ulysses_256k_k12.yaml
+expid: qwen8b-256k-ulysses-k12-gb8-2k
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k
+tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen8b-256k-ulysses-k12-gb8-2k
+
+expected_world_size: 64
+global_batch_size: 8
+max_steps: 2000
+ulysses_selection_size: 16000
+warmup_steps: 100
+save_interval: 400
+checkpoint_reuse_attention_output: true
+checkpoint_input_gpu_layers: 12
+checkpoint_route_gpu_layers: 18
+
+post_train_eval_config: eval_ulysses_k12.yaml
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]

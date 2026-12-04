@@ -34,6 +34,7 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         assert cfg["fsdp_low_memory"] is True
         expected_batch = 16 if name.startswith(("arc_v2_", "eval_v2_final", "arc_ulysses_", "eval_ulysses_")) else 128
         expected_batch = {
+            "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
             "arc_ulysses_256k_smoke_batch1.yaml": 1,
             "arc_ulysses_256k_smoke_batch4.yaml": 4,
             "arc_ulysses_256k_profile_route.yaml": 1,
