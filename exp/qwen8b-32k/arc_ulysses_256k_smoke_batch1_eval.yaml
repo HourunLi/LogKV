@@ -6,6 +6,7 @@ expected_world_size: 8
 ulysses_selection_size: 1
 save_ckpt: true
 checkpoint_reuse_attention_output: true
+smoke_memory_log: false
 log_kv_profile_steps: []
 
 post_train_eval_config: eval_ulysses_k12_smoke.yaml
