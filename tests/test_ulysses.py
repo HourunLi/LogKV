@@ -1,5 +1,7 @@
 import os
+import sys
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -126,6 +128,50 @@ def two_ranks(rank, rendezvous):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 def test_two_rank_zero_pool_training_and_cached_eval(tmp_path):
     torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"),), nprocs=2, join=True)
+
+
+def check_cpt_selection(rank, root):
+    import numpy as np
+    from litdata.streaming import TokensLoader
+    from torch.utils.data import DataLoader, Subset
+
+    # Match the launcher so demo imports the root data.py, ahead of tests/data.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from demo import IndexedBlocks
+
+    dist.init_process_group("gloo", init_method=f"file://{root / 'rendezvous'}", rank=rank, world_size=2)
+    try:
+        dataset = IndexedBlocks(str(root / "chunks"), item_loader=TokensLoader(block_size=5), shuffle=True, seed=42)
+        expected = np.load(root / "block_ids.npy", allow_pickle=False)
+        assert len(dataset) < len(expected)
+        actual = dataset.select_cpt_blocks(size=len(expected), requested=4)
+        np.testing.assert_array_equal(actual, expected)
+        loader = DataLoader(Subset(dataset, actual[:4].tolist()), batch_size=1, num_workers=1)
+        for (index, tokens), block_id in zip(loader, expected[:4], strict=True):
+            assert index.item() == block_id
+            torch.testing.assert_close(tokens, torch.full_like(tokens, int(block_id)))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_two_rank_cpt_selection_matches_offline_manifest(tmp_path):
+    pytest.importorskip("litdata")
+    import numpy as np
+    from litdata.streaming import StreamingDataset, TokensLoader
+    from litdata.streaming.writer import BinaryWriter
+
+    chunks = str(tmp_path / "chunks")
+    writer = BinaryWriter(chunks, chunk_bytes=400, item_loader=TokensLoader())
+    for index in range(97):
+        writer.add_item(index, torch.full((5,), index, dtype=torch.int32))
+    writer.done()
+    writer.merge()
+    offline = StreamingDataset(chunks, item_loader=TokensLoader(block_size=5), shuffle=True, seed=42)
+    assert len(offline) == 97
+    np.save(tmp_path / "block_ids.npy", np.random.default_rng(42).choice(len(offline), size=60, replace=False))
+
+    torch.multiprocessing.spawn(check_cpt_selection, args=(tmp_path,), nprocs=2, join=True)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(

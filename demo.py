@@ -377,6 +377,15 @@ class IndexedBlocks(StreamingDataset):
         block = super().__getitem__(index)
         return (index if isinstance(index, int) else index.index), block
 
+    def select_cpt_blocks(self, size: int, requested: int) -> np.ndarray:
+        from litdata.utilities.env import _WorkerEnv
+
+        # The reader counts global blocks. StreamingDataset.__len__ counts this rank's share.
+        total = len(self._create_cache(worker_env=_WorkerEnv.detect()))
+        if not requested <= size <= total:
+            raise ValueError(f"Ulysses needs {requested} samples, selection has {size}, dataset has {total}")
+        return np.random.default_rng(self.seed).choice(total, size=size, replace=False)
+
 
 def indexed_insertion(rows, indices, kit, prob, seed, facts, questions):
     if kit is None:
@@ -1169,9 +1178,8 @@ def main(
         requested = max_steps * global_batch_size
         if ulysses is not None:
             size = requested if ulysses_selection_size is None else int(ulysses_selection_size)
-            if not requested <= size <= len(train_dataset):
-                raise ValueError(f"Ulysses needs {requested} samples, selection has {size}, dataset has {len(train_dataset)}")
-            block_ids = np.random.default_rng(data_shuffle_seed).choice(len(train_dataset), size=size, replace=False)
+            block_ids = train_dataset.select_cpt_blocks(size, requested)
+            fabric.print(f"Ulysses block selection: {size} blocks, sha256={block_hash(block_ids)}")
         else:
             block_ids = np.load(root / "block_ids.npy", allow_pickle=False)
             if block_hash(block_ids) != subset_digest:
