@@ -10,8 +10,9 @@
 当前默认：attach 路由、K=12、recent/flush=2048、精确池 256 token、片段上限 64 token、
 Beta 两项开启、Gamma 第 0 层重排、最轻对顶层合并与 cue（开头 64 个 token）开启、mid anchor、
 一阶 attention。精确池从原 B=128 的预算中扣除，实际 B 由代码计算。训练/评测入口对语义簇默认开启
-Alpha/Beta/Gamma、关闭 unified；YAML 写 `log_kv_alpha_exact_tokens: 0` 关闭 Alpha、Beta 与 cue，
-`log_kv_beta_*: false` 只关 Beta，`log_kv_gamma_level0_reinsert: false` 与
+Alpha/Beta/Gamma、关闭 unified。`log_kv_alpha_exact_tokens: 0` 关闭 Alpha 精确池及其准入打分，
+共享顶层配置可通过 `log_kv_beta_adaptive_merge: true` 保留 Beta 自适应合并。
+`log_kv_gamma_level0_reinsert: false` 与
 `log_kv_gamma_top_merge: fold` 恢复旧梯子，`log_kv_gamma_cue_tokens: 0` 关闭 cue，
 `log_kv_semantic_unified_route: true` 切回 unified 对照。更早的实验 YAML 显式写回各自训练时的开关。
 attach + Alpha + Beta + Gamma 本身尚无评测结果；精确槽选择是启发式（cue 只在 RULER 代理上验证过），
@@ -31,6 +32,117 @@ attach + Alpha + Beta + Gamma 本身尚无评测结果；精确槽选择是启�
 | [全程 SWA 对照](docs/swa-niah-comparison.md) | 同权重、同持久缓存字节预算的比较口径 |
 | [评测指标与性能口径](docs/evaluation-metrics.md) | 槽位、字节、峰值、训练吞吐与 prefill/decode 时延 |
 | [Baseline 选型记录](docs/baselines.md) | 论文目标、候选分类、公开实现、优先级与公平比较 |
+| [Ulysses 实现说明](docs/ulysses-implementation-plan.md) | 序列切分、KV head 交换、缓存重放和评测请求分配 |
+
+## Ulysses 256K CPT 与评测
+
+Ulysses 用 8 张卡共同处理一条 256K 序列。组内每卡在投影、MLP 等计算中负责 32K 个 token。
+每层进入 attention 时，经 `all_to_all` 交换 Q/K/V，每卡获得覆盖整条序列的 1 个 KV 组及其 4 个 Q 头。
+各卡按全局位置顺序以 2K 为块做 attention，再 append 和 flush。下一块读取更新后的本层缓存。
+attention 输出经第二次 `all_to_all` 切回序列布局。不同 Ulysses 组处理独立样本，训练继续使用 FSDP `FULL_SHARD`。
+
+### 正式 CPT 与单机 smoke
+
+在 ModelArts 的仓库根目录用 `bash majob.sh <yaml>` 启动。环境沿用 `niahLogKV` 的 `torch218`、HF 缓存、CUDA 和 NCCL 设置。
+
+| 作业 | ModelArts 资源 | 全局 batch | 优化器步 | 输出目录名 |
+| --- | --- | ---: | ---: | --- |
+| 正式 CPT | 8 节点 × 8 卡，8 个 Ulysses 组 | 8 | 2000 | `qwen8b-256k-ulysses-k12-gb8-2k` |
+| 流程 smoke | 1 节点 × 8 卡，1 个 Ulysses 组 | 1 | 1 | `qwen8b-256k-ulysses-k12-smoke-batch1-eval` |
+
+```bash
+# 正式 CPT + 全量评测
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml
+
+# 单机跑通训练、保存和六档长文本评测
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_smoke_batch1_eval.yaml
+```
+
+两套配置都从 Qwen3-8B-Base 开始，每组每个 microstep 读 1 条序列，梯度累积为 1。
+正式 CPT 使用已有的 256K packed ProLong 数据，开训前检查 16,000 个不同数据块，训练预算约 41.94 亿 token。
+第 400、800、1200、1600 个优化器步保存 `step_<步数>/`，同时更新根目录的续训 checkpoint。
+第 2000 步在根目录保存最终 checkpoint。Smoke 读取 1 个数据块，在第 1 步结束后保存，关闭高频 `Host memory` 日志。
+核对实际配置和输出路径可看启动日志中的 `Training batch` 和 `Training speed metrics`。
+
+单机有三份只训练一步的 smoke 配置。8 卡组成一个 Ulysses 组，每个 microstep 共同处理一条 256K 序列。
+
+| 配置 | 一次更新累计 | 用途 |
+| --- | ---: | --- |
+| [batch1](exp/qwen8b-32k/arc_ulysses_256k_smoke_batch1.yaml) | 1 条 | 最小前向、反向和优化器更新检查 |
+| [batch4](exp/qwen8b-32k/arc_ulysses_256k_smoke_batch4.yaml) | 4 条 | 检查梯度累积、主机内存、CUDA 峰值和 offload 耗时 |
+| [batch16](exp/qwen8b-32k/arc_ulysses_256k_smoke_batch16.yaml) | 16 条 | 验证单机 600 步 CPT 对照的单步负载 |
+
+```bash
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_smoke_batch4.yaml
+```
+
+三份只训练的 smoke 均关闭 checkpoint 保存。验证训练、保存和评测联动时，使用上面的流程 smoke。
+[单机 600 步对照](exp/qwen8b-32k/arc_ulysses_256k_k12.yaml) 使用全局 batch16 和 9,600 个不同数据块。
+选块使用 LitData **全局索引**和固定 seed。三份只训练的 smoke 取这份有序清单的前缀，流程 smoke 单独选 1 块，
+64 卡正式 CPT 单独选 16,000 块。只有对齐同一数据集、seed 和选择数量时，才比较启动日志的
+`Ulysses block selection` SHA-256 与旧预计算的 `block_ids_sha256`。
+
+Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进程通信、梯度和选块。
+8 卡 CUDA 路径和 256K 峰值用 ModelArts smoke 验证。
+
+`majob.sh` 检查最终 checkpoint 与 `checkpoint_meta.yaml` 的完成步数，再通过 `post_train_eval_config`
+让 `eval.sh` 评测本次 `save_path` 下的权重。已有完成产物时，重跑同一命令直接进入评测。
+单独运行 `eval.sh` 时可用 `EVAL_CHECKPOINT_DIR` 指向要评测的 CPT 目录。
+
+### 评测范围和并行方式
+
+两个入口的评测都用 `ulysses_size: 8`。正式作业最多同时评测 8 条独立请求，单机 smoke 一次评测 1 条。
+正式配置先跑完整主线和主线 NIAH，再按 32K、64K、128K、256K、512K、1M 逐档配置窗口和 YaRN。
+长文本包括 RULER、BABILong、LongBench v2、逐轮问、总 PPL、Books PPL 和 InfiniteBench。
+InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。主线使用完整样本，长文本每任务默认上限 100 条。
+结果写入 `evaluate/ulysses_zero_pool_k12/`。 [正式评测配置](exp/qwen8b-32k/eval_ulysses_k12.yaml)
+
+Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本各评 1 条 `niah_turns`，验证长上下文预填充和
+在同一份 KV 缓存上逐轮生成。结果写入 `evaluate/ulysses_zero_pool_k12_smoke_long/long<L>/`。
+从结果 JSON 的 `inference_metrics.generate_until[0].context_len` 核对模型实际处理的上下文 token 数。
+[Smoke 评测配置](exp/qwen8b-32k/eval_ulysses_k12_smoke.yaml)
+
+同一份 CPT 权重可用 [单卡参考配置](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) 评测，`ulysses_size: 1`
+表示每张卡处理独立请求。该配置默认读单机 600 步训练目录，评测 64 卡正式 CPT 权重时用 `EVAL_CHECKPOINT_DIR` 指向正式输出。
+单卡能容纳目标长度时，优先用它跑多样本基准。单条 512K 或 1M 请求显存不足，或需测单请求 prefill 延迟时，可用 8 卡 Ulysses。
+分组评测在每卡复制模型权重、按 KV 组切分缓存。Prefill 每层通信两次，单 token decode 每层做一次 `all_gather`，
+因此要分别测 prefill 和 decode。比较压缩比例时用各卡独立 KV 分片的常驻字节总和，峰值显存看最大 rank。
+[评测入口](eval.py) · [KV 字节口径](docs/evaluation-metrics.md)
+
+### 当前缓存策略
+
+正式 K=12 配置用 B′=740，另外两组 K=24、48 分别用 B′=370、185。近期窗口、训练块、prefill 块和 flush 粒度都是
+2,048 token。精确池与 sink token 容量为 0，surprisal 与其预计算均关闭。近期 KV 仍逐 token 保留，历史走 attach 路由、
+Beta 自适应合并和组内共享顶层，摘要在 attention 中按 `log(w)` 计入质量。评测以 `direct_int8` 存储历史条目。
+当前分组评测入口要求零精确池，单卡路径可以在同一 CPT 权重上开启现有 Alpha 选段方式。
+
+### 评测精确池的后续设计
+
+以下是尚未实现的设计。先复用零池 CPT 权重，在单卡评测路径验证按 KV 组维护的逐 token 副本池。
+
+- Beta 或共享顶层实际选定合并后，在覆盖输入前提名 `mass=1 → mass>1` 的条目。单独升层的 singleton 等到首次有损合并再提名。 [首次合并诊断](unused/niah_surprisal.py)
+- 每层每组固定 `P` 个槽，用候选 K/V 与合并结果的归一化误差打分。按 flush 把候选与已有池条目一起选 top `P`，同分按位置决定。入池条目也照常并入阶梯，attention 同时可读逐 token 副本和摘要。淘汰时直接释放池槽。
+- 阶梯 singleton 的 K 已做 RoPE。复制到池后，PyTorch 打包与 Triton 融合解码都要按 post-RoPE K 读取。实体 int8 的副本逐 token 存储，仍有量化误差。
+- 先用 K=12、同一 checkpoint 做零池和有池的同常驻 KV 字节对照。池槽计入同一预算并重新计算 B′，阶梯继续覆盖已入池的历史。若收益成立，再接入 8 卡路径，每张卡独立维护自己 KV 组的条目。
+
+### 重放与训练计时
+
+训练反向用前向记录的路由、Beta 切点和共享顶层合并决定恢复历史 KV。前向使用压缩历史。反向时，当前 2K 块的 Q/K/V
+和 Ulysses 交换可传梯度，历史 KV 作为常量读入，后续块的 loss 在历史缓存边界停止梯度。
+两个入口都开启 `checkpoint_reuse_attention_output`，用前向保留的 attention 输出和打包计划省去 Block checkpoint 重算中的
+一次流式 attention。实际 attention backward 仍重建所需缓存。每卡有 12 层 checkpoint 输入和 18 层路由记录留在 GPU，
+其余对应张量走 CPU offload。保留的 BF16 attention 输出在 256K、36 层、u8 下约占 9 GiB/卡。
+[Checkpoint 实现](litgpt/log_kv_checkpoint.py)
+
+共享阶梯每层把范围索引、`order` 和 Beta layout 打包，通过一次非阻塞上传送入 GPU。小型 CPU 对照的缓存、loss 和梯度逐元素一致。
+合并上传前的基线来自单机 8 卡 u8 的第 2 步，整步 **141.57 秒**，`replay_shared_append` **4608 次、主机 6.339 ms/次**。
+可用 `arc_ulysses_256k_profile_reuse_attention.yaml` 复测同一口径，合并上传的端到端收益待同配置 CUDA A/B 确认。
+[共享阶梯实现](litgpt/log_kv_shared.py)
+
+训练日志的 `Time (slowest rank)` 是当前步的耗时，`run` 是本次作业已完成各步的累计时间。
+`logKV_host` 是 rank 0 的阶段计时，包含在前向和反向总时间内。64 卡作业已观察到第 1 步 **754.23 秒**、
+第 2/3 步 **126.64/137.94 秒**，前三步累计 **1018.81 秒**。这些日志覆盖起跑和热步，后续出盘和全量评测需要各自的完成记录。
+用 `training_metrics.jsonl` 的热步及相同 GPU 分组做性能比较。
 
 ## 运行入口
 
@@ -70,10 +182,10 @@ BENCHMARKS=none NIAH_BENCHMARKS=none \
 1.7B 配置每卡 micro batch 为 1、全局 batch 为 32，单机 1/2/4/8 卡分别累积 32/16/8/4 次；
 多机按全部进程数计算。无法整除时在加载模型前报错，不静默改变全局 batch。
 
-8B 训练配置 `exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml` 完整声明训练与 LogKV 参数，
-8B 的训练与评测配置只在 `exp/qwen8b-32k/` 内继承。全局 batch 为 64、每卡 micro batch 为 1，
-64 个训练进程时累积 1 次，单机 1/2/4/8 卡分别累积 64/32/16/8 次。
-8B CPT 的训练目标为 2000 个优化器步（`max_steps: 2000`）；中断后从本实验 checkpoint 自动续训。
+8B 的 32K CPT 配置 `exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml` 完整声明训练与 LogKV 参数，
+8B 的训练与评测配置只在 `exp/qwen8b-32k/` 内继承。该 32K 配置的全局 batch 为 128、每卡 micro batch 为 1，
+64 个训练进程时累积 2 次，单机 1/2/4/8 卡分别累积 128/64/32/16 次。
+训练目标为 2000 个优化器步（`max_steps: 2000`），中断后从本实验 checkpoint 自动续训。
 
 8B 启用 `fsdp_low_memory: true`：使用 `FULL_SHARD`，前向后重新分片参数，并在每个 micro-batch
 反向后同步和分片梯度，避免梯度累积期间常驻完整参数与梯度。同时关闭 AdamW 的 `foreach`
