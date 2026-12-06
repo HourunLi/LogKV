@@ -7,16 +7,14 @@
 重复压缩（只重排第 0 层），让饱和顶层合并最轻的相邻对，并在精确池选片段时给重复开头指令里
 稀有 token 的片段加分（cue）。目标是固定簇数与窗口大小下 O(log N) 的推理 KV 存储。
 
-当前默认：attach 路由、K=12、recent/flush=2048、精确池 256 token、片段上限 64 token、
-Beta 两项开启、Gamma 第 0 层重排、最轻对顶层合并与 cue（开头 64 个 token）开启、mid anchor、
-一阶 attention。精确池从原 B=128 的预算中扣除，实际 B 由代码计算。训练/评测入口对语义簇默认开启
-Alpha/Beta/Gamma、关闭 unified。`log_kv_alpha_exact_tokens: 0` 关闭 Alpha 精确池及其准入打分，
-共享顶层配置可通过 `log_kv_beta_adaptive_merge: true` 保留 Beta 自适应合并。
-`log_kv_gamma_level0_reinsert: false` 与
-`log_kv_gamma_top_merge: fold` 恢复旧梯子，`log_kv_gamma_cue_tokens: 0` 关闭 cue，
-`log_kv_semantic_unified_route: true` 切回 unified 对照。更早的实验 YAML 显式写回各自训练时的开关。
-attach + Alpha + Beta + Gamma 本身尚无评测结果；精确槽选择是启发式（cue 只在 RULER 代理上验证过），
-收益需实测确认。
+本分支的 8B、256K 流程见 [Ulysses CPT 与评测](#ulysses-256k-cpt-与评测)。该流程关闭精确池和
+surprisal，使用 attach 路由、Beta 自适应合并、post-RoPE K 和组内共享顶层。
+
+[1.7B 语义簇配置](exp/qwen1.7b-32k/arc_semantic_fast.yaml) 保留带 Alpha、Beta 和 Gamma 的 32K 实验路线。
+它采用 K=12、2K recent/flush、256 个精确 token、64-token 片段上限、mid anchor 和一阶 attention。精确池从
+原 B=128 的预算中扣除，实际阶梯宽度由代码计算。Beta 自适应合并与 Alpha 的新颖度打分有独立的开关。
+精确池设为 0 时，Ulysses 的共享顶层配置仍通过 `log_kv_beta_adaptive_merge: true` 启用自适应合并。
+`log_kv_semantic_unified_route: true` 用于 unified 路由对照，其他算法选项见 [共享算法规格](docs/algorithm-spec.md)。
 
 ## 文档
 
@@ -30,9 +28,9 @@ attach + Alpha + Beta + Gamma 本身尚无评测结果；精确槽选择是启�
 | [统一路由实现](docs/semantic-unified-routing.md) | 可选 unified 路由的 Ward/半径公式、增量更新和数值约束 |
 | [位置与注意力](docs/position.md) | pre-RoPE 内容、mid/multi 锚点、质量偏置 |
 | [全程 SWA 对照](docs/swa-niah-comparison.md) | 同权重、同持久缓存字节预算的比较口径 |
-| [评测指标与性能口径](docs/evaluation-metrics.md) | 槽位、字节、峰值、训练吞吐与 prefill/decode 时延 |
+| [评测指标与性能口径](docs/evaluation-metrics.md) | 常驻 KV 字节、显存峰值、训练吞吐和 prefill/decode 时延 |
 | [Baseline 选型记录](docs/baselines.md) | 论文目标、候选分类、公开实现、优先级与公平比较 |
-| [Ulysses 实现说明](docs/ulysses-implementation-plan.md) | 序列切分、KV head 交换、缓存重放和评测请求分配 |
+| [Ulysses 实现设计](docs/ulysses-implementation-plan.md) | 序列切分、KV head 交换、缓存重放和评测请求分配 |
 
 ## Ulysses 256K CPT 与评测
 
@@ -43,7 +41,7 @@ attention 输出经第二次 `all_to_all` 切回序列布局。不同 Ulysses �
 
 ### 正式 CPT 与单机 smoke
 
-在 ModelArts 的仓库根目录用 `bash majob.sh <yaml>` 启动。环境沿用 `niahLogKV` 的 `torch218`、HF 缓存、CUDA 和 NCCL 设置。
+在 ModelArts 的仓库根目录运行启动脚本。运行环境使用 Bash 4+，沿用 `niahLogKV` 的 `torch218`、HF 缓存、CUDA 和 NCCL 设置。
 
 | 作业 | ModelArts 资源 | 全局 batch | 优化器步 | 输出目录名 |
 | --- | --- | ---: | ---: | --- |
@@ -58,11 +56,12 @@ bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_smoke_batch1_eval.yaml
 ```
 
-两套配置都从 Qwen3-8B-Base 开始，每组每个 microstep 读 1 条序列，梯度累积为 1。
+首次训练从 Qwen3-8B-Base 初始化，每组每个 microstep 读 1 条序列，梯度累积为 1。正式 CPT 支持从已有保存点续训。
 正式 CPT 使用已有的 256K packed ProLong 数据，开训前检查 16,000 个不同数据块，训练预算约 41.94 亿 token。
 第 400、800、1200、1600 个优化器步保存 `step_<步数>/`，同时更新根目录的续训 checkpoint。
 第 2000 步在根目录保存最终 checkpoint。Smoke 读取 1 个数据块，在第 1 步结束后保存，关闭高频 `Host memory` 日志。
-核对实际配置和输出路径可看启动日志中的 `Training batch` 和 `Training speed metrics`。
+核对实际配置和输出路径可看启动日志中的 `Training batch` 和 `Training speed metrics`。流程 smoke 的输出目录以
+`smoke-batch1-eval` 结尾，`profile-reuse-attention-u2-offload` 对应早期两卡一组的性能实验。
 
 单机有三份只训练一步的 smoke 配置。8 卡组成一个 Ulysses 组，每个 microstep 共同处理一条 256K 序列。
 
@@ -78,7 +77,7 @@ bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_smoke_batch4.yaml
 
 三份只训练的 smoke 均关闭 checkpoint 保存。验证训练、保存和评测联动时，使用上面的流程 smoke。
 [单机 600 步对照](exp/qwen8b-32k/arc_ulysses_256k_k12.yaml) 使用全局 batch16 和 9,600 个不同数据块。
-选块使用 LitData **全局索引**和固定 seed。三份只训练的 smoke 取这份有序清单的前缀，流程 smoke 单独选 1 块，
+选块使用 LitData **全局索引**和固定 seed。三份只训练的 smoke 取 9,600 块清单的前缀，流程 smoke 单独选 1 块，
 64 卡正式 CPT 单独选 16,000 块。只有对齐同一数据集、seed 和选择数量时，才比较启动日志的
 `Ulysses block selection` SHA-256 与旧预计算的 `block_ids_sha256`。
 
@@ -91,8 +90,9 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 
 ### 评测范围和并行方式
 
-两个入口的评测都用 `ulysses_size: 8`。正式作业最多同时评测 8 条独立请求，单机 smoke 一次评测 1 条。
-正式配置先跑完整主线和主线 NIAH，再按 32K、64K、128K、256K、512K、1M 逐档配置窗口和 YaRN。
+正式 CPT 和流程 smoke 的自动评测均使用 `ulysses_size: 8`。64 卡作业最多同时评测 8 条独立请求，流程 smoke 一次评测 1 条。
+正式配置先跑完整主线和主线 NIAH，再跑 32K、64K、128K、256K、512K、1M 六档。每档模型窗口为目标长度加
+1,024 token，默认以 32K 为 YaRN 原始长度，32K 档使用原始 RoPE，其余五档的 YaRN factor 为 2、4、8、16、32。
 长文本包括 RULER、BABILong、LongBench v2、逐轮问、总 PPL、Books PPL 和 InfiniteBench。
 InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。主线使用完整样本，长文本每任务默认上限 100 条。
 结果写入 `evaluate/ulysses_zero_pool_k12/`。 [正式评测配置](exp/qwen8b-32k/eval_ulysses_k12.yaml)
@@ -105,13 +105,14 @@ Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本�
 同一份 CPT 权重可用 [单卡参考配置](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) 评测，`ulysses_size: 1`
 表示每张卡处理独立请求。该配置默认读单机 600 步训练目录，评测 64 卡正式 CPT 权重时用 `EVAL_CHECKPOINT_DIR` 指向正式输出。
 单卡能容纳目标长度时，优先用它跑多样本基准。单条 512K 或 1M 请求显存不足，或需测单请求 prefill 延迟时，可用 8 卡 Ulysses。
-分组评测在每卡复制模型权重、按 KV 组切分缓存。Prefill 每层通信两次，单 token decode 每层做一次 `all_gather`，
-因此要分别测 prefill 和 decode。比较压缩比例时用各卡独立 KV 分片的常驻字节总和，峰值显存看最大 rank。
+分组评测在每卡复制模型权重、按 KV 组切分缓存。每个 prefill 分块每层通信两次，单 token decode 每层做一次 `all_gather`。
+评测入口默认每次送入最多 32,768 个 token 做 prefill，再按缓存的 2,048-token 块更新。`LOGKV_EVAL_PREFILL_CHUNK`
+可调整前者。分别记录 prefill 和 decode，比较压缩比例时用各卡独立 KV 分片的常驻字节总和，峰值显存看最大 rank。
 [评测入口](eval.py) · [KV 字节口径](docs/evaluation-metrics.md)
 
 ### 当前缓存策略
 
-正式 K=12 配置用 B′=740，另外两组 K=24、48 分别用 B′=370、185。近期窗口、训练块、prefill 块和 flush 粒度都是
+正式 K=12 配置用 B′=740，单机 K=24、48 对照分别用 B′=370、185。近期窗口、训练块、缓存 prefill 块和 flush 粒度都是
 2,048 token。精确池与 sink token 容量为 0，surprisal 与其预计算均关闭。近期 KV 仍逐 token 保留，历史走 attach 路由、
 Beta 自适应合并和组内共享顶层，摘要在 attention 中按 `log(w)` 计入质量。评测以 `direct_int8` 存储历史条目。
 当前分组评测入口要求零精确池，单卡路径可以在同一 CPT 权重上开启现有 Alpha 选段方式。
@@ -129,24 +130,27 @@ Beta 自适应合并和组内共享顶层，摘要在 attention 中按 `log(w)` 
 
 训练反向用前向记录的路由、Beta 切点和共享顶层合并决定恢复历史 KV。前向使用压缩历史。反向时，当前 2K 块的 Q/K/V
 和 Ulysses 交换可传梯度，历史 KV 作为常量读入，后续块的 loss 在历史缓存边界停止梯度。
-两个入口都开启 `checkpoint_reuse_attention_output`，用前向保留的 attention 输出和打包计划省去 Block checkpoint 重算中的
+正式 CPT 和流程 smoke 都开启 `checkpoint_reuse_attention_output`，用前向保留的 attention 输出和打包计划省去 Block checkpoint 重算中的
 一次流式 attention。实际 attention backward 仍重建所需缓存。每卡有 12 层 checkpoint 输入和 18 层路由记录留在 GPU，
 其余对应张量走 CPU offload。保留的 BF16 attention 输出在 256K、36 层、u8 下约占 9 GiB/卡。
 [Checkpoint 实现](litgpt/log_kv_checkpoint.py)
 
 共享阶梯每层把范围索引、`order` 和 Beta layout 打包，通过一次非阻塞上传送入 GPU。小型 CPU 对照的缓存、loss 和梯度逐元素一致。
 合并上传前的基线来自单机 8 卡 u8 的第 2 步，整步 **141.57 秒**，`replay_shared_append` **4608 次、主机 6.339 ms/次**。
-可用 `arc_ulysses_256k_profile_reuse_attention.yaml` 复测同一口径，合并上传的端到端收益待同配置 CUDA A/B 确认。
+在单节点 8 卡上用 `bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_profile_reuse_attention.yaml` 可采集第 2 步。
+CUDA 事件计时只在 `log_kv_profile_steps` 指定的步启用。合并上传的端到端收益待同配置 CUDA A/B 确认。
 [共享阶梯实现](litgpt/log_kv_shared.py)
 
 训练日志的 `Time (slowest rank)` 是当前步的耗时，`run` 是本次作业已完成各步的累计时间。
-`logKV_host` 是 rank 0 的阶段计时，包含在前向和反向总时间内。64 卡作业已观察到第 1 步 **754.23 秒**、
+`logKV_host` 是 rank 0 的阶段计时，包含在前向和反向总时间内。一份 64 卡作业日志记录第 1 步 **754.23 秒**、
 第 2/3 步 **126.64/137.94 秒**，前三步累计 **1018.81 秒**。这些日志覆盖起跑和热步，后续出盘和全量评测需要各自的完成记录。
 用 `training_metrics.jsonl` 的热步及相同 GPU 分组做性能比较。
 
 ## 运行入口
 
-默认训练配置是 `exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml`，算法开关集中在其父配置
+### 32K 训练及已有 checkpoint 的复评
+
+1.7B Gamma cue 的训练入口是 `exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml`，算法开关集中在其父配置
 `arc_semantic_fast.yaml`。同目录不带 cue 的 `arc_gamma_k12_*` 是梯子修正的对照（B=256、精确池 1024、
 `level_slack: 0` 等）；`arc_gamma_cue_k12_b128_p1024*_2k` 在同字节下把 cue 与 P=1024（及 `level_slack: 0`）组合；
 `eval_gamma_cue.yaml` 只在评测时给已训练的 checkpoint 打开 cue。精确池的字面量选择（随机数字串、编码的
@@ -156,11 +160,10 @@ cue 保护（开头须以换行结束、出现超过 16 次的 cue 词不计）�
 学习到的保留打分头（niahLogKV：每层一个小打分头按片段 K/V 估计不可压缩度，不看开头与问题）默认关闭，
 `bash retention.sh <eval_niah_*.yaml>` 训练（同 `majob.sh` 的训练环境），`eval_niah_*.yaml` 只评测、`arc_niah_*.yaml` 训练，见 [niahLogKV](docs/niah-logkv.md)。cue 在多针与改写提示下的适用边界评测见
 [Gamma 文档](docs/gamma-logkv.md)（RULER 多针任务与 `eval_tasks/niah_cue`；两个启动脚本的 NIAH 阶段默认跑全部
-20 个捞针任务，含 niahLogKV 的 3 个 words 针）。只训练、
-不触发默认的全套后续评测：
+20 个捞针任务，含 niahLogKV 的 3 个 words 针）。以下命令只训练。
 
 ```bash
-BENCHMARKS=none NIAH_BENCHMARKS=none \
+BENCHMARKS=none NIAH_BENCHMARKS=none EVAL_LENGTHS=none \
   bash majob.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml
 ```
 
@@ -171,7 +174,7 @@ BENCHMARKS=none NIAH_BENCHMARKS=none \
 该 dense 对照的推理 KV 为 O(N)，不属于 O(log N) 压缩路线。
 
 ```bash
-BENCHMARKS=none NIAH_BENCHMARKS=none \
+BENCHMARKS=none NIAH_BENCHMARKS=none EVAL_LENGTHS=none \
   bash majob.sh exp/qwen1.7b-32k/cpt_dense.yaml
 ```
 
@@ -194,9 +197,8 @@ BENCHMARKS=none NIAH_BENCHMARKS=none \
 仅多卡 FSDP 能获得分片收益；该开关不减少缓存与回放记录。
 未设置时保留原 `SHARD_GRAD_OP` 与延迟梯度同步行为。
 
-`NIAH_ONLY=1` 只跳过主评测，仍会跑捞针；在 `majob.sh` 中也不会跳过尚未完成的训练。
-只训练需像上面一样将两个 benchmark 环境变量都设为 `none`。之后单独评测捞针可用
-`NIAH_ONLY=1 bash eval.sh exp/qwen1.7b-32k/cpt_dense.yaml`，默认全部 20 个任务。
+`NIAH_ONLY=1` 跳过主评测，开启逐档长文本时还会跑 RULER。在 `majob.sh` 中，这个选项仍会执行尚未完成的训练。
+只跑主线 NIAH 时同时设 `EVAL_LENGTHS=none`。要只训练，用上面的三个 `none` 分别关闭主评测、NIAH 和逐档评测。
 
 全量评测（32K 主线，再 32K / 64K / 128K / 256K / 512K / 1M 逐档评测，主线测过的不重测；任务清单与数据见
 [NIAH 文档](docs/niah-logkv.md)的“全量评测”）：
@@ -205,10 +207,9 @@ BENCHMARKS=none NIAH_BENCHMARKS=none \
 bash eval.sh exp/qwen1.7b-32k/eval_full_word_first.yaml
 ```
 
-8B CPT 使用五个独立的全量评测 YAML，运行方式与 1.7B 相同：`bash eval.sh <yaml>`。
-五个入口均在 `exp/qwen8b-32k/` 内继承配置，并读取同一份训练产物：
-`/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-32k-gamma_k12_b128_p1024_2k/lit_model.pth`。
-`eval.sh` 从训练配置的 `save_path` 取得该目录并传入 `eval.py`；加载器优先读取目录自身的 `lit_model.pth`。
+下表是 8B **32K CPT checkpoint** 的五项全量评测对照。它们都继承
+[32K 训练配置](exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml) 的 `save_path`。256K Ulysses 权重使用上面的 Ulysses 评测入口。
+`eval.sh` 将 checkpoint 目录传给 `eval.py`，加载器优先读取目录自身的 `lit_model.pth`。
 仅当目录自身没有权重时，才选择其中最大的 `step_*` 保存点。启动日志会打印实际使用的权重路径。
 在 ModelArts 作业中，若挂载位置与 YAML 默认值不同，可将 `EVAL_CHECKPOINT_DIR` 保存为实际的 CPT 目录
 （含 `lit_model.pth` 或 `step_*/lit_model.pth`），将 `EVAL_TOKENIZER_DIR` 保存为含
@@ -238,11 +239,12 @@ bash eval.sh exp/qwen8b-32k/eval_full_word_first_query.yaml
 ```
 
 每份 YAML 先跑 32K 主线的常识推理、综合、LongBench v1 / LongBench-E、逐轮问与困惑度曲线，以及 1K–32K 捞针；
-再逐档跑 32K–1M 的 RULER、BABILong、LongBench v2、逐轮问和困惑度。InfiniteBench 跑 32K–256K 四档。
-主线不限条数，逐档默认每个任务 100 条；可用 `LIMIT=2` 先试跑。
+再逐档跑 32K–1M 的 RULER、BABILong、LongBench v2、逐轮问、总 PPL 和 Books PPL。InfiniteBench 跑 32K–256K 四档。
+主线不限条数，逐档默认每个任务 100 条。可用 `LIMIT=2` 先试跑。默认计划下总 PPL、Books PPL 和 InfiniteBench
+缺数据时会告警并跳过。通过 `EVAL_SUITES` 显式指定这些任务时，数据缺失会报错。
 `eval_full_dense.yaml` 是原始 Qwen3-8B-Base 的独立对照，训练后权重的完整 KV 评测使用上表的 `eval_full_cpt_dense.yaml`。
 
-1.7B 与 8B 的全量评测均必跑 32K–1M 的 LongBench v2。缓存缺失、缺子集或文件损坏会明确报错。
+1.7B 与 8B 的全量评测默认包含 32K–1M 的 LongBench v2。缓存缺失、缺子集或文件损坏会明确报错。
 先用相同 `HF_HOME` 准备数据，再补测已有配置的 LongBench v2（不重跑其它指标）。下载脚本还会把 20 个子集、
 503 道题复制为 `<HF_HOME>/longbench2` 下的普通 parquet 文件，逐文件校验 SHA256 和行数；已有数据完整时只需复制。
 1.7B 和 8B 的评测只读取这份副本，目录缺失或为空也不回退到 hub 快照。三个启动脚本统一导出并打印
@@ -258,18 +260,17 @@ EVAL_MAIN=0 EVAL_SUITES=longbench2 bash eval.sh exp/qwen1.7b-32k/eval_full_word_
 EVAL_MAIN=0 EVAL_SUITES=longbench2 bash eval.sh exp/qwen8b-32k/eval_full_word_first.yaml
 ```
 
-训练完成后只跑捞针评测（默认全部 20 个 NIAH 任务；`majob.sh` 遇到已完成的 checkpoint 会跳过训练）：
+训练完成后只跑主线的 20 个捞针任务：
 
 ```bash
-NIAH_ONLY=1 bash majob.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml
-NIAH_ONLY=1 bash eval.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml
+NIAH_ONLY=1 EVAL_LENGTHS=none bash eval.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml
 ```
 
-训练后仅评测 32K single2/3（`eval.sh` 从 YAML 的 `save_path` 加载产物，不转发 YAML metadata）：
+仅评测 32K 的 single2/3 时，在第三个位置参数指定 NIAH 任务，`DIAG_ARGS` 提供请求长度和任务 tokenizer：
 
 ```bash
-DIAG_ARGS='--metadata {"pretrained":"/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-1.7B-Base/","max_seq_lengths":[32768]}' \
-  bash eval.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml niah_single_2,niah_single_3 none
+EVAL_LENGTHS=none DIAG_ARGS='--metadata {"pretrained":"/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-1.7B-Base/","max_seq_lengths":[32768]}' \
+  bash eval.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yaml none niah_single_2,niah_single_3
 ```
 
 评测默认只由全局 rank 0 输出阶段信息与低频进度（每 30s，另含起止），进度标明是本 rank 的分片；
@@ -284,6 +285,16 @@ LOGKV_EVAL_VERBOSE=1 bash eval.sh exp/qwen1.7b-32k/arc_gamma_cue_k12_b128_2k.yam
 多卡评测各 rank 汇合时仍每 `LOGKV_EVAL_SYNC_HEARTBEAT_S`（默认 300s）打印缺席 rank，
 保留每个等待进程的低频心跳，避免 ModelArts 将等待误判为卡死。
 超过 `LOGKV_EVAL_SYNC_TIMEOUT_S`（默认 7200s）报错；长上下文生成负载差距更大时调高后者。
+
+### 单独补跑 512K 和 1M
+
+以下两个 32K CPT 复评入口分别读取各自模型的 checkpoint。只指定这两档时，启动器默认选择 RULER、BABILong、
+Books PPL 和 LongBench v2。下方命令显式加入总 PPL 和逐轮问。完整数据准备见 [512K / 1M 评测](docs/eval-512k-1m.md)。
+
+```bash
+EVAL_LENGTHS=512k,1m EVAL_SUITES=ruler,babilong,ppl,books,turns,longbench2 bash eval.sh exp/qwen1.7b-32k/eval_full_word_first_query.yaml
+EVAL_LENGTHS=512k,1m EVAL_SUITES=ruler,babilong,ppl,books,turns,longbench2 bash eval.sh exp/qwen8b-32k/eval_full_word_first_query.yaml
+```
 
 ### 多针 NIAH（RULER）
 
@@ -303,14 +314,15 @@ N=1、N=4 即 `niah_single_2` 与内置 `niah_multivalue`/`niah_multiquery`（�
 RULER 以 500 词为步长添加草堆：针数较多时 1K–2K 的草堆很少甚至为空，多针结果宜从 4K 起看。
 
 ```bash
-DIAG_ARGS='--metadata {"pretrained":"/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-1.7B-Base/","max_seq_lengths":[32768],"niah_num_samples":100}' \
+EVAL_LENGTHS=none DIAG_ARGS='--metadata {"pretrained":"/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-1.7B-Base/","max_seq_lengths":[32768],"niah_num_samples":100}' \
   bash eval.sh exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
   niah_multivalue_n2,niah_multivalue,niah_multivalue_n8,niah_multivalue_n16,niah_multivalue_n32 none
 ```
 
-长度超过训练 `context_length` 时，还要在 `DIAG_ARGS` 加 `--config_overrides {"block_size":131072}`
-（按最大长度取值）：eval.py 的长度上限取 checkpoint 记录的 `block_size`，超出部分会被左截断。
-essay 草堆总量有限，1M 时可能不足，此时会告警，该长度的分数对应更短的上下文。
+默认任务的逐档入口会设置模型窗口和 YaRN。用位置参数手动运行超出 checkpoint 窗口的任务时，需通过
+`config_overrides` 设置模型窗口和 RoPE，给生成留出空间。512K/1M 的 RULER 扩展协议在 essay 背景不足时先重复背景，
+再插针及核对分词长度，样本长度低于目标 4,096 token 以上时报错。不同协议的结果按实际输入长度和协议字段对齐。
+[512K / 1M 任务口径](docs/eval-512k-1m.md#任务口径)
 
 ## 评测输出与性能口径
 
@@ -318,12 +330,9 @@ essay 草堆总量有限，1M 时可能不足，此时会告警，该长度的�
 `save_path/training_metrics.jsonl`。输出文件、计算公式、计时边界以及新旧指标差异统一见
 [评测指标与性能口径](docs/evaluation-metrics.md)。
 
-有效槽位比例、持久缓存分配字节和 CUDA 峰值是三种不同指标。当前
-`decode_ms_per_token` 只计首 token 之后的 decode；跨 rank 推理汇总是单设备有效吞吐，
-不能直接当作集群吞吐。指标采集不自动执行 Full KV 对照，也不代表已证明性能收益。
-
-Gamma 之前开启 Alpha 时，延迟归档反复合并旧条目，存活条目偏少、报告的压缩倍数偏高；Gamma 把条目数
-恢复到设计值，压缩倍数随之下降而分配不变（见 [Gamma](docs/gamma-logkv.md)）。
+压缩率按实际常驻 KV 字节计算，与同模型、同窗口和同激活精度的 Full KV 对齐。CUDA 峰值另报，包含权重和运行时临时张量。
+`decode_ms_per_token` 只计首 token 之后的 decode。按请求汇总的吞吐是总 token 数除以请求耗时之和，集群吞吐需用
+整次评测的墙钟耗时另测。历史有效槽位和旧计时字段的解释见 [新旧结果的区别](docs/evaluation-metrics.md#新旧结果的区别)。
 
 更早实验的 YAML 显式写出训练时的开关，复评不受新默认值影响：纯 attach / unified 基线为
 `arc_semantic_attach_route_*`、`arc_semantic_unified_route_*`；unified + Alpha 为 `arc_alpha_*`；
@@ -353,16 +362,3 @@ python -m pytest -q tests/test_log_kv_triton_interpret.py
 
 LitGPT 通用用法见 [教程索引](tutorials/README.md)；通用 CLI 不自动启用本项目压缩路线。运行产生的 profile 和评测文件是实验产物，
 其时间、形状和代码版本须一起解读；它们不定义当前算法。
-
-
-用 `EVAL_LENGTHS=512k,1m` 可单独补跑两档。1.7B 和 8B 的 `eval_full_<method>.yaml` 同名，
-每份配置读取各自模型的权重。以下命令只跑这两档，默认选择 RULER、BABILong qa1–qa5、
-同一组 1M 长文的 PPL 曲线和 LongBench v2。完整说明见 [百万长度数据与评测](docs/eval-512k-1m.md)。
-
-```bash
-EVAL_LENGTHS=512k,1m bash eval.sh exp/qwen1.7b-32k/eval_full_word_first_query.yaml
-EVAL_LENGTHS=512k,1m bash eval.sh exp/qwen8b-32k/eval_full_word_first_query.yaml
-```
-
-CPT dense、baseline、query、word_first 和双池等评测使用对应的 `eval_full_<method>.yaml`。
-CPT dense 与压缩方法读取相同的 CPT 权重。
