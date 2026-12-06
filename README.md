@@ -34,10 +34,23 @@ surprisal，使用 attach 路由、Beta 自适应合并、post-RoPE K 和组内�
 
 ## Ulysses 256K CPT 与评测
 
-Ulysses 用 8 张卡共同处理一条 256K 序列。组内每卡在投影、MLP 等计算中负责 32K 个 token。
-每层进入 attention 时，经 `all_to_all` 交换 Q/K/V，每卡获得覆盖整条序列的 1 个 KV 组及其 4 个 Q 头。
-各卡按全局位置顺序以 2K 为块做 attention，再 append 和 flush。下一块读取更新后的本层缓存。
-attention 输出经第二次 `all_to_all` 切回序列布局。不同 Ulysses 组处理独立样本，训练继续使用 FSDP `FULL_SHARD`。
+不同 Ulysses 组处理独立样本，训练继续使用 FSDP `FULL_SHARD`。
+
+### 训练：每层的 attention 被串成 128 块
+
+以 256K、8 卡 Ulysses 为例，每卡先为自己负责的 32K token 并行做 QKV 投影。`all_to_all` 之后，
+每卡拿到覆盖完整 256K 序列的 1 个 KV 组及其 4 个 Q 头，这时才进入 **128 个 2K 块**的 attention 循环。
+全部块的输出拼好，再经第二次 `all_to_all` 切回序列布局，走本层的输出投影、残差和 MLP，然后进入下一层。
+每层的两次 Ulysses 交换都在这个 2K 循环外面。 [QKV 投影和布局交换](litgpt/model.py#L1198) ·
+[Attention 输出与逆交换](litgpt/model.py#L1486)
+
+层内串行的是 **attention 和压缩状态的更新**。块 B 内的所有 query 仍能并行处理，但 B 要读取块 A 提交后的缓存。
+Dense causal attention 中，A 和 B 的 query 可以一起交给内核，因为这一层的 K/V 已经算好，因果 mask 决定各自能读哪些位置。
+LogKV 中，B 能读到的历史表示取决于 A 提交后的路由和合并结果，所以当前实现按 `A attention → A 更新缓存 → B attention` 推进。
+近期 KV 逐 token 读取，更早的历史主要通过压缩摘要读取。 [训练 attention 循环](litgpt/log_kv_cache.py#L7799)
+
+**B 的 loss 可以通过 attention 流向 B 自己的 Q/K/V，但读取 A 的历史 KV 时会停止梯度，即使 A 的 KV 还原样留在近期窗口。**
+Ulysses 的交换也可传梯度。历史 KV 的梯度截断由当前缓存策略决定，独立于分块的执行方式。 [反向实现](litgpt/log_kv_cache.py#L7912)
 
 ### 正式 CPT 与单机 smoke
 
@@ -117,19 +130,30 @@ Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本�
 Beta 自适应合并和组内共享顶层，摘要在 attention 中按 `log(w)` 计入质量。评测以 `direct_int8` 存储历史条目。
 当前分组评测入口要求零精确池，单卡路径可以在同一 CPT 权重上开启现有 Alpha 选段方式。
 
-### 评测精确池的后续设计
+### 按合并失真维护精确池（待验证）
 
-以下是尚未实现的设计。先复用零池 CPT 权重，在单卡评测路径验证按 KV 组维护的逐 token 副本池。
+训练继续逐层展开，精确池评分在本层的 flush 内完成。标准 token surprisal `−log₂ p(x_t | x_<t)` 来自最后一层的
+LM head，早期层提交缓存时还拿不到它。现有在线实现为及时提供该分数，会让每个输入块先跑完所有层。
+新设计使用本层已有的 K/V 和合并决策。标准 surprisal 可离线计算，作为对照。 [在线 surprisal 实现](litgpt/model.py#L365)
 
-- Beta 或共享顶层实际选定合并后，在覆盖输入前提名 `mass=1 → mass>1` 的条目。单独升层的 singleton 等到首次有损合并再提名。 [首次合并诊断](unused/niah_surprisal.py)
-- 每层每组固定 `P` 个槽，用候选 K/V 与合并结果的归一化误差打分。按 flush 把候选与已有池条目一起选 top `P`，同分按位置决定。入池条目也照常并入阶梯，attention 同时可读逐 token 副本和摘要。淘汰时直接释放池槽。
-- 阶梯 singleton 的 K 已做 RoPE。复制到池后，PyTorch 打包与 Triton 融合解码都要按 post-RoPE K 读取。实体 int8 的副本逐 token 存储，仍有量化误差。
-- 先用 K=12、同一 checkpoint 做零池和有池的同常驻 KV 字节对照。池槽计入同一预算并重新计算 B′，阶梯继续覆盖已入池的历史。若收益成立，再接入 8 卡路径，每张卡独立维护自己 KV 组的条目。
+- **以 LogKV 拟执行的合并为准。** Beta 或共享顶层选定合并后，在提交前提名首次遇到 `mass=1 → mass>1` 的 token。
+  单独升层的 singleton 继续留在阶梯。对候选 `t`，分别计算其 post-RoPE K、V 到该次拟合并摘要的平方 L2 距离，
+  除以对应合并输入的质量加权平均平方范数，再把两项相加。这个分数衡量该 token 在这次 LogKV 合并中的表示失真。
+  选池时只用已到达的历史，各层、各 KV group 独立决策。query cue 关闭。 [Beta 失真计算](litgpt/beta_log_kv.py#L31) ·
+  [首次合并诊断](unused/niah_surprisal.py#L412)
+- **首版逐 token 准入。** 每层、每组固定 `P` 个槽，按 flush 让新候选与池内条目按分数竞争，同分按原位置决定。
+  入池 token 从拟合并的输入中移出，摘要的 K/V、mass 和位置统计用余下输入重算。淘汰项按原位置走延迟归档，
+  每个 token 只在第一次拟有损合并时参与提名。训练重算与反向复用前向记录的准入、淘汰和合并决定。
+  池内 K 沿用阶梯的 post-RoPE 坐标，实体 int8 逐 token 存储仍有量化误差。
+- **整段准入作为对照。** 逐 token 准入可直接保留刚要被合并的高失真条目。整段准入能一起保留相邻内容，
+  要求片段已经闭合且所有成员仍可逐 token 读取。已满足条件的片段可按其成员的平均失真排序，并按整段 token 数占用槽位。
+- **先用同一份零池 CPT 权重验证。** 单卡评测固定 K=12、近期窗口和常驻 KV 字节，精确池及其元数据计入预算，
+  按实际字节重算 B′。先对照零池与失真驱动的池。要单独判断评分价值，再固定候选集、池容量和更新规则，
+  用纯 surprisal 排序做对照。单卡确认收益后，再核对同一策略下 Ulysses 分片的缓存结果。 [常驻 KV 字节口径](docs/evaluation-metrics.md)
 
 ### 重放与训练计时
 
-训练反向用前向记录的路由、Beta 切点和共享顶层合并决定恢复历史 KV。前向使用压缩历史。反向时，当前 2K 块的 Q/K/V
-和 Ulysses 交换可传梯度，历史 KV 作为常量读入，后续块的 loss 在历史缓存边界停止梯度。
+训练反向用前向记录的路由、Beta 切点和共享顶层合并决定恢复历史 KV。
 正式 CPT 和流程 smoke 都开启 `checkpoint_reuse_attention_output`，用前向保留的 attention 输出和打包计划省去 Block checkpoint 重算中的
 一次流式 attention。实际 attention backward 仍重建所需缓存。每卡有 12 层 checkpoint 输入和 18 层路由记录留在 GPU，
 其余对应张量走 CPU offload。保留的 BF16 attention 输出在 256K、36 层、u8 下约占 9 GiB/卡。
