@@ -41,6 +41,8 @@ failures with exact key/value provenance through the first lossy merge, legal Be
 could retain the singleton, and an equal-persistent-byte H₂O capacity estimate. It ranks first
 losses from Beta and the shared tier together and simulates three copy-pool policies at 256 and
 1024 slots per layer and KV group. Trace timings include diagnostic GPU synchronization.
+Use `--devices 0,1,2,3,4,5,6,7` to split the sample set among independent GPU workers. The
+parent selects up to `--failures` distinct misses per task after screening and writes one JSONL file.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -49,19 +51,24 @@ losses from Beta and the shared tier together and simulates three copy-pool poli
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
+import multiprocessing as mp
+import os
 import re
 import sys
 import time
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -698,7 +705,7 @@ def replay_missed_prompt(lm, request, length, needles, expected_output, seed=COP
     return trace, simulate_copy_pools(tracer, trace, needles, seed)
 
 
-def trace_first_merges(lm, hf_tokenizer, args):
+def first_merge_budget(lm, args):
     if (lm.log_kv_dense_mode or lm.swa_window_size is not None or not lm.log_kv_shared_tier
             or getattr(lm, "log_kv_copy_pool_tokens", 0)):
         raise ValueError("--trace-first-merge requires a v2 shared-tier LogKV configuration with copy admission disabled")
@@ -709,82 +716,301 @@ def trace_first_merges(lm, hf_tokenizer, args):
                  gamma_surprisal=lm.log_kv_gamma_surprisal, L_alloc=first.L_alloc,
                  B_prime=first.B_prime, max_seq_length=first.max_seq_length)
     del first
+    set_trace_cache_mode(lm, dense=True)
+    dense = dict(lm.cache_budget, positions=lm.model.max_seq_length)
+    return dict(kind="budget", config=args.config, checkpoint=str(lm.checkpoint_dir), copy_budgets=COPY_BUDGETS,
+                copy_seed=args.copy_seed, **matched_capacity(dense, logkv))
+
+
+def set_trace_cache_mode(lm, *, dense):
     lm.model.clear_kv_cache()
     lm._eval_cache_ready = False
-    lm.log_kv_dense_mode = True
+    lm.log_kv_dense_mode = dense
     lm.cache_budget.clear()
     lm._set_eval_cache()
-    dense = dict(lm.cache_budget, positions=lm.model.max_seq_length)
-    tasks = args.tasks.split(",")
-    eligible = []
-    stats = {task: dict(screened=0, dense_correct=0, logkv_tested=0, traced_failures=0) for task in tasks}
-    seen_misses = set()
-    qualifying = {}
-    with open(args.out, "x") as out:
-        def write(record):
-            out.write(json.dumps(record) + "\n")
-            out.flush()
 
-        write(dict(kind="budget", config=args.config, checkpoint=str(lm.checkpoint_dir), copy_budgets=COPY_BUDGETS,
-                   copy_seed=args.copy_seed, **matched_capacity(dense, logkv)))
-        for task in tasks:
-            for sample in niah_samples(task, hf_tokenizer, args.length, args.samples):
-                prompt, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
-                if len(ids) + args.max_new > lm.model.max_seq_length:
-                    raise ValueError("diagnostic prompt would be truncated; lower --length")
-                request = SimpleNamespace(args=(prompt, dict(max_gen_toks=args.max_new, do_sample=False)),
-                                          task_name=task, doc_id=sample["index"])
-                answers = sample["outputs"]
-                dense_output, = lm.generate_until([request])
-                stats[task]["screened"] += 1
-                if all(a.lower() in dense_output.lower() for a in answers):
-                    stats[task]["dense_correct"] += 1
-                    needles, _ = locate(prompt, offsets, answers, asked_only=True)
-                    eligible.append((request, answers, len(ids), needles, dense_output))
-        lm.model.clear_kv_cache()
-        lm._eval_cache_ready = False
-        lm.log_kv_dense_mode = False
-        lm.cache_budget.clear()
-        lm._set_eval_cache()
-        for request, answers, length, needles, dense_output in eligible:
-            task_stats = stats[request.task_name]
-            if task_stats["traced_failures"] >= args.failures:
+
+def trace_stats(tasks):
+    return {task: dict(screened=0, dense_correct=0, logkv_tested=0, traced_failures=0) for task in tasks}
+
+
+def screen_first_merges(lm, hf_tokenizer, args, sample_sets, stats):
+    eligible = []
+    for task, samples in sample_sets.items():
+        for ordinal, sample in samples:
+            prompt, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
+            if len(ids) + args.max_new > lm.model.max_seq_length:
+                raise ValueError("diagnostic prompt would be truncated; lower --length")
+            request = SimpleNamespace(args=(prompt, dict(max_gen_toks=args.max_new, do_sample=False)),
+                                      task_name=task, doc_id=sample["index"])
+            answers = sample["outputs"]
+            dense_output, = lm.generate_until([request])
+            stats[task]["screened"] += 1
+            if all(a.lower() in dense_output.lower() for a in answers):
+                stats[task]["dense_correct"] += 1
+                needles, _ = locate(prompt, offsets, answers, asked_only=True)
+                eligible.append((ordinal, request, answers, len(ids), needles, dense_output))
+    set_trace_cache_mode(lm, dense=False)
+    for ordinal, request, answers, length, needles, dense_output in eligible:
+        task_stats = stats[request.task_name]
+        if task_stats["traced_failures"] >= args.failures:
+            continue
+        logkv_output, = lm.generate_until([request])
+        task_stats["logkv_tested"] += 1
+        missing = [a for a in answers if a.lower() not in logkv_output.lower()]
+        if missing:
+            fingerprint = hashlib.sha256(request.args[0].encode()).hexdigest()
+            yield (request.task_name, ordinal), fingerprint, (request, length, needles, dense_output, logkv_output, missing)
+
+
+def trace_failure(lm, args, case):
+    request, length, needles, dense_output, logkv_output, missing = case
+    missing_needles = [needle for needle in needles if needle["text"] in missing]
+    if {needle["text"] for needle in missing_needles} != set(missing):
+        raise RuntimeError("could not locate all missed values in the prompt")
+    trace, cells = replay_missed_prompt(lm, request, length, missing_needles, logkv_output, args.copy_seed)
+    merges = [row["first_merge"] for row in trace if row["first_merge"] is not None]
+    summary = dict(target_copies=len(trace), first_merges=len(merges),
+                   beta_first_merges=sum(event["legal_beta_cuts"] is not None for event in merges),
+                   legal_singleton_cuts=sum(bool(event["legal_beta_cuts"]) for event in merges),
+                   any_value_merged=any(cell["merged_value_positions"] for cell in cells))
+    return dict(kind="failure", task=request.task_name, index=request.doc_id, prompt_tokens=length,
+                dense_output=dense_output, logkv_output=logkv_output, missing=missing,
+                needles=missing_needles, trace_summary=summary, trace=trace, copy_pools=cells)
+
+
+def write_trace_summary(out, stats, failures):
+    qualifying = {}
+    for failure in failures:
+        for cell in failure["copy_pools"]:
+            for pool in cell["pools"]:
+                coverage = pool["merged_value_coverage"]
+                if (pool["policy"] != "random" and coverage is not None and coverage >= 1 / 3
+                        and pool["lift_over_random"] >= 3):
+                    key = (pool["policy"], pool["budget"], cell["layer"], cell["group"])
+                    qualifying.setdefault(key, []).append(dict(task=failure["task"], index=failure["index"],
+                                                              kept=len(pool["kept_value_positions"]),
+                                                              merged=len(cell["merged_value_positions"])))
+    recurring = [dict(policy=policy, budget=budget, layer=layer, group=group, misses=misses)
+                 for (policy, budget, layer, group), misses in sorted(qualifying.items()) if len(misses) >= 2]
+    status = "inconclusive" if len(failures) < 2 else "met" if recurring else "not_met"
+    result = dict(kind="summary", tasks=stats, independent_misses=len(failures),
+                  coverage_bar=status, recurring_cells=recurring)
+    write_trace_record(out, result)
+    print(json.dumps(result), flush=True)
+
+
+def write_trace_record(out, record):
+    out.write(json.dumps(record) + "\n")
+    out.flush()
+
+
+def trace_sample_sets(hf_tokenizer, args):
+    return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
+
+
+def trace_first_merges(lm, hf_tokenizer, args):
+    budget = first_merge_budget(lm, args)
+    samples = trace_sample_sets(hf_tokenizer, args)
+    stats = trace_stats(samples)
+    seen = set()
+    failures = []
+    with open(args.out, "x") as out:
+        write_trace_record(out, budget)
+        for (task, _), fingerprint, case in screen_first_merges(lm, hf_tokenizer, args, samples, stats):
+            if fingerprint in seen:
                 continue
-            logkv_output, = lm.generate_until([request])
-            task_stats["logkv_tested"] += 1
-            missing = [a for a in answers if a.lower() not in logkv_output.lower()]
-            if not missing or request.args[0] in seen_misses:
+            seen.add(fingerprint)
+            failure = trace_failure(lm, args, case)
+            write_trace_record(out, failure)
+            failures.append(failure)
+            stats[task]["traced_failures"] += 1
+        write_trace_summary(out, stats, failures)
+
+
+def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
+    import train_retention as tr
+    from transformers import AutoTokenizer
+
+    with conn, patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "1", "LOCAL_RANK": str(device)}):
+        torch.cuda.set_device(device)
+        lm = tr.build_lm(cfg, args.checkpoint, f"cuda:{device}")
+        tokenizer = AutoTokenizer.from_pretrained(hf_dir)
+        budget = first_merge_budget(lm, args)
+        stats = trace_stats(samples)
+        cases = {}
+        fingerprints = {}
+        for key, fingerprint, case in screen_first_merges(lm, tokenizer, args, samples, stats):
+            fingerprints[key] = fingerprint
+            cases[key] = case
+        conn.send((budget, stats, fingerprints))
+        conn.send([(key, trace_failure(lm, args, cases[key])) for key in conn.recv()])
+
+
+def scatter_trace_work(work):
+    if not dist.is_initialized():
+        return work[0]
+    result = [None]
+    dist.scatter_object_list(result, work, src=0)
+    return result[0]
+
+
+def gather_trace_reports(report, rank, num_nodes):
+    if not dist.is_initialized():
+        return [report]
+    reports = [None] * num_nodes if rank == 0 else None
+    dist.gather_object(report, reports, dst=0)
+    return reports
+
+
+def select_trace_misses(reports, args):
+    stats = trace_stats(args.tasks.split(","))
+    task_order = {task: i for i, task in enumerate(stats)}
+    budgets, misses = [], []
+    selected = [{} for _ in reports]
+    for node, reports_on_node in enumerate(reports):
+        for device, budget, local_stats, fingerprints in reports_on_node:
+            budgets.append(budget)
+            selected[node][device] = []
+            misses.extend((key, fingerprint, node, device) for key, fingerprint in fingerprints.items())
+            for task, counts in local_stats.items():
+                for field, count in counts.items():
+                    stats[task][field] += count
+    if not budgets:
+        raise RuntimeError("diagnostic has no samples to screen")
+    if any(budget != budgets[0] for budget in budgets[1:]):
+        raise RuntimeError("diagnostic workers disagree on checkpoint or cache budget")
+
+    order = {}
+    seen = set()
+    # Apply the global miss limit in dataset order before any worker replays a prompt.
+    for key, fingerprint, node, device in sorted(misses, key=lambda item: (task_order[item[0][0]], item[0][1])):
+        task, _ = key
+        if stats[task]["traced_failures"] >= args.failures or fingerprint in seen:
+            continue
+        seen.add(fingerprint)
+        order[key] = len(order)
+        selected[node][device].append(key)
+        stats[task]["traced_failures"] += 1
+    return budgets[0], stats, order, selected
+
+
+def trace_first_merges_parallel(args, cfg, hf_dir, tokenizer, devices):
+    rank, topology = 0, [devices]
+    if dist.is_initialized():
+        rank = dist.get_rank()
+        topology = [None] * dist.get_world_size()
+        dist.all_gather_object(topology, devices)
+    total_gpus = sum(map(len, topology))
+    if args.samples is None:
+        args.samples = max(8, total_gpus)
+    work = None
+    if rank == 0:
+        print(f"NIAH diagnostics: {len(topology)} node(s), {total_gpus} GPUs "
+              f"({[len(node) for node in topology]} per node), {args.samples} samples per task", flush=True)
+        samples = {task: list(rows) for task, rows in trace_sample_sets(tokenizer, args).items()}
+        work, gpu_rank = [], 0
+        for node_devices in topology:
+            shards = {}
+            for device in node_devices:
+                shards[device] = {task: rows[gpu_rank::total_gpus] for task, rows in samples.items()}
+                gpu_rank += 1
+            work.append(shards)
+    local_work = scatter_trace_work(work)
+    context = mp.get_context("spawn")
+    workers = []
+    complete = False
+    try:
+        for device, shard in local_work.items():
+            if not any(shard.values()):
                 continue
-            missing_needles = [needle for needle in needles if needle["text"] in missing]
-            if {needle["text"] for needle in missing_needles} != set(missing):
-                raise RuntimeError("could not locate all missed values in the prompt")
-            trace, cells = replay_missed_prompt(lm, request, length, missing_needles, logkv_output, args.copy_seed)
-            seen_misses.add(request.args[0])
-            merges = [row["first_merge"] for row in trace if row["first_merge"] is not None]
-            summary = dict(target_copies=len(trace), first_merges=len(merges),
-                           beta_first_merges=sum(event["legal_beta_cuts"] is not None for event in merges),
-                           legal_singleton_cuts=sum(bool(event["legal_beta_cuts"]) for event in merges),
-                           any_value_merged=any(cell["merged_value_positions"] for cell in cells))
-            for cell in cells:
-                for pool in cell["pools"]:
-                    coverage = pool["merged_value_coverage"]
-                    if (pool["policy"] != "random" and coverage is not None and coverage >= 1 / 3
-                            and pool["lift_over_random"] >= 3):
-                        key = (pool["policy"], pool["budget"], cell["layer"], cell["group"])
-                        qualifying.setdefault(key, []).append(dict(task=request.task_name, index=request.doc_id,
-                                                                  kept=len(pool["kept_value_positions"]),
-                                                                  merged=len(cell["merged_value_positions"])))
-            write(dict(kind="failure", task=request.task_name, index=request.doc_id, prompt_tokens=length,
-                       dense_output=dense_output, logkv_output=logkv_output, missing=missing,
-                       needles=missing_needles, trace_summary=summary, trace=trace, copy_pools=cells))
-            task_stats["traced_failures"] += 1
-        recurring = [dict(policy=policy, budget=budget, layer=layer, group=group, misses=misses)
-                     for (policy, budget, layer, group), misses in sorted(qualifying.items()) if len(misses) >= 2]
-        status = "inconclusive" if len(seen_misses) < 2 else "met" if recurring else "not_met"
-        result = dict(kind="summary", tasks=stats, independent_misses=len(seen_misses),
-                      coverage_bar=status, recurring_cells=recurring)
-        write(result)
-        print(json.dumps(result), flush=True)
+            parent, child = context.Pipe()
+            worker = context.Process(target=first_merge_worker, args=(device, args, cfg, hf_dir, shard, child))
+            with child:
+                worker.start()
+            workers.append((device, worker, parent))
+        local_reports = [(device, *read_trace_worker(conn, device)) for device, _, conn in workers]
+        reports = gather_trace_reports(local_reports, rank, len(topology))
+        selected = None
+        if rank == 0:
+            budget, stats, order, selected = select_trace_misses(reports, args)
+        local_selected = scatter_trace_work(selected)
+        for device, _, conn in workers:
+            conn.send(local_selected[device])
+
+        failures = []
+        for device, worker, conn in workers:
+            failures.extend(read_trace_worker(conn, device))
+            worker.join()
+            if worker.exitcode:
+                raise RuntimeError(f"diagnostic worker on cuda:{device} exited with status {worker.exitcode}")
+        all_failures = gather_trace_reports(failures, rank, len(topology))
+        if rank == 0:
+            failures = sorted((item for node in all_failures for item in node), key=lambda item: order[item[0]])
+            used_devices = [list(node) for node in selected]
+            budget.update(devices_by_node=used_devices)
+            if len(topology) == 1:
+                budget.update(devices=used_devices[0])
+            with open(args.out, "x") as out:
+                write_trace_record(out, budget)
+                for _, row in failures:
+                    write_trace_record(out, row)
+                write_trace_summary(out, stats, [row for _, row in failures])
+        complete = True
+    finally:
+        for _, worker, conn in workers:
+            conn.close()
+            if not complete and worker.is_alive():
+                worker.terminate()
+            worker.join()
+
+
+def read_trace_worker(conn, device):
+    try:
+        return conn.recv()
+    except EOFError as exc:
+        raise RuntimeError(f"diagnostic worker on cuda:{device} exited before returning results") from exc
+
+
+def visible_trace_devices():
+    visible = torch.cuda.device_count()
+    if not visible:
+        raise ValueError("no CUDA GPUs are visible; check CUDA_VISIBLE_DEVICES and the CUDA runtime")
+    try:
+        allocated = int(os.environ.get("MA_NUM_GPUS") or visible)
+        available = min(visible, allocated)
+        selected = int(os.environ.get("GPUS_PER_NODE") or available)
+    except ValueError as exc:
+        raise ValueError("GPUS_PER_NODE and MA_NUM_GPUS must be positive integers") from exc
+    if not 1 <= selected <= available:
+        raise ValueError(f"GPUS_PER_NODE={selected} must be within 1..{available} "
+                         f"(visible={visible}, MA_NUM_GPUS={allocated})")
+    print(f"GPU detection: visible={visible}, MA_NUM_GPUS={allocated}, using={selected}", flush=True)
+    return list(range(selected))
+
+
+def check_trace_startup(args, devices):
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    error = None
+    try:
+        if args.devices == "auto":
+            devices = visible_trace_devices()
+        if torch.device(args.device).type == "cuda" and not torch.cuda.is_available():
+            raise ValueError("CUDA is unavailable in this environment")
+        if rank == 0:
+            output = Path(args.out)
+            if output.exists():
+                raise ValueError(f"output already exists: {output}")
+            output.parent.mkdir(parents=True, exist_ok=True)
+    except (ValueError, OSError) as exc:
+        error = f"node rank {rank}: {exc}"
+    if dist.is_initialized():
+        errors = [None] * dist.get_world_size()
+        dist.all_gather_object(errors, error)
+        error = "\n".join(item for item in errors if item)
+    if error:
+        raise SystemExit(error)
+    return devices
 
 
 def main():
@@ -795,8 +1021,10 @@ def main():
                    help="HF tokenizer dir (default: the one eval.sh would use, else the checkpoint's own)")
     p.add_argument("--tasks", default=None)
     p.add_argument("--length", type=int, default=32768)
-    p.add_argument("--samples", type=int, default=None, help="samples screened per task (trace: 8, otherwise: 32)")
+    p.add_argument("--samples", type=int, default=None,
+                   help="samples screened per task (auto: max of 8 and total GPUs, other trace: 8, surprisal: 32)")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--devices", help="auto or a comma-separated list of CUDA indices for first-merge screening")
     p.add_argument("--out", default=None)
     p.add_argument("--save-surprisal", default=None,
                    help=".npz of every prompt's ids and token surprisal, for unused/pool_policy_sim.py")
@@ -812,31 +1040,64 @@ def main():
         return
     if not args.config:
         p.error("--config is required (or --report <run>.jsonl)")
+    devices = None
+    if args.devices is not None:
+        if not args.trace_first_merge or args.device != "cuda":
+            p.error("--devices requires --trace-first-merge and the default --device cuda")
+        if args.devices != "auto":
+            try:
+                devices = [int(part) for part in args.devices.split(",")]
+            except ValueError:
+                p.error("--devices must be auto or comma-separated CUDA indices")
+            visible = torch.cuda.device_count()
+            if len(set(devices)) != len(devices) or any(not 0 <= d < visible for d in devices):
+                p.error("--devices must list distinct, visible CUDA indices")
     if args.trace_first_merge:
         args.tasks = args.tasks or "niah_multikey_1,niah_multivalue,niah_multiquery,niah_multikey_2"
-        args.samples = 8 if args.samples is None else args.samples
+        if args.samples is None and args.devices != "auto":
+            args.samples = 8
         args.out = args.out or "niah_first_merge.jsonl"
-        if args.samples < 1 or args.failures < 1 or args.max_new < 1:
+        if (args.samples is not None and args.samples < 1) or args.failures < 1 or args.max_new < 1:
             p.error("--samples, --failures and --max-new must be positive")
-        if torch.device(args.device).type == "cuda" and not torch.cuda.is_available():
-            p.error("CUDA is unavailable in this environment")
-        if Path(args.out).exists():
-            p.error(f"output already exists: {args.out}")
-        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     else:
         args.tasks = args.tasks or "niah_single_2,niah_single_2_words,niah_single_2_words_qend"
         args.samples = 32 if args.samples is None else args.samples
         args.out = args.out or "niah_surprisal.jsonl"
 
+    world_size = int(os.environ.get("WORLD_SIZE", "1")) if args.devices is not None else 1
+    if "NIAH_EXPECTED_NODES" in os.environ:
+        rank = int(os.environ.get("RANK", "0"))
+        expected_nodes = int(os.environ["NIAH_EXPECTED_NODES"])
+        expected_rank = int(os.environ["NIAH_EXPECTED_NODE_RANK"])
+        if (rank, world_size) != (expected_rank, expected_nodes):
+            p.error(f"torchrun joined as rank {rank}/{world_size}, expected {expected_rank}/{expected_nodes}")
+    distributed = world_size > 1
+    if distributed:
+        # Use the evaluation timeout so slower nodes can finish long prompts before gathering.
+        dist.init_process_group("gloo", timeout=timedelta(hours=12))
+    try:
+        if args.trace_first_merge:
+            devices = check_trace_startup(args, devices)
+        run_diagnostic(args, devices)
+    finally:
+        if distributed:
+            dist.destroy_process_group()
+
+
+def run_diagnostic(args, devices):
     import train_retention as tr
     cfg = tr.load_config(args.config)
-    lm = tr.build_lm(cfg, args.checkpoint, args.device)
     from transformers import AutoTokenizer
-    hf_dir = args.hf_tokenizer or tr.tokenizer_dir(cfg) or tr.tokenizer_dir(
-        {"tokenizer_dir": importlib.import_module("eval")._resolve_checkpoint_dir(args.checkpoint or cfg["save_path"])})
+    resolved = importlib.import_module("eval")._resolve_checkpoint_dir(args.checkpoint or cfg["save_path"])
+    args.checkpoint = tr.checkpoint_dir(resolved, args.checkpoint)
+    hf_dir = args.hf_tokenizer or tr.tokenizer_dir(cfg) or tr.tokenizer_dir({"tokenizer_dir": args.checkpoint})
     if hf_dir is None:
         raise SystemExit("no HF tokenizer found: pass --hf-tokenizer <dir with tokenizer.json>")
     hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir)
+    if devices is not None:
+        trace_first_merges_parallel(args, cfg, hf_dir, hf_tokenizer, devices)
+        return
+    lm = tr.build_lm(cfg, args.checkpoint, args.device)
     if args.trace_first_merge:
         trace_first_merges(lm, hf_tokenizer, args)
         return

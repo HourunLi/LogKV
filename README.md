@@ -191,7 +191,24 @@ expectation in recurring layer/group cells on at least two independent misses. R
 A screen yielding fewer than two misses is inconclusive. The end-to-end decision counts answers
 recovered and answers lost on the same prompts at equal resident KV bytes, including the shared tier
 and copy metadata. Retrieval gains have yet to be measured.
-[Paired screening loop](unused/niah_surprisal.py#L732) · [Resident KV bytes](docs/evaluation-metrics.md)
+[Paired screening loop](unused/niah_surprisal.py#L735) · [Resident KV bytes](docs/evaluation-metrics.md)
+
+For ModelArts, submit one job per task. Use the first command for numeric retrieval and the second
+for UUID retrieval. [Startup script](niah_diag.sh)
+
+```bash
+bash niah_diag.sh niah_single_2
+bash niah_diag.sh niah_single_3
+```
+
+The launcher discovers nodes using the ModelArts settings from `majob.sh`. It uses `VC_WORKER_HOSTS`
+for the rendezvous address when available and assigns torchrun rank 0 to the selected master.
+Each node uses its visible GPUs up to its ModelArts allocation, with the optional `GPUS_PER_NODE` override.
+By default the job screens at least eight prompts and assigns at least one to every GPU.
+`NIAH_SAMPLES` overrides the job-wide sample count,
+and `NIAH_FAILURES` sets the job-wide limit on distinct misses to replay (default 2).
+The primary node writes `first_merge_32k_numbers.jsonl` or `first_merge_32k_uuid.jsonl` under the
+CPT checkpoint's `evaluate/` directory. Set `NIAH_OUTPUT_TAG` to add a filename suffix for a rerun.
 
 #### Training and evaluation
 

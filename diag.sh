@@ -60,11 +60,15 @@ export NCCL_MIN_NCHANNELS=4  # Increase NCCL channels # optim0129
 
 
 # ==============================================================================
-# 单进程诊断脚本（unused/niah_surprisal.py、unused/reuse_label_stats.py 等）：
-# 环境与 majob.sh 相同（torch218、HF/RULER/NLTK 离线缓存、CUDA），只用一张 GPU。
+# 诊断脚本入口（unused/niah_surprisal.py、unused/reuse_label_stats.py 等）。
+# 环境与 majob.sh 相同（torch218、HF/RULER/NLTK 离线缓存、CUDA）。多卡由诊断脚本按需启动。
 #   bash diag.sh unused/niah_surprisal.py --config exp/qwen1.7b-32k/arc_gamma_k12_b128_p1024_2k.yaml --out s.jsonl
 # 选卡：CUDA_VISIBLE_DEVICES=3 bash diag.sh ...
 # ==============================================================================
+if [ "${1:-}" = "--torchrun" ]; then
+    shift
+    exec "${PYTHON_BIN}" -m torch.distributed.run "$@"
+fi
 if [ -z "$1" ]; then
     echo "❌ 致命错误：未提供要运行的脚本！"
     echo "💡 正确用法：bash $0 <脚本.py> [参数 ...]"

@@ -72,3 +72,66 @@ def test_eval_starts_with_only_python3_and_custom_caches(tmp_path, explicit):
                             capture_output=True, text=True)
     assert "GPU detection: visible=1" in result.stderr, result.stderr
     assert "ERROR: missing YAML config." in result.stdout
+
+
+@pytest.mark.parametrize("task,filename,modelarts,samples,topology", [
+    ("niah_single_2", "numbers", {"MA_NUM_HOSTS": "1", "MA_NUM_GPUS": "8", "VC_TASK_INDEX": "9"}, None,
+     ("1", "0", "127.0.0.1:6002")),
+    ("niah_single_3", "uuid", {"MA_NUM_HOSTS": "3", "MA_NUM_GPUS": "4", "VC_TASK_INDEX": "2",
+                              "MA_VJ_NAME": "job", "MA_TASK_NAME": "worker", "MA_MASTER_INDEX": "0",
+                              "MASTER_PORT": "6100", "NODE_RANK": "0"}, "16", ("3", "2", "job-worker-0.job:6102")),
+    ("niah_single_3", "uuid", {"MA_TASK_INDEX": "1", "VC_WORKER_HOSTS": "host0,host1", "MA_MASTER_INDEX": "1",
+                              "GROUP_WORLD_SIZE": "1", "NIAH_MASTER_PORT": "6200"}, None, ("2", "0", "host1:6200")),
+    ("niah_single_2", "numbers", {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "0", "VC_WORKER_HOSTS": "host0,host1",
+                                 "MA_MASTER_INDEX": "1"}, None, ("2", "1", "host1:6002")),
+    ("niah_single_2", "numbers", {"GROUP_WORLD_SIZE": "2", "GROUP_RANK": "1", "MASTER_ADDR": "host0",
+                                 "MA_VJ_NAME": "job"}, None, ("2", "1", "host0:6002")),
+])
+def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, filename, modelarts, samples, topology):
+    launcher = tmp_path / "niah_diag.sh"
+    launcher.write_text((ROOT / "niah_diag.sh").read_text())
+    (tmp_path / "diag.sh").write_text(
+        'printf "received\\n"\n'
+        'printf "%s\\n" "$PWD" "$LOGKV_EVAL_PREFILL_CHUNK" "$PYTHONUNBUFFERED" '
+        '"$NIAH_EXPECTED_NODES" "$NIAH_EXPECTED_NODE_RANK" "$@"\n'
+    )
+    env = dict(PATH=os.environ["PATH"], NIAH_OUTPUT_TAG="test", **modelarts)
+    if samples is not None:
+        env["NIAH_SAMPLES"] = samples
+    result = subprocess.run(["bash", str(launcher), task], cwd=tmp_path.parent, env=env,
+                            capture_output=True, text=True, check=True)
+    root, prefill, unbuffered, nodes, node_rank, *args = result.stdout.split("received\n", 1)[1].splitlines()
+    assert Path(root).resolve() == tmp_path.resolve()
+    assert (prefill, unbuffered) == ("0", "1")
+    assert args[0] == "--torchrun"
+    assert "unused/niah_surprisal.py" in args and "--trace-first-merge" in args
+    assert (nodes, node_rank) == topology[:2]
+    checkpoint = "/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k"
+    for flag, value in (("--tasks", task), ("--devices", "auto"), ("--checkpoint", checkpoint),
+                        ("--nnodes", nodes), ("--node_rank", node_rank),
+                        ("--nproc_per_node", "1"), ("--failures", "2"),
+                        ("--rdzv_backend", "static"), ("--rdzv_endpoint", topology[2]),
+                        ("--out", f"{checkpoint}/evaluate/first_merge_32k_{filename}_test.jsonl")):
+        assert args[args.index(flag) + 1] == value
+    if samples is None:
+        assert "--samples" not in args
+    else:
+        assert args[args.index("--samples") + 1] == samples
+
+
+@pytest.mark.parametrize("args,overrides,error", [
+    ([], {}, "Usage:"),
+    (["invalid"], {}, "Task must be"),
+    (["niah_single_2"], {"MA_NUM_HOSTS": "2", "MASTER_ADDR": "host0"}, "Invalid ModelArts node rank <unset>"),
+    (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "0", "MA_VJ_NAME": "job"}, "require a master address"),
+    (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "2"}, "Invalid ModelArts node rank"),
+    (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "0", "MA_MASTER_INDEX": "2"}, "Invalid MA_MASTER_INDEX"),
+    (["niah_single_2"], {"NIAH_MASTER_PORT": "65536"}, "NIAH_MASTER_PORT must be within"),
+    (["niah_single_2"], {"MASTER_PORT": "65534"}, "MASTER_PORT must be within"),
+])
+def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error):
+    result = subprocess.run(["bash", str(ROOT / "niah_diag.sh"), *args], cwd=tmp_path,
+                            env=dict(PATH=os.environ["PATH"], **overrides),
+                            capture_output=True, text=True)
+    assert result.returncode == 1
+    assert error in result.stderr

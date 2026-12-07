@@ -1,7 +1,10 @@
+import json
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from litgpt.beta_log_kv import make_layout, merge_blocks
 from litgpt.log_kv_cache import LogStructuredKVCache
@@ -110,3 +113,139 @@ def test_pool_policies_report_cutoff_whole_value_and_uniform_expectation(monkeyp
     assert results[4, "per_token"]["whole_values"] == [True, True]
     assert results[4, "one_per_pair"]["whole_values"] == [False, False]
     assert all(r["first_merge"]["pair_same_value"] for r in snapshot if r["first_merge"])
+
+
+def fake_trace_worker(device, args, cfg, hf_dir, samples, conn):
+    with conn:
+        stats = diag.trace_stats(samples)
+        fingerprints = {}
+        for task, rows in samples.items():
+            assert [ordinal for ordinal, _ in rows] == list(range(device, 4, 2))
+            stats[task].update(screened=len(rows), dense_correct=len(rows), logkv_tested=len(rows))
+            for ordinal, _ in rows:
+                if ordinal != 2:
+                    fingerprints[task, ordinal] = f"{task}-{0 if ordinal == 1 else ordinal}"
+        conn.send((dict(kind="budget", checkpoint=args.checkpoint), stats, fingerprints))
+        selected = conn.recv()
+        conn.send([
+            (key, dict(kind="failure", task=key[0], index=key[1], device=device, copy_pools=[
+                dict(layer=0, group=0, merged_value_positions=[1, 2, 3], pools=[
+                    dict(policy="per_token", budget=256, merged_value_coverage=1 / 3,
+                         lift_over_random=4., kept_value_positions=[1])
+                ])
+            ])) for key in selected
+        ])
+
+
+def test_parallel_trace_shards_samples_and_caps_distinct_misses_globally(tmp_path, monkeypatch):
+    monkeypatch.setattr(diag, "first_merge_worker", fake_trace_worker)
+    monkeypatch.setattr(diag, "niah_samples", lambda *args: list(range(4)))
+    args = SimpleNamespace(tasks="niah_single_2,niah_single_3", length=32768, samples=4, failures=2,
+                           out=tmp_path / "trace.jsonl", checkpoint="fixed")
+    diag.trace_first_merges_parallel(args, {}, "", None, [0, 1])
+    budget, *failures, summary = [json.loads(line) for line in args.out.read_text().splitlines()]
+    assert budget["devices"] == [0, 1]
+    assert [(row["task"], row["index"], row["device"]) for row in failures] == [
+        ("niah_single_2", 0, 0), ("niah_single_2", 3, 1), ("niah_single_3", 0, 0), ("niah_single_3", 3, 1)
+    ]
+    assert summary["tasks"]["niah_single_2"] == dict(screened=4, dense_correct=4, logkv_tested=4, traced_failures=2)
+    assert summary["independent_misses"] == 4
+    assert summary["coverage_bar"] == "met"
+
+
+def fake_multi_node_trace_worker(device, args, node, hf_dir, samples, conn):
+    with conn:
+        assert not dist.is_initialized()
+        task, = samples
+        rows = samples[task]
+        assert [ordinal for ordinal, _ in rows] == list(range(node + device, 8, 3))
+        counts = dict(screened=len(rows), dense_correct=len(rows), logkv_tested=len(rows), traced_failures=0)
+        conn.send((dict(kind="budget"), {task: counts}, {(task, ordinal): str(sample) for ordinal, sample in rows}))
+        conn.send([(key, dict(kind="failure", task=task, index=key[1], node=node, device=device, copy_pools=[]))
+                   for key in conn.recv()])
+
+
+def run_trace_on_two_nodes(rank, root):
+    def make_samples(task, tokenizer, length, count):
+        assert rank == 0 and count == 8
+        return list(range(count))
+
+    diag.first_merge_worker = fake_multi_node_trace_worker
+    diag.niah_samples = make_samples
+    dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(), rank=rank,
+                            world_size=2, timeout=timedelta(seconds=30))
+    try:
+        devices = [0] if rank == 0 else [0, 1]
+        args = SimpleNamespace(tasks="niah_single_2", length=32768, samples=None, failures=2,
+                               out=root / "trace.jsonl", devices="auto", device="cuda")
+        def check_devices():
+            if rank == 1:
+                raise ValueError("no CUDA GPUs are visible")
+            return devices
+
+        diag.visible_trace_devices = check_devices
+        torch.cuda.is_available = lambda: True
+        with pytest.raises(SystemExit, match="node rank 1: no CUDA GPUs are visible"):
+            diag.check_trace_startup(args, None)
+        diag.visible_trace_devices = lambda: devices
+        devices = diag.check_trace_startup(args, None)
+        diag.trace_first_merges_parallel(args, rank, "", None, devices)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_trace_uses_all_nodes_with_overlapping_local_device_ids(tmp_path):
+    torch.multiprocessing.spawn(run_trace_on_two_nodes, args=(tmp_path,), nprocs=2, join=True)
+    budget, *failures, summary = [json.loads(line) for line in (tmp_path / "trace.jsonl").read_text().splitlines()]
+    assert budget["devices_by_node"] == [[0], [0, 1]]
+    assert [(row["index"], row["node"], row["device"]) for row in failures] == [(0, 0, 0), (1, 1, 0)]
+    assert summary["tasks"]["niah_single_2"] == dict(screened=8, dense_correct=8, logkv_tested=8, traced_failures=2)
+
+
+def test_trace_detects_visible_allocated_gpus(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setenv("MA_NUM_GPUS", "8")
+    monkeypatch.delenv("GPUS_PER_NODE", raising=False)
+    assert diag.visible_trace_devices() == [0, 1, 2, 3]
+    monkeypatch.setenv("MA_NUM_GPUS", "3")
+    assert diag.visible_trace_devices() == [0, 1, 2]
+    monkeypatch.setenv("GPUS_PER_NODE", "2")
+    assert diag.visible_trace_devices() == [0, 1]
+    monkeypatch.setenv("GPUS_PER_NODE", "4")
+    with pytest.raises(ValueError, match="must be within 1..3"):
+        diag.visible_trace_devices()
+
+
+def test_serial_screen_only_replays_dense_correct_misses(tmp_path, monkeypatch):
+    task = "niah_single_2"
+    samples = [dict(index=i, outputs=["needle"]) for i in range(4)]
+    monkeypatch.setattr(diag, "niah_samples", lambda *args: samples)
+    monkeypatch.setattr(diag, "first_merge_budget", lambda lm, args: dict(kind="budget"))
+    monkeypatch.setattr(diag, "prompt_ids", lambda sample, *args: (str(sample["index"]), [1], [(0, 1)]))
+    monkeypatch.setattr(diag, "locate", lambda *args, **kwargs: ([], 0))
+    monkeypatch.setattr(diag, "trace_failure", lambda lm, args, case: dict(kind="failure", task=task,
+                        index=case[0].doc_id, copy_pools=[]))
+    calls = []
+
+    class LM:
+        log_kv_dense_mode = True
+        model = SimpleNamespace(clear_kv_cache=lambda: None, max_seq_length=10)
+        tokenizer = None
+        cache_budget = {}
+
+        def _set_eval_cache(self):
+            pass
+
+        def generate_until(self, requests):
+            index = requests[0].doc_id
+            calls.append((self.log_kv_dense_mode, index))
+            correct = (index != 0) if self.log_kv_dense_mode else (index == 1)
+            return ["needle" if correct else "miss"]
+
+    args = SimpleNamespace(tasks=task, length=8, max_new=2, samples=4, failures=1, out=tmp_path / "trace.jsonl")
+    diag.trace_first_merges(LM(), None, args)
+    _, failure, summary = [json.loads(line) for line in args.out.read_text().splitlines()]
+    assert failure["index"] == 2
+    assert calls == [(True, 0), (True, 1), (True, 2), (True, 3), (False, 1), (False, 2)]
+    assert summary["coverage_bar"] == "inconclusive"
