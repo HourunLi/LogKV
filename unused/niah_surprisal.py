@@ -38,11 +38,13 @@ the summary's "real cache" line). With a surprisal-admission YAML the surprisal 
 
 --trace-first-merge compares dense and v2 greedy outputs on the same checkpoint. It reports
 failures with exact key/value provenance through the first lossy merge, legal Beta cuts that
-could retain the singleton, and an equal-persistent-byte H₂O capacity estimate. This mode
-reads intermediate metadata and synchronizes the GPU, so its timings are diagnostic only.
+could retain the singleton, and an equal-persistent-byte H₂O capacity estimate. It ranks first
+losses from Beta and the shared tier together and simulates three copy-pool policies at 256 and
+1024 slots per layer and KV group. Trace timings include diagnostic GPU synchronization.
 
-    bash diag.sh unused/niah_surprisal.py --config exp/qwen1.7b-32k/eval_v2_final.yaml \
-        --trace-first-merge --out niah_first_merge.jsonl
+    LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
+        --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
+        --trace-first-merge --tasks niah_single_2,niah_single_3 --out niah_first_merge.jsonl
 """
 from __future__ import annotations
 
@@ -67,6 +69,9 @@ sys.path.insert(0, str(ROOT))
 NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids|words) for (\S+) is: (\S+)\.")
 SCORES = ("max", "top4", "mean", "sum", "uni_max")
 BUDGETS = (256, 1024, 2048)
+COPY_BUDGETS = (256, 1024)
+COPY_SEED = 0
+MERGE_SITES = ("beta", "shared_tier")
 # Task name -> RULER generator settings; a suffix _qend / _preamble / _paraphrase picks the niah_cue template.
 # The multi-needle tasks are lm-eval's (niah_utils): four keys, four values for one key, or four queried keys.
 BASES = {"niah_single_1": dict(type_haystack="repeat", type_needle_v="numbers"),
@@ -362,10 +367,13 @@ def prompt_ids(sample, tokenizer, hf_tokenizer):
 class FirstMergeTrace:
     """Observe the committed cuts and tier steps without substituting them."""
 
-    def __init__(self, positions):
+    def __init__(self, positions, prompt_length):
         self.positions = set(positions)
+        self.prompt_length = prompt_length
         self.layers = {}
         self.events = {}
+        self.candidates = {}
+        self.tier_merges = {}
         self.append = None
 
     def install(self, model, stack):
@@ -409,29 +417,51 @@ class FirstMergeTrace:
     def rows(block):
         return torch.stack((block[2].long(), block[8], block[9]), dim=-1).tolist()
 
-    def record(self, cache, group, cluster, level, children, alternatives=None):
+    def record(self, cache, group, cluster, level, children, distortion, alternatives=None):
         mass = sum(w for w, _, _ in children)
-        if mass <= 1:
+        singletons = [(i, lo) for i, (w, lo, _) in enumerate(children) if w == 1]
+        if mass <= 1 or not singletons:
             return
         layer = self.layers[cache]
-        for w, lo, _ in children:
-            if w == 1 and lo in self.positions:
+        cell = (layer, group)
+        if cell not in self.candidates:
+            self.candidates[cell] = (np.zeros(self.prompt_length, dtype=np.uint8),
+                                     np.zeros(self.prompt_length, dtype=np.float32),
+                                     np.full(self.prompt_length, -1, dtype=np.int32))
+        sites, scores, partners = self.candidates[cell]
+        for i, lo in singletons:
+            if not 0 <= lo < self.prompt_length:
+                raise RuntimeError(f"first merge position {lo} is outside the prefill")
+            if sites[lo]:
+                continue
+            key_score, value_score = distortion[i]
+            if not math.isfinite(key_score + value_score):
+                raise RuntimeError(f"missing distortion for layer {layer}, group {group}, position {lo}")
+            sites[lo] = 1 if alternatives is not None else 2
+            scores[lo] = key_score + value_score
+            if len(singletons) == 2 and mass == 2:
+                partners[lo] = next(pos for _, pos in singletons if pos != lo)
+            if lo in self.positions:
                 event = dict(cluster=cluster, level=level, parent_w=mass, children=children,
-                             committed_tokens=cache.token_count, legal_beta_cuts=None)
+                             committed_tokens=cache.token_count, legal_beta_cuts=None,
+                             site=MERGE_SITES[sites[lo] - 1], k_distortion=key_score, v_distortion=value_score,
+                             score=float(scores[lo]), pair_partner=int(partners[lo]) if partners[lo] >= 0 else None)
                 if alternatives is not None:
                     chosen, legal = alternatives
                     event.update(chosen_beta_cut=chosen, legal_beta_cuts=legal[lo])
-                self.events.setdefault((layer, group, lo), event)
+                self.events[layer, group, lo] = event
 
-    def observe_beta(self, cache, level, lanes, lengths, rows, cuts, mass_limit):
+    def observe_beta(self, cache, level, lanes, lengths, rows, cuts, scores, mass_limit):
         cursor = cut_index = 0
         for (_, group, cluster), length in zip(lanes, lengths):
             for start in range(cursor, cursor + length, 4):
                 entries = rows[start:min(start + 4, cursor + length)]
                 chosen = cuts[cut_index]
+                distortion = scores[cut_index]
                 cut_index += 1
                 if len(entries) == 2:
-                    self.record(cache, group, cluster, level, entries, (chosen, {row[1]: [] for row in entries}))
+                    self.record(cache, group, cluster, level, entries, distortion,
+                                (chosen, {row[1]: [] for row in entries}))
                     continue
                 weights = [row[0] for row in entries]
                 legal = {row[1]: [] for row in entries if row[0] == 1 and row[1] in self.positions}
@@ -441,8 +471,8 @@ class FirstMergeTrace:
                         for i, row in enumerate(entries):
                             if row[1] in legal and (left if i < split else right) == 1:
                                 legal[row[1]].append(split)
-                for side in (entries[:chosen], entries[chosen:]):
-                    self.record(cache, group, cluster, level, side, (chosen, legal))
+                self.record(cache, group, cluster, level, entries[:chosen], distortion[:chosen], (chosen, legal))
+                self.record(cache, group, cluster, level, entries[chosen:], distortion[chosen:], (chosen, legal))
             cursor += length
         if cursor != len(rows) or cut_index != len(cuts):
             raise RuntimeError("diagnostic lane layout disagrees with v2 Beta cuts")
@@ -451,13 +481,28 @@ class FirstMergeTrace:
         def merge(*args, **kwargs):
             out, cuts = run(*args, **kwargs)
             if self.append is not None:
+                from litgpt.beta_log_kv import make_layout
+
+                block = args[0]
                 cache, plan = self.append
-                level, lanes, lengths = plan[kwargs["mass_limit"]]
-                layout_lengths = list(kwargs["lengths"] if fused else args[1])
-                if lengths != layout_lengths:
+                limit = kwargs["mass_limit"] if "mass_limit" in kwargs else args[2 if fused else 3]
+                level, lanes, lengths = plan[limit]
+                if fused:
+                    actual_lengths = kwargs.get("lengths", args[4] if len(args) > 4 else None)
+                else:
+                    actual_lengths = args[1]
+                if actual_lengths is not None and lengths != list(actual_lengths):
                     raise RuntimeError("diagnostic carry lengths disagree with v2")
-                self.observe_beta(cache, level, lanes, lengths, self.rows(args[0]), cuts.tolist(),
-                                  kwargs["mass_limit"])
+                layout = kwargs.get("layout")
+                if layout is None:
+                    layout = make_layout(actual_lengths if actual_lengths is not None else [len(block[0])],
+                                         block[0].device)
+                if not torch.equal(layout.cpu(), make_layout(lengths, "cpu")):
+                    raise RuntimeError("diagnostic groups disagree with the native Beta layout")
+                from litgpt.log_kv_copy_pool import beta_copy_scores
+
+                _, _, _, scores = beta_copy_scores(block, out, layout, cuts)
+                self.observe_beta(cache, level, lanes, lengths, self.rows(block), cuts.tolist(), scores.tolist(), limit)
             return out, cuts
         return merge
 
@@ -467,35 +512,51 @@ class FirstMergeTrace:
                             cache.level_p_hi[:, :, :, -1], cache.tier_cluster.reshape_as(cache.level_w[:, :, :, -1])),
                            dim=-1).flatten(2, 3).tolist()
 
-    def observe_tier(self, cache, state, lanes, lengths, rows, steps):
+    def observe_tier(self, cache, state, lanes, lengths, rows, steps, distortion):
         cursor = 0
         for (batch, group, cluster), count in zip(lanes, lengths):
             slots = state[batch][group]
-            for row, (left, slot) in zip(rows[cursor:cursor + count], steps[cursor:cursor + count]):
+            for i in range(cursor, cursor + count):
+                left, slot = steps[i]
                 if left >= 0:
                     a, b = slots[left], slots[slot]
                     if a[3] != b[3]:
                         raise RuntimeError("shared tier merged entries from different clusters")
-                    self.record(cache, group, a[3], cache.L_alloc - 1, [a[:3], b[:3]])
-                    slots[left] = [a[0] + b[0], min(a[1], b[1]), max(a[2], b[2]), a[3]]
-                slots[slot] = [*row, cluster]
+                    self.record_tier(cache, group, a[3], [a[:3], b[:3]], distortion[i])
+                    live = [child for child in (a, b) if child[0] > 0] or [b]
+                    slots[left] = [a[0] + b[0], min(child[1] for child in live),
+                                   max(child[2] for child in live), a[3]]
+                slots[slot] = [*rows[i], cluster]
             cursor += count
+
+    def record_tier(self, cache, group, cluster, children, distortion):
+        cell = (self.layers[cache], group)
+        self.tier_merges[cell] = self.tier_merges.get(cell, 0) + 1
+        self.record(cache, group, cluster, cache.L_alloc - 1, children, distortion)
 
     def wrap_gpu_tier(self, run):
         def tier(cache, jobs):
-            state = self.tier_state(cache) if cache in self.layers else None
-            run(cache, jobs)
-            if state is not None:
-                for lanes, lengths, block, steps, _ in jobs:
-                    self.observe_tier(cache, state, lanes, lengths, self.rows(block), steps.tolist())
+            if cache not in self.layers:
+                return run(cache, jobs)
+            state = self.tier_state(cache)
+            scores = run(cache, jobs, trace_distortion=True)
+            for (lanes, lengths, block, steps, _), distortion in zip(jobs, scores):
+                self.observe_tier(cache, state, lanes, lengths, self.rows(block), steps.tolist(), distortion.tolist())
         return tier
 
     def wrap_cpu_tier(self, run):
         def tier(cache, lane, rows, plans, replay):
-            state = self.tier_state(cache) if cache in self.layers else None
-            run(cache, lane, rows, plans, replay)
-            if state is not None:
-                self.observe_tier(cache, state, [lane], [len(rows[2])], self.rows(rows), plans[-1])
+            if cache not in self.layers:
+                return run(cache, lane, rows, plans, replay)
+
+            def observe(cluster, pair):
+                children = self.rows(pair)
+                from litgpt.log_kv_copy_pool import tier_distortion
+
+                scores = tier_distortion(pair).tolist() if any(w == 1 for w, _, _ in children) else None
+                self.record_tier(cache, lane[1], cluster, children, scores)
+
+            return run(cache, lane, rows, plans, replay, observe_merge=observe)
         return tier
 
     def snapshot(self, model):
@@ -515,8 +576,9 @@ class FirstMergeTrace:
                     if level == cache.L_alloc - 1:
                         cluster = tags[group][cluster * cache.B + slot]
                     exact[group, pos] = dict(cluster=cluster, level=level)
+            pool_positions = getattr(cache, "_alpha_positions", None)
             for group in range(cache.n_groups):
-                pool = set(cache._alpha_positions[group if cache.group_budgets else 0])
+                pool = set(pool_positions[group if cache.group_budgets else 0]) if pool_positions is not None else set()
                 for pos in sorted(self.positions):
                     first = self.events.get((layer, group, pos))
                     ladder = exact.get((group, pos))
@@ -526,6 +588,77 @@ class FirstMergeTrace:
                     records.append(dict(layer=layer, group=group, position=pos, location=location,
                                         singleton_ladder=ladder, first_merge=first))
         return records
+
+
+def count_by_site(sites, positions):
+    counts = np.bincount(sites[positions], minlength=3)
+    return {site: int(counts[i]) for i, site in enumerate(MERGE_SITES, 1)}
+
+
+def simulate_copy_pools(tracer, trace, needles, seed=COPY_SEED):
+    """Rank all first losses at prefill end. Fixed priorities make this the streaming top-P result."""
+    from litgpt.log_kv_copy_pool import copy_token_priority
+
+    value_positions = np.array(sorted({pos for needle in needles for pos in needle["value"]}), dtype=np.int32)
+    key_positions = np.array(sorted({pos for needle in needles for pos in needle["key"]}), dtype=np.int32)
+    value_occurrences = [set(needle["value"]) for needle in needles]
+    cells = sorted({(row["layer"], row["group"]) for row in trace})
+    reports = []
+    for row in trace:
+        event = row["first_merge"]
+        if event is not None and event["pair_partner"] is not None:
+            pos, partner = row["position"], event["pair_partner"]
+            event.update(pair_distance=abs(pos - partner),
+                         pair_same_value=any(pos in value and partner in value for value in value_occurrences))
+    for layer, group in cells:
+        cell = (layer, group)
+        if cell in tracer.candidates:
+            sites, scores, partners = tracer.candidates[cell]
+        else:
+            sites = np.zeros(tracer.prompt_length, dtype=np.uint8)
+            scores = partners = None
+        candidates = np.flatnonzero(sites)
+        lost_values = value_positions[sites[value_positions] > 0]
+        lost_keys = key_positions[sites[key_positions] > 0]
+        if len(candidates):
+            shuffled = candidates[np.argsort(-copy_token_priority(candidates, seed), kind="stable")]
+            ranked = shuffled[np.argsort(-scores[shuffled], kind="stable")]
+            left = candidates[partners[candidates] > candidates]
+            right = partners[left].astype(np.int64)
+            coin_seed = seed ^ 0x9e3779b9
+            excluded = np.where(copy_token_priority(left, coin_seed) > copy_token_priority(right, coin_seed), right, left)
+            pair_ranked = ranked[~np.isin(ranked, excluded)]
+            orders = dict(per_token=ranked, one_per_pair=pair_ranked, random=shuffled)
+        else:
+            orders = dict.fromkeys(("per_token", "one_per_pair", "random"), candidates)
+        results = []
+        for budget in COPY_BUDGETS:
+            # Every singleton whose first loss is observed is eligible in the random arm.
+            random_coverage = min(1.0, budget / len(candidates)) if len(lost_values) else None
+            for policy, order in orders.items():
+                selected = order[:budget]
+                kept_values = lost_values[np.isin(lost_values, selected)]
+                kept_keys = lost_keys[np.isin(lost_keys, selected)]
+                coverage = len(kept_values) / len(lost_values) if len(lost_values) else None
+                cutoff = float(scores[selected[-1]]) if policy != "random" and len(selected) == budget else None
+                tied = order[scores[order] == cutoff] if cutoff is not None else candidates[:0]
+                readable = set(selected.tolist())
+                whole_values = [all(not sites[pos] or pos in readable for pos in needle["value"]) for needle in needles]
+                results.append(dict(budget=budget, policy=policy, occupied=len(selected), cutoff_score=cutoff,
+                                    tied_value_tokens=int(np.isin(lost_values, tied).sum()),
+                                    kept_tied_value_tokens=int(np.isin(kept_values, tied).sum()),
+                                    tied_key_tokens=int(np.isin(lost_keys, tied).sum()),
+                                    kept_tied_key_tokens=int(np.isin(kept_keys, tied).sum()),
+                                    kept_value_positions=kept_values.tolist(), kept_key_positions=kept_keys.tolist(),
+                                    kept_values_by_site=count_by_site(sites, kept_values),
+                                    merged_value_coverage=coverage, expected_random_coverage=random_coverage,
+                                    lift_over_random=coverage / random_coverage if random_coverage else None,
+                                    whole_values=whole_values))
+        reports.append(dict(layer=layer, group=group, shared_tier_merges=tracer.tier_merges.get(cell, 0),
+                            candidates=len(candidates), candidates_by_site=count_by_site(sites, candidates),
+                            merged_value_positions=lost_values.tolist(), merged_key_positions=lost_keys.tolist(),
+                            merged_values_by_site=count_by_site(sites, lost_values), pools=results))
+    return reports
 
 
 def matched_capacity(dense, logkv):
@@ -541,14 +674,40 @@ def matched_capacity(dense, logkv):
                 excludes_h2o_score_and_index_metadata=True, dense=dense, logkv=logkv)
 
 
+def replay_missed_prompt(lm, request, length, needles, expected_output, seed=COPY_SEED):
+    positions = {pos for needle in needles for field in ("key", "value") for pos in needle[field]}
+    tracer = FirstMergeTrace(positions, length)
+    seen, trace = 0, None
+    with ExitStack() as stack:
+        tracer.install(lm.model, stack)
+
+        def end_prefill(model, inputs, kwargs, _):
+            nonlocal seen, trace
+            seen += (inputs[0] if inputs else kwargs["idx"]).size(-1)
+            if seen == length:
+                trace = tracer.snapshot(model)
+                tracer.layers.clear()
+
+        hook = lm.model.register_forward_hook(end_prefill, with_kwargs=True)
+        stack.callback(hook.remove)
+        replay_output, = lm.generate_until([request])
+    if trace is None:
+        raise RuntimeError("diagnostic did not observe completion of prefill")
+    if replay_output != expected_output:
+        raise RuntimeError("merge tracing changed the generated output")
+    return trace, simulate_copy_pools(tracer, trace, needles, seed)
+
+
 def trace_first_merges(lm, hf_tokenizer, args):
-    if lm.log_kv_dense_mode or lm.swa_window_size is not None or not lm.log_kv_shared_tier:
-        raise ValueError("--trace-first-merge requires a v2 shared-tier LogKV configuration")
+    if (lm.log_kv_dense_mode or lm.swa_window_size is not None or not lm.log_kv_shared_tier
+            or getattr(lm, "log_kv_copy_pool_tokens", 0)):
+        raise ValueError("--trace-first-merge requires a v2 shared-tier LogKV configuration with copy admission disabled")
     lm._set_eval_cache()
     first = lm.model.transformer.h[0].attn.kv_cache
     quotas = first.group_budgets or [first.alpha_exact_tokens] * first.n_groups
     logkv = dict(lm.cache_budget, group_budgets=quotas, recent=first.recent_size,
-                 gamma_surprisal=lm.log_kv_gamma_surprisal)
+                 gamma_surprisal=lm.log_kv_gamma_surprisal, L_alloc=first.L_alloc,
+                 B_prime=first.B_prime, max_seq_length=first.max_seq_length)
     del first
     lm.model.clear_kv_cache()
     lm._eval_cache_ready = False
@@ -559,12 +718,15 @@ def trace_first_merges(lm, hf_tokenizer, args):
     tasks = args.tasks.split(",")
     eligible = []
     stats = {task: dict(screened=0, dense_correct=0, logkv_tested=0, traced_failures=0) for task in tasks}
+    seen_misses = set()
+    qualifying = {}
     with open(args.out, "x") as out:
         def write(record):
             out.write(json.dumps(record) + "\n")
             out.flush()
 
-        write(dict(kind="budget", config=args.config, checkpoint=lm.checkpoint_dir, **matched_capacity(dense, logkv)))
+        write(dict(kind="budget", config=args.config, checkpoint=str(lm.checkpoint_dir), copy_budgets=COPY_BUDGETS,
+                   copy_seed=args.copy_seed, **matched_capacity(dense, logkv)))
         for task in tasks:
             for sample in niah_samples(task, hf_tokenizer, args.length, args.samples):
                 prompt, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
@@ -588,41 +750,41 @@ def trace_first_merges(lm, hf_tokenizer, args):
             task_stats = stats[request.task_name]
             if task_stats["traced_failures"] >= args.failures:
                 continue
-            positions = {pos for needle in needles for field in ("key", "value") for pos in needle[field]}
-            tracer = FirstMergeTrace(positions)
-            seen, snapshot = 0, None
-            with ExitStack() as stack:
-                tracer.install(lm.model, stack)
-
-                def end_prefill(model, inputs, kwargs, _):
-                    nonlocal seen, snapshot
-                    seen += (inputs[0] if inputs else kwargs["idx"]).size(-1)
-                    if seen == length:
-                        snapshot = tracer.snapshot(model)
-                        tracer.layers.clear()
-
-                hook = lm.model.register_forward_hook(end_prefill, with_kwargs=True)
-                stack.callback(hook.remove)
-                logkv_output, = lm.generate_until([request])
+            logkv_output, = lm.generate_until([request])
             task_stats["logkv_tested"] += 1
-            if snapshot is None:
-                raise RuntimeError("diagnostic did not observe completion of prefill")
             missing = [a for a in answers if a.lower() not in logkv_output.lower()]
-            if not missing:
+            if not missing or request.args[0] in seen_misses:
                 continue
             missing_needles = [needle for needle in needles if needle["text"] in missing]
-            targets = {pos for needle in missing_needles for field in ("key", "value") for pos in needle[field]}
-            trace = [row for row in snapshot if row["position"] in targets]
+            if {needle["text"] for needle in missing_needles} != set(missing):
+                raise RuntimeError("could not locate all missed values in the prompt")
+            trace, cells = replay_missed_prompt(lm, request, length, missing_needles, logkv_output, args.copy_seed)
+            seen_misses.add(request.args[0])
             merges = [row["first_merge"] for row in trace if row["first_merge"] is not None]
             summary = dict(target_copies=len(trace), first_merges=len(merges),
                            beta_first_merges=sum(event["legal_beta_cuts"] is not None for event in merges),
-                           legal_singleton_cuts=sum(bool(event["legal_beta_cuts"]) for event in merges))
+                           legal_singleton_cuts=sum(bool(event["legal_beta_cuts"]) for event in merges),
+                           any_value_merged=any(cell["merged_value_positions"] for cell in cells))
+            for cell in cells:
+                for pool in cell["pools"]:
+                    coverage = pool["merged_value_coverage"]
+                    if (pool["policy"] != "random" and coverage is not None and coverage >= 1 / 3
+                            and pool["lift_over_random"] >= 3):
+                        key = (pool["policy"], pool["budget"], cell["layer"], cell["group"])
+                        qualifying.setdefault(key, []).append(dict(task=request.task_name, index=request.doc_id,
+                                                                  kept=len(pool["kept_value_positions"]),
+                                                                  merged=len(cell["merged_value_positions"])))
             write(dict(kind="failure", task=request.task_name, index=request.doc_id, prompt_tokens=length,
                        dense_output=dense_output, logkv_output=logkv_output, missing=missing,
-                       needles=missing_needles, trace_summary=summary, trace=trace))
+                       needles=missing_needles, trace_summary=summary, trace=trace, copy_pools=cells))
             task_stats["traced_failures"] += 1
-        write(dict(kind="summary", tasks=stats))
-        print(json.dumps(stats), flush=True)
+        recurring = [dict(policy=policy, budget=budget, layer=layer, group=group, misses=misses)
+                     for (policy, budget, layer, group), misses in sorted(qualifying.items()) if len(misses) >= 2]
+        status = "inconclusive" if len(seen_misses) < 2 else "met" if recurring else "not_met"
+        result = dict(kind="summary", tasks=stats, independent_misses=len(seen_misses),
+                      coverage_bar=status, recurring_cells=recurring)
+        write(result)
+        print(json.dumps(result), flush=True)
 
 
 def main():
@@ -642,6 +804,7 @@ def main():
     p.add_argument("--trace-first-merge", action="store_true",
                    help="trace v2 merge provenance on paired dense-correct and LogKV-miss samples")
     p.add_argument("--failures", type=int, default=2, help="maximum traced failures per task")
+    p.add_argument("--copy-seed", type=int, default=COPY_SEED, help="seed for the simulated copy-pool priorities")
     p.add_argument("--max-new", type=int, default=128, help="generation budget for paired tracing")
     args = p.parse_args()
     if args.report:

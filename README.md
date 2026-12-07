@@ -36,21 +36,21 @@ surprisal，使用 attach 路由、Beta 自适应合并、post-RoPE K 和组内�
 
 不同 Ulysses 组处理独立样本，训练继续使用 FSDP `FULL_SHARD`。
 
-### 训练：每层的 attention 被串成 128 块
+### Layer-major training at 256K
 
-以 256K、8 卡 Ulysses 为例，每卡先为自己负责的 32K token 并行做 QKV 投影。`all_to_all` 之后，
-每卡拿到覆盖完整 256K 序列的 1 个 KV 组及其 4 个 Q 头，这时才进入 **128 个 2K 块**的 attention 循环。
-全部块的输出拼好，再经第二次 `all_to_all` 切回序列布局，走本层的输出投影、残差和 MLP，然后进入下一层。
-每层的两次 Ulysses 交换都在这个 2K 循环外面。 [QKV 投影和布局交换](litgpt/model.py#L1198) ·
-[Attention 输出与逆交换](litgpt/model.py#L1486)
+With eight Ulysses ranks, each rank projects Q/K/V for its 32K-token shard. One all-to-all gives each rank
+one KV group and four query heads over the full 256K sequence. Each layer then runs 128 causal attention
+blocks of 2,048 tokens. Once their outputs are assembled, a second all-to-all restores sequence sharding
+for the output projection, residual and MLP. Both exchanges sit outside the 2K loop.
+[Sequence-to-head exchange](litgpt/model.py#L1261) · [Output projection](litgpt/model.py#L1508)
 
-层内串行的是 **attention 和压缩状态的更新**。块 B 内的所有 query 仍能并行处理，但 B 要读取块 A 提交后的缓存。
-Dense causal attention 中，A 和 B 的 query 可以一起交给内核，因为这一层的 K/V 已经算好，因果 mask 决定各自能读哪些位置。
-LogKV 中，B 能读到的历史表示取决于 A 提交后的路由和合并结果，所以当前实现按 `A attention → A 更新缓存 → B attention` 推进。
-近期 KV 逐 token 读取，更早的历史主要通过压缩摘要读取。 [训练 attention 循环](litgpt/log_kv_cache.py#L7799)
-
-**B 的 loss 可以通过 attention 流向 B 自己的 Q/K/V，但读取 A 的历史 KV 时会停止梯度，即使 A 的 KV 还原样留在近期窗口。**
-Ulysses 的交换也可传梯度。历史 KV 的梯度截断由当前缓存策略决定，独立于分块的执行方式。 [反向实现](litgpt/log_kv_cache.py#L7912)
+Queries within a block run in parallel. Block B reads the cache left by block A, including A's routing
+and merge decisions. Dense causal attention can submit both sets of queries together because all keys and
+values are available and the mask determines visibility. LogKV reads individual recent entries and compressed
+summaries for older history. During training, B's loss has gradients through its own Q/K/V. Reading A's
+cached entries stops gradients even while those entries are still in the recent window. The Ulysses
+exchanges themselves support backpropagation.
+[Attention and cache commit](litgpt/log_kv_cache.py#L7911) · [Backward](litgpt/log_kv_cache.py#L7985)
 
 ### 正式 CPT 与单机 smoke
 
@@ -115,41 +115,114 @@ Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本�
 从结果 JSON 的 `inference_metrics.generate_until[0].context_len` 核对模型实际处理的上下文 token 数。
 [Smoke 评测配置](exp/qwen8b-32k/eval_ulysses_k12_smoke.yaml)
 
-同一份 CPT 权重可用 [单卡参考配置](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) 评测，`ulysses_size: 1`
-表示每张卡处理独立请求。该配置默认读单机 600 步训练目录，评测 64 卡正式 CPT 权重时用 `EVAL_CHECKPOINT_DIR` 指向正式输出。
-单卡能容纳目标长度时，优先用它跑多样本基准。单条 512K 或 1M 请求显存不足，或需测单请求 prefill 延迟时，可用 8 卡 Ulysses。
-分组评测在每卡复制模型权重、按 KV 组切分缓存。每个 prefill 分块每层通信两次，单 token decode 每层做一次 `all_gather`。
-评测入口默认每次送入最多 32,768 个 token 做 prefill，再按缓存的 2,048-token 块更新。`LOGKV_EVAL_PREFILL_CHUNK`
-可调整前者。分别记录 prefill 和 decode，比较压缩比例时用各卡独立 KV 分片的常驻字节总和，峰值显存看最大 rank。
-[评测入口](eval.py) · [KV 字节口径](docs/evaluation-metrics.md)
+### Layer-major evaluation and current cache
 
-### 当前缓存策略
+The single-GPU reference (`ulysses_size: 1`) assigns independent requests to model replicas. Its YAML
+points to the 600-step training directory. Set `EVAL_CHECKPOINT_DIR` when running `eval.sh` on the formal
+CPT checkpoint. With eight ranks per request, weights are replicated and KV groups are sharded. Prefill uses
+two all-to-all exchanges per layer per model call. Single-token decode uses one all-gather per layer.
+[Single-GPU reference](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) · [Grouped evaluation](exp/qwen8b-32k/eval_ulysses_k12.yaml)
 
-正式 K=12 配置用 B′=740，单机 K=24、48 对照分别用 B′=370、185。近期窗口、训练块、缓存 prefill 块和 flush 粒度都是
-2,048 token。精确池与 sink token 容量为 0，surprisal 与其预计算均关闭。近期 KV 仍逐 token 保留，历史走 attach 路由、
-Beta 自适应合并和组内共享顶层，摘要在 attention 中按 `log(w)` 计入质量。评测以 `direct_int8` 存储历史条目。
-当前分组评测入口要求零精确池，单卡路径可以在同一 CPT 权重上开启现有 Alpha 选段方式。
+LogKV evaluation sends up to 32,768 prompt tokens through all layers in each model call by default.
+Set `LOGKV_EVAL_PREFILL_CHUNK=0` to send the whole prompt through layer 1, then layer 2, and so on.
+Within a layer, attention still reads and commits successive 2K blocks in causal order. At 256K this
+changes eight outer calls to one, with larger activation and communication buffers. Use the maximum-rank
+peak to assess fit and time prefill separately from autoregressive decode. A single GPU can serve more
+independent requests when the context fits. Grouped evaluation also supports long individual requests.
+[Prefill switch](eval.py#L1732) · [Layer-local attention](litgpt/model.py#L1659) · [Memory metrics](docs/evaluation-metrics.md)
 
-### 按合并失真维护精确池（待验证）
+The 8B zero-pool presets use attach routing, adaptive Beta, post-RoPE keys and a top tier shared by
+clusters within each KV group. K=12 uses ladder width `B′=740`. The K=24 and K=48 presets use 370 and
+185. The recent window, training block, prefill block and flush size are all 2,048. The exact pool and sink
+have zero slots, and surprisal is disabled. Evaluation stores historical KV in physical INT8 and gives each
+summary of mass `w` a `log(w)` attention bias. Grouped evaluation supports the shared-tier cache with
+the optional copy pool. The single-device path also supports the existing Alpha span pool.
+[Evaluation preset](exp/qwen8b-32k/eval_ulysses_k12.yaml) · [Grouped cache check](eval.py#L1393)
 
-训练继续逐层展开，精确池评分在本层的 flush 内完成。标准 token surprisal `−log₂ p(x_t | x_<t)` 来自最后一层的
-LM head，早期层提交缓存时还拿不到它。现有在线实现为及时提供该分数，会让每个输入块先跑完所有层。
-新设计使用本层已有的 K/V 和合并决策。标准 surprisal 可离线计算，作为对照。 [在线 surprisal 实现](litgpt/model.py#L365)
+### Exact KV copy pool for retrieval
 
-- **以 LogKV 拟执行的合并为准。** Beta 或共享顶层选定合并后，在提交前提名首次遇到 `mass=1 → mass>1` 的 token。
-  单独升层的 singleton 继续留在阶梯。对候选 `t`，分别计算其 post-RoPE K、V 到该次拟合并摘要的平方 L2 距离，
-  除以对应合并输入的质量加权平均平方范数，再把两项相加。这个分数衡量该 token 在这次 LogKV 合并中的表示失真。
-  选池时只用已到达的历史，各层、各 KV group 独立决策。query cue 关闭。 [Beta 失真计算](litgpt/beta_log_kv.py#L31) ·
-  [首次合并诊断](unused/niah_surprisal.py#L412)
-- **首版逐 token 准入。** 每层、每组固定 `P` 个槽，按 flush 让新候选与池内条目按分数竞争，同分按原位置决定。
-  入池 token 从拟合并的输入中移出，摘要的 K/V、mass 和位置统计用余下输入重算。淘汰项按原位置走延迟归档，
-  每个 token 只在第一次拟有损合并时参与提名。训练重算与反向复用前向记录的准入、淘汰和合并决定。
-  池内 K 沿用阶梯的 post-RoPE 坐标，实体 int8 逐 token 存储仍有量化误差。
-- **整段准入作为对照。** 逐 token 准入可直接保留刚要被合并的高失真条目。整段准入能一起保留相邻内容，
-  要求片段已经闭合且所有成员仍可逐 token 读取。已满足条件的片段可按其成员的平均失真排序，并按整段 token 数占用槽位。
-- **先用同一份零池 CPT 权重验证。** 单卡评测固定 K=12、近期窗口和常驻 KV 字节，精确池及其元数据计入预算，
-  按实际字节重算 B′。先对照零池与失真驱动的池。要单独判断评分价值，再固定候选集、池容量和更新规则，
-  用纯 surprisal 排序做对照。单卡确认收益后，再核对同一策略下 Ulysses 分片的缓存结果。 [常驻 KV 字节口径](docs/evaluation-metrics.md)
+From the first diagnostic and prototype, both private Beta merges and shared-top-tier merges can
+nominate a token when its singleton first becomes part of a summary. Nominees from both sites
+compete for the same copy slots in their layer and KV group. Moving a singleton into a free tier
+slot preserves it and creates no candidate. The ladder still owns the token's mass and position
+statistics. Attention reads the ordinary summary and the copy in the same softmax, giving the selected token
+extra weight. Eviction simply frees the copy's slot. “Exact” describes an unmerged entry at the cache's
+storage precision. The intended benefit is retrieval of names, identifiers and their associated values.
+Every copied position still counts toward archived history. In copy mode the ladder must therefore be
+sized for `max_seq_length - recent_size`. Under `direct_int8`, choose a ladder width `B′` that pays for
+the copies and their metadata within the zero-pool byte budget. The prototype can reuse Alpha's grouped
+storage for positions and validity. Its token-level admission requires no minimum span length per group.
+[Alpha quota checks](litgpt/log_kv_cache.py#L981) · [Ladder capacity](litgpt/log_kv_cache.py#L1010)
+
+A query cue or an offline surprisal score could also rank tokens for a baseline. Neither measures what
+LogKV's chosen merge discards. Online token surprisal also needs final-layer logits, which are unavailable
+when an early layer commits its cache during whole-prompt prefill. Merge distortion is available at that
+commit, so each layer and KV group can select its own positions. The proposed score adds the squared
+residuals of the token's post-RoPE K and V from the mass-weighted means of all children in its new summary.
+Normalize each residual by the corresponding mass-weighted mean squared norm across the scoring input.
+For Beta, use the whole four-entry input or two-entry tail. For the shared tier, use the two resident
+entries selected for merging. The fused tier must capture the singleton before either slot is overwritten.
+[Beta cut selection](litgpt/beta_log_kv.py#L31) · [Fused tier merge](litgpt/log_kv_updates_triton.py#L675) · [Online surprisal](litgpt/model.py#L365)
+
+When two unit-mass entries merge into one, each has the same distortion. Compute the pair's K and V
+contributions once and assign the same score to both. At 256 and 1,024 slots per layer and KV group,
+compare three policies on the same trace. Per-token ranking admits both members as candidates and
+breaks ties with a fixed seed. The one-per-pair policy nominates one seeded member before ranking,
+so another pair can compete for the freed slot. Other eligible singletons compete as usual. The
+random control samples uniformly from all eligible tokens before any pair filtering. Report the
+number of target tokens tied at each score cutoff and how many were kept. Multiple pairs can share
+a cutoff score. Track whether partners belong to the same value occurrence and whether the complete
+value survives in the cell. Routing neighbours can be far apart in the prompt.
+
+The 32K screen ranks candidates from both sites on prompts that dense answers correctly and zero-pool
+LogKV misses. With a 33,792-position window, K=12 and `B′=740`, the cache allocates three levels. Level 0
+applies Beta. Level 1 forwards overflow to the shared tier, which has 8,880 slots per group and merges
+only once full. Routing skew determines whether it fills on a given prompt. Record the configured
+`max_seq_length`, `L_alloc` and `B′` alongside the actual prompt length. Report candidate counts,
+target first losses and retained targets separately by merge site. If no tier merge occurs, the 32K
+screen gives evidence about Beta alone. Pair the first 32K checkpoint run with a small synthetic
+case that fills the tier and forces a singleton merge. Later, a trace at the intended deployment
+length measures how often that path matters on real prompts.
+[Allocation](litgpt/log_kv_cache.py#L1008) · [Private-level overflow](litgpt/log_kv_shared.py#L106) · [Shared-tier insertion](litgpt/log_kv_shared.py#L17)
+
+For each missed prompt, first record whether any target value token was merged. The proposed bar is
+roughly one-third coverage of merged value tokens and at least three times the matched random
+expectation in recurring layer/group cells on at least two independent misses. Report raw counts.
+A screen yielding fewer than two misses is inconclusive. The end-to-end decision counts answers
+recovered and answers lost on the same prompts at equal resident KV bytes, including the shared tier
+and copy metadata. Retrieval gains have yet to be measured.
+[Paired screening loop](unused/niah_surprisal.py#L732) · [Resident KV bytes](docs/evaluation-metrics.md)
+
+#### Training and evaluation
+
+Set `log_kv_copy_pool_tokens` to the number of slots per layer and KV group. Set
+`log_kv_copy_pool_policy` to `per_token` (default), `one_per_pair`, or `random`.
+`log_kv_copy_pool_seed` controls tie-breaking, pair selection, and random retention.
+The same causal admission logic runs in training and evaluation. Candidates are gathered during each
+flush from private Beta and the shared tier. Each group compares them with its current pool and
+overwrites the slots it evicts. The summaries retain their original mass. Training uses a simulated
+group-32 cache. Evaluation uses the `direct_int8` cache and defaults to whole-prompt prefill when
+copy admission is enabled. The 2K attention and cache commits occur inside each layer.
+[Admission and selection](litgpt/log_kv_copy_pool.py) · [Evaluation prefill](eval.py#L1732)
+
+Pass the zero-pool width as `log_kv_B_prime`. The allocator finds the largest width within the same
+resident byte ceiling for the chosen storage mode, including shared-tier rows, positions, scores,
+validity and any group offsets. At the 33,792-position K=12 evaluation reference with eight KV
+groups, 256 and 1,024 slots per group give widths of 733 and 712 from a zero-pool width of 740.
+[Budget calculation](litgpt/log_kv_int8.py#L7)
+
+Forward records the changed pool slots and their stored payloads alongside the existing merge
+decisions. Activation checkpoint recompute and backward restore those writes. Copies are detached
+historical KV. The evaluation experiment compares answer recovery against losses on the same
+checkpoint and prompts. The diagnostic accepts `--copy-seed` to match the evaluation priorities.
+Use `LOGKV_EVAL_PREFILL_CHUNK=0` for the paired zero-pool and copy-pool evaluation at longer contexts
+to align their prefill layout.
+[Replay path](litgpt/log_kv_cache.py#L5732) · [Replay and causal-attention tests](tests/test_log_kv_copy_pool.py)
+
+```bash
+GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_copy_pool_smoke.yaml
+GPUS_PER_NODE=1 EVAL_CHECKPOINT_DIR="$CPT_CHECKPOINT" bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_copy_pool_32k.yaml
+```
 
 ### 重放与训练计时
 

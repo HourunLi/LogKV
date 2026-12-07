@@ -21,7 +21,7 @@ def _pack(
     CKB, CKG, CKT, CKD,
     CVB, CVG, CVT, CVD,
     COS0: tl.constexpr, COS1: tl.constexpr, SIN0: tl.constexpr, SIN1: tl.constexpr,
-    ROPE_FP32: tl.constexpr, POST_MEAN: tl.constexpr,
+    ROPE_FP32: tl.constexpr, POST_MEAN: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
     BT: tl.constexpr, BD: tl.constexpr,
 ):
     # Promote before multiplication: large batch/sequence strides can exceed int32.
@@ -63,7 +63,7 @@ def _pack(
     raw = tl.load(kp + d[None, :], kmask, 0).to(tl.float32)
     if INT8:
         raw = (raw * tl.load(ks + d[None, :] // 32, kmask, 0).to(tl.float32)).to(CK.dtype.element_ty).to(tl.float32)
-    if DR > 0:
+    if DR > 0 and not (POST_MEAN and EXACT_POST_ROPE):
         rotate = (in_prefix & valid)[:, None] & (d < DR)[None, :]
         if POST_MEAN:
             # Ladder keys are already rotated; only exact rows need another load.
@@ -148,6 +148,7 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             SIN0=cache.sin_cache.stride(0), SIN1=cache.sin_cache.stride(1),
             ROPE_FP32=cache.cos_cache.dtype == torch.float32 or k.dtype == torch.float32,
             POST_MEAN=cache.semantic_anchor_mode == "post_rope_mean",
+            EXACT_POST_ROPE=bool(cache.copy_pool_tokens),
             BT=16, BD=triton.next_power_of_2(dim),
             num_warps=4, enable_fp_fusion=False,
         )

@@ -611,9 +611,11 @@ def _store_group32(C, S, row, d, value, D: tl.constexpr):
 
 
 @triton.jit
-def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
+def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, DISTORTION, COPIES,
+                 K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
-                 BD: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr):
+                 BD: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr, TRACE: tl.constexpr,
+                 CAPTURE: tl.constexpr):
     program = tl.program_id(0)
     lane = tl.load(GROUP + program).to(tl.int64)
     BASE = lane * K * L * B
@@ -678,6 +680,15 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
             wz = tl.sum(tl.where(slot == dest, w, 0.0), 0)
             total = wa + wz
             alpha = tl.div_rn(wa, tl.maximum(total, 1.e-8))
+            if CAPTURE:
+                pick_a = (wa == 1.0) & (total > 1.0)
+                pick_z = (wz == 1.0) & (total > 1.0)
+                pa = tl.load(F[3] + a)
+                pz = tl.load(F[3] + z)
+                tl.store(COPIES[0] + 2 * step, pa, pick_a)
+                tl.store(COPIES[0] + 2 * step + 1, pz, pick_z)
+                tl.store(COPIES[1] + 2 * step, pz, pick_a & pick_z)
+                tl.store(COPIES[1] + 2 * step + 1, pa, pick_a & pick_z)
             for f in tl.static_range(2):
                 dim = DK if f == 0 else DV
                 x = tl.load(F[f] + a * dim + d, d < dim, 0).to(tl.float32)
@@ -685,6 +696,16 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                 if INT8:
                     x *= tl.load(SCALES[f] + a * (dim // 32) + d // 32).to(tl.float32)
                     y *= tl.load(SCALES[f] + z * (dim // 32) + d // 32).to(tl.float32)
+                if TRACE or CAPTURE:
+                    if (wa == 1.0) | (wz == 1.0):
+                        energy = tl.sum(wa * x * x + wz * y * y, 0) / total
+                        delta = x - y
+                        residual = tl.sum(delta * delta, 0) / tl.maximum(energy, 1.e-12)
+                        tl.store(DISTORTION + 4 * step + f, residual * (1.0 - alpha) * (1.0 - alpha))
+                        tl.store(DISTORTION + 4 * step + 2 + f, residual * alpha * alpha)
+                if CAPTURE:
+                    tl.store(COPIES[f + 2] + (2 * step) * dim + d, x, pick_a & (d < dim))
+                    tl.store(COPIES[f + 2] + (2 * step + 1) * dim + d, y, pick_z & (d < dim))
                 combined = alpha*x + (1.-alpha)*y
                 if INT8:
                     _store_group32(F[f], SCALES[f], a, d, combined, BD)
@@ -719,7 +740,7 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
     tl.store(TAG + slot, tag, slot < CAP)
 
 
-def shared_tier_batch(cache, jobs):
+def shared_tier_batch(cache, jobs, *, trace_distortion=False):
     """One program per (batch, KV group); stable order preserves the serial insertion plan."""
     from litgpt.log_kv_cache import _upload
     fields = cache._semantic_flat_level_fields()
@@ -731,6 +752,16 @@ def shared_tier_batch(cache, jobs):
     if any(x.shape != (n, 2) or x.dtype != torch.int32 or x.device != device for x, n in zip(parts, sizes)):
         raise ValueError("recorded shared tier steps do not match the insertion layout")
     steps = torch.cat(parts) if replay else torch.empty((sum(sizes), 2), dtype=torch.int32, device=device)
+    capture = cache._copy_candidates is not None and not replay
+    distortion = steps
+    if trace_distortion or capture:
+        distortion = torch.full((len(steps), 2, 2), float("nan"), dtype=torch.float32, device=device)
+    copies = (steps,) * 4
+    if capture:
+        positions = torch.full((len(steps), 2), -1, dtype=torch.int64, device=device)
+        copies = (positions, positions.clone(),
+                  torch.empty((len(steps), 2, cache.k_dim), dtype=torch.float32, device=device),
+                  torch.empty((len(steps), 2, cache.v_dim), dtype=torch.float32, device=device))
     lanes = np.concatenate([np.repeat(np.asarray(lane), counts, axis=0) for lane, counts, _, _, _ in jobs])
     groups = lanes[:, 0] * cache.n_groups + lanes[:, 1]
     unique, counts = np.unique(groups, return_counts=True)
@@ -746,9 +777,11 @@ def shared_tier_batch(cache, jobs):
     with logkv_timed("route_shared_tier", enabled=not replay):
         _shared_tier[(len(unique),)](
             tuple(fields[i] for i in _FIELDS), payload, scales, dirty if dirty is not None else fields[2],
-            cache.tier_cluster, steps, group, offsets, order, clusters, cache.K_max, cache.B, cache.L_alloc, cap,
+            cache.tier_cluster, steps, group, offsets, order, clusters, distortion, copies,
+            cache.K_max, cache.B, cache.L_alloc, cap,
             triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
             triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
+            trace_distortion, capture,
             num_warps=8, enable_fp_fusion=False,
         )
     diagnostics = logkv_cache_diagnostics(cache)
@@ -760,6 +793,19 @@ def shared_tier_batch(cache, jobs):
         with logkv_timed("route_update_record"):
             for dest, source in zip(parts, steps.split(sizes)):
                 dest.copy_(source)
+    if capture:
+        positions, partners, keys, values = copies
+        scores = distortion.sum(-1)
+        start = 0
+        for lanes, lengths, _, _, _ in jobs:
+            for (batch, group, _), n in zip(lanes, lengths):
+                section = slice(start, start + n)
+                cache._copy_candidates.setdefault((batch, group), []).append(
+                    (positions[section].flatten(), partners[section].flatten(), scores[section].flatten(),
+                     keys[section].flatten(0, 1), values[section].flatten(0, 1)))
+                start += n
+    if trace_distortion:
+        return distortion.split(sizes)
 
 
 @triton.jit

@@ -662,6 +662,9 @@ def main(
     log_kv_storage_bits: int = 0,
     log_kv_sink_tokens: int = 0,
     log_kv_shared_tier: bool = False,
+    log_kv_copy_pool_tokens: int = 0,
+    log_kv_copy_pool_policy: str = "per_token",
+    log_kv_copy_pool_seed: int = 0,
     log_kv_private_cap: int = 64,
     log_kv_group_budgets_path: str | None = None,
     # Gamma cues (on by default): exact-pool selection also values spans that repeat
@@ -799,6 +802,11 @@ def main(
     log_kv_storage_bits = int(_o("log_kv_storage_bits", log_kv_storage_bits))
     log_kv_sink_tokens = int(_o("log_kv_sink_tokens", log_kv_sink_tokens))
     log_kv_shared_tier = bool(_o("log_kv_shared_tier", log_kv_shared_tier))
+    log_kv_copy_pool_tokens = int(_o("log_kv_copy_pool_tokens", log_kv_copy_pool_tokens))
+    log_kv_copy_pool_policy = str(_o("log_kv_copy_pool_policy", log_kv_copy_pool_policy))
+    log_kv_copy_pool_seed = int(_o("log_kv_copy_pool_seed", log_kv_copy_pool_seed))
+    if log_kv_copy_pool_tokens and log_kv_dense_mode:
+        raise ValueError("copy pool training requires LogKV")
     log_kv_private_cap = int(_o("log_kv_private_cap", log_kv_private_cap))
     log_kv_group_budgets_path = _o("log_kv_group_budgets_path", log_kv_group_budgets_path)
     log_kv_gamma_cue_tokens = int(_o("log_kv_gamma_cue_tokens", log_kv_gamma_cue_tokens))
@@ -949,7 +957,7 @@ def main(
 
         if (log_kv_dense_mode or not log_kv_shared_tier or log_kv_alpha_exact_tokens
                 or log_kv_surprisal_precomputed or data_mix_yaml or context_length % ulysses_size):
-            raise ValueError("Ulysses requires divisible sequence shards, a single dataset, and zero-pool LogKV")
+            raise ValueError("Ulysses requires divisible sequence shards, a single dataset, and shared-tier LogKV with Alpha spans disabled")
         ulysses = Ulysses(ulysses_size, config_obj.n_query_groups)
     if use_fsdp and fsdp_low_memory:
         fabric.print("FSDP low-memory mode: FULL_SHARD; gradients synchronized/sharded every micro-batch.")
@@ -1140,6 +1148,9 @@ def main(
             log_kv_storage_bits=log_kv_storage_bits,
             log_kv_sink_tokens=log_kv_sink_tokens,
             log_kv_shared_tier=log_kv_shared_tier,
+            log_kv_copy_pool_tokens=log_kv_copy_pool_tokens,
+            log_kv_copy_pool_policy=log_kv_copy_pool_policy,
+            log_kv_copy_pool_seed=log_kv_copy_pool_seed,
             log_kv_private_cap=log_kv_private_cap,
             log_kv_group_budgets_path=log_kv_group_budgets_path,
             log_kv_gamma_surprisal=log_kv_gamma_surprisal,
@@ -1357,6 +1368,9 @@ def main(
             storage_bits=log_kv_storage_bits,
             sink_tokens=log_kv_sink_tokens,
             shared_tier=log_kv_shared_tier,
+            copy_pool_tokens=log_kv_copy_pool_tokens,
+            copy_pool_policy=log_kv_copy_pool_policy,
+            copy_pool_seed=log_kv_copy_pool_seed,
             private_cap=log_kv_private_cap,
             group_budgets_path=log_kv_group_budgets_path,
             gamma_cue_tokens=log_kv_gamma_cue_tokens,
@@ -1367,6 +1381,10 @@ def main(
             precomputed_surprisal_score=log_kv_gamma_surprisal,
         )
         effective_log_kv_train_block = max(2, min(int(log_kv_train_block), int(log_kv_recent_size)))
+        if log_kv_copy_pool_tokens:
+            cache = model.transformer.h[0].attn.kv_cache
+            fabric.print(f"LogKV copy pool: {log_kv_copy_pool_tokens} slots/group, policy={log_kv_copy_pool_policy}, "
+                         f"seed={log_kv_copy_pool_seed}, effective B_prime={cache.B_prime}, levels={cache.L_alloc}")
         fabric.print(
             f"logKV training ENABLED: B={log_kv_B}, "
             f"recent_size={log_kv_recent_size}, "

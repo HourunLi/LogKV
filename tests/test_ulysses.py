@@ -139,7 +139,7 @@ def test_zero_pool_checkpoint_attention_reuse_matches_loss_and_gradients():
     assert before["attn_bwd_n"] == after["attn_bwd_n"] > 0
 
 
-def two_ranks(rank, rendezvous, reuse_attention_output):
+def two_ranks(rank, rendezvous, reuse_attention_output, copy_pool_tokens):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)
     try:
@@ -149,8 +149,13 @@ def two_ranks(rank, rendezvous, reuse_attention_output):
         distributed = deepcopy(reference)
         distributed.set_ulysses(context)
         models = (reference, distributed)
+        train_cache = dict(ZERO_POOL)
+        eval_cache = dict(EVAL_ZERO_POOL)
+        if copy_pool_tokens:
+            train_cache.update(B_prime=16, copy_pool_tokens=copy_pool_tokens)
+            eval_cache.update(B_prime=16, copy_pool_tokens=copy_pool_tokens, budget_mode="direct_int8")
         for model in models:
-            model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **ZERO_POOL)
+            model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **train_cache)
             apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
             enable_logkv_checkpoint_replay(model, Block, reuse_attention_output=reuse_attention_output and model is distributed)
         x = torch.randint(41, (1, 128))
@@ -176,7 +181,7 @@ def two_ranks(rank, rendezvous, reuse_attention_output):
         for model in models:
             torch.optim.SGD(model.parameters(), lr=0.02).step()
             model.eval()
-            model.set_log_kv_cache(1, prefill_block=8, second_order_scale=0., **EVAL_ZERO_POOL)
+            model.set_log_kv_cache(1, prefill_block=8, second_order_scale=0., **eval_cache)
         for a, b in zip(reference.parameters(), distributed.parameters()):
             torch.testing.assert_close(a, b, rtol=1e-5, atol=2e-7)
         with torch.no_grad():
@@ -189,6 +194,12 @@ def two_ranks(rank, rendezvous, reuse_attention_output):
                 for name in ("level_w", "level_p_lo", "level_p_hi", "level_k", "level_v"):
                     part = getattr(full.kv_cache, name)[:, 4 * rank:4 * (rank + 1)]
                     torch.testing.assert_close(getattr(sharded.kv_cache, name), part, rtol=1e-5, atol=2e-6)
+                if copy_pool_tokens:
+                    for name in ("alpha_pos", "alpha_valid"):
+                        part = getattr(full.kv_cache, name).view(1, 8, copy_pool_tokens)[:, 4 * rank:4 * (rank + 1)]
+                        torch.testing.assert_close(getattr(sharded.kv_cache, name).view_as(part), part)
+            if copy_pool_tokens:
+                assert full.kv_cache.alpha_valid.any() and sharded.kv_cache.alpha_valid.any()
 
             from eval import LogKVLM, _score_continuation_logits
 
@@ -215,7 +226,13 @@ def two_ranks(rank, rendezvous, reuse_attention_output):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
 @pytest.mark.parametrize("reuse_attention_output", [False, True], ids=["baseline", "reuse-output"])
 def test_two_rank_zero_pool_training_and_cached_eval(tmp_path, reuse_attention_output):
-    torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"), reuse_attention_output),
+    torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"), reuse_attention_output, 0),
+                                nprocs=2, join=True)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="requires Gloo")
+def test_two_rank_copy_pool_training_and_cached_eval(tmp_path):
+    torch.multiprocessing.spawn(two_ranks, args=(os.fspath(tmp_path / "rendezvous"), True, 2),
                                 nprocs=2, join=True)
 
 

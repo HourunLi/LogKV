@@ -3,6 +3,42 @@
 import torch
 
 
+def shared_tier_levels(archived, clusters, width):
+    private = 1
+    while private < 6 and clusters * width * (2**private - 1 + 2**(private - 1)) < archived:
+        private += 1
+    return private + 1
+
+
+def shared_ladder_bytes(archived, clusters, width, groups, simulated_bytes=0):
+    levels = shared_tier_levels(archived, clusters, width)
+    kv_bytes = 2 * 128 * simulated_bytes if simulated_bytes else 2 * (128 + 4 * 2)
+    # Simulated INT8 uses int64 positions/order and keeps the importance field.
+    row_bytes = kv_bytes + (41 if simulated_bytes else 25)
+    # Each cluster/level has an int16 count; each shared-tier row has an int16 tag.
+    return groups * clusters * (levels * (width * row_bytes + 2) + width * 2)
+
+
+def copy_pool_bytes(tokens, groups, batch_size, simulated_bytes=0):
+    if tokens == 0:
+        return 0
+    # Group-32 K/V, int64 position, validity, FP32 score, and int32 offsets.
+    kv_bytes = 2 * 128 * simulated_bytes if simulated_bytes else 2 * (128 + 4 * 2)
+    offsets = 0 if simulated_bytes else 4 * (groups + 1)
+    return batch_size * groups * tokens * (kv_bytes + 8 + 1 + 4) + offsets
+
+
+def copy_pool_ladder_width(archived, clusters, zero_pool_width, groups, batch_size, tokens, simulated_bytes=0):
+    baseline = batch_size * shared_ladder_bytes(archived, clusters, zero_pool_width, groups, simulated_bytes)
+    pool = copy_pool_bytes(tokens, groups, batch_size, simulated_bytes)
+    # Shrinking the width can add a level, so the byte cost is not monotone.
+    for width in range(zero_pool_width, 1, -1):
+        ladder = batch_size * shared_ladder_bytes(archived, clusters, width, groups, simulated_bytes)
+        if ladder + pool <= baseline:
+            return width
+    raise ValueError("copy pool does not fit the zero-pool ladder byte budget")
+
+
 def encode(values):
     rows = values.float().unflatten(-1, (-1, 32))
     scale = rows.abs().amax(-1) / 127
@@ -64,6 +100,15 @@ def exact_prefix(cache, width):
         positions[:, group, :n] = cache.alpha_pos[:, src]
         valid[:, group, :n] = cache.alpha_valid[:, src]
     return keys, values, positions, valid
+
+
+def read_exact_attention(cache, width):
+    from litgpt.log_kv_position import materialize_anchor_keys
+
+    raw, values, positions, valid = exact_prefix(cache, width)
+    keys = raw if cache.copy_pool_tokens else materialize_anchor_keys(
+        raw, positions[..., None], cache.cos_cache, cache.sin_cache, cache.rope_n_elem).squeeze(-2)
+    return keys.masked_fill(~valid[..., None], 0), values.masked_fill(~valid[..., None], 0), valid
 
 
 def read_ladder(cache, gather):

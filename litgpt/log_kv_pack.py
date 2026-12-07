@@ -12,8 +12,7 @@ import torch
 from torch.autograd.function import once_differentiable
 
 from litgpt.log_kv_cache import _fused_on
-from litgpt.log_kv_int8 import exact_prefix, read_ladder
-from litgpt.log_kv_position import materialize_anchor_keys
+from litgpt.log_kv_int8 import read_exact_attention, read_ladder
 from litgpt.log_kv_timing import logkv_cache_diagnostics
 
 
@@ -52,13 +51,11 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
             weights = cache.level_w.flatten(2).gather(2, indices)
             ka[:, :, :pooled, k.size(-1)] = weights.clamp_min(1).log().masked_fill(~valid, -10000).to(k.dtype)
         if exact:
-            raw, values, positions, valid_exact = exact_prefix(cache, exact)
-            keys = materialize_anchor_keys(raw, positions[..., None], cache.cos_cache,
-                                           cache.sin_cache, cache.rope_n_elem).squeeze(-2)
+            keys, values, valid_exact = read_exact_attention(cache, exact)
             ka[:, :, pooled:pooled + exact].zero_()
             va[:, :, pooled:pooled + exact].zero_()
-            ka[:, :, pooled:pooled + exact, :k.size(-1)] = keys.masked_fill(~valid_exact[..., None], 0)
-            va[:, :, pooled:pooled + exact, :v.size(-1)] = values.masked_fill(~valid_exact[..., None], 0)
+            ka[:, :, pooled:pooled + exact, :k.size(-1)] = keys
+            va[:, :, pooled:pooled + exact, :v.size(-1)] = values
             ka[:, :, pooled:pooled + exact, k.size(-1)] = (~valid_exact).to(k.dtype) * -10000
     pooled += exact
     # Write each source directly into the final allocation. No prefix cat or pad.

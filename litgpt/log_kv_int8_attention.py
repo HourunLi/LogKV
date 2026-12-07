@@ -16,7 +16,7 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, AK, AV, AKS, AVS, POS, VALID, OFF
                COS, SIN, RK, RV, OUT, LSE, N, A, R, T, QT, SCALE,
                Q0, Q1, Q2, Q3, K0, K1, K2, K3, V0, V1, V2, V3,
                G: tl.constexpr, H: tl.constexpr, D: tl.constexpr, DR: tl.constexpr,
-               ACAP: tl.constexpr, GROUP_POOL: tl.constexpr,
+               ACAP: tl.constexpr, GROUP_POOL: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
                RCAP: tl.constexpr, CS0: tl.constexpr, CS1: tl.constexpr, SS0: tl.constexpr, SS1: tl.constexpr,
                CAUSAL: tl.constexpr, SPLIT: tl.constexpr, SLICE: tl.constexpr, BQ: tl.constexpr, BK: tl.constexpr):
     qi = tl.program_id(0) * BQ + tl.arange(0, BQ)
@@ -58,16 +58,18 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, AK, AV, AKS, AVS, POS, VALID, OFF
         meta_row = meta_base + e
         exact = exact & tl.load(VALID + meta_row, exact, 0)
         if (i < N + A) & (i + BK > N):
-            pos = tl.load(POS + meta_row, exact, 0).to(tl.int64)
             raw = _read(AK, AKS, erow, d, exact, D).to(q.dtype).to(tl.float32)
-            other = tl.where(d < DR // 2, d + DR // 2, d - DR // 2)
-            rot = _read(AK, AKS, erow, other, exact, D).to(q.dtype).to(tl.float32)
-            cos = tl.load(COS + pos[:, None]*CS0 + d[None, :]*CS1, exact[:, None] & (d < DR)[None, :], 0)
-            sin = tl.load(SIN + pos[:, None]*SS0 + d[None, :]*SS1, exact[:, None] & (d < DR)[None, :], 0)
-            # Match the two separately rounded products in PyTorch RoPE.
-            rotated = ((raw*cos).to(rope_dtype).to(tl.float32)
-                       + (tl.where(d < DR // 2, -rot, rot)*sin).to(rope_dtype).to(tl.float32))
-            key += tl.where(d[None, :] < DR, rotated, raw)
+            if not EXACT_POST_ROPE:
+                pos = tl.load(POS + meta_row, exact, 0).to(tl.int64)
+                other = tl.where(d < DR // 2, d + DR // 2, d - DR // 2)
+                rot = _read(AK, AKS, erow, other, exact, D).to(q.dtype).to(tl.float32)
+                cos = tl.load(COS + pos[:, None]*CS0 + d[None, :]*CS1, exact[:, None] & (d < DR)[None, :], 0)
+                sin = tl.load(SIN + pos[:, None]*SS0 + d[None, :]*SS1, exact[:, None] & (d < DR)[None, :], 0)
+                # Match the two separately rounded products in PyTorch RoPE.
+                rotated = ((raw*cos).to(rope_dtype).to(tl.float32)
+                           + (tl.where(d < DR // 2, -rot, rot)*sin).to(rope_dtype).to(tl.float32))
+                raw = tl.where(d[None, :] < DR, rotated, raw)
+            key += raw
             value += _read(AV, AVS, erow, d, exact, D)
         r = e - A
         recent = (r >= 0) & (r < R) & (s < end)
@@ -119,7 +121,7 @@ def attention(cache, q, k, v, scale, causal):
         cache.cos_cache, cache.sin_cache,
         cache.recent_k, cache.recent_v, out, lse, n, a, r, t, qt, scale,
         *q.stride(), *k.stride(), *v.stride(), cache.n_groups, h, dim, cache.rope_n_elem,
-        cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets),
+        cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets), bool(cache.copy_pool_tokens),
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:

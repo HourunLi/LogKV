@@ -279,6 +279,9 @@ emit("LOG_KV_GAMMA_LEVEL0_REINSERT", str(bool(value_or("log_kv_gamma_level0_rein
 emit("LOG_KV_GAMMA_TOP_MERGE", value_or("log_kv_gamma_top_merge", "lightest"))
 emit("LOG_KV_GAMMA_LEVEL_SLACK", int(value_or("log_kv_gamma_level_slack", 2)))
 emit("LOG_KV_SHARED_TIER", str(bool(value_or("log_kv_shared_tier", False))).lower())
+emit("LOG_KV_COPY_POOL_TOKENS", int(value_or("log_kv_copy_pool_tokens", 0)))
+emit("LOG_KV_COPY_POOL_POLICY", str(value_or("log_kv_copy_pool_policy", "per_token")))
+emit("LOG_KV_COPY_POOL_SEED", int(value_or("log_kv_copy_pool_seed", 0)))
 emit("LOG_KV_PRIVATE_CAP", value_or("log_kv_private_cap", 64))
 emit("LOG_KV_GROUP_BUDGETS_PATH", cfg.get("log_kv_group_budgets_path") or "")
 emit("LOG_KV_SINK_TOKENS", int(value_or("log_kv_sink_tokens", 0)))
@@ -495,6 +498,9 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_gamma_top_merge "${LOG_KV_GAMMA_TOP_MERGE}"
         --log_kv_gamma_level_slack "${LOG_KV_GAMMA_LEVEL_SLACK}"
         --log_kv_shared_tier "${LOG_KV_SHARED_TIER}"
+        --log_kv_copy_pool_tokens "${LOG_KV_COPY_POOL_TOKENS}"
+        --log_kv_copy_pool_policy "${LOG_KV_COPY_POOL_POLICY}"
+        --log_kv_copy_pool_seed "${LOG_KV_COPY_POOL_SEED}"
         --log_kv_private_cap "${LOG_KV_PRIVATE_CAP}"
         --log_kv_sink_tokens "${LOG_KV_SINK_TOKENS}"
         --log_kv_storage_bits "${LOG_KV_STORAGE_BITS}"

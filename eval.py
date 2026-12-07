@@ -1255,6 +1255,9 @@ class LogKVLM(LM):
         log_kv_storage_bits: int = 0,
         log_kv_sink_tokens: int = 0,
         log_kv_shared_tier: bool = False,
+        log_kv_copy_pool_tokens: int = 0,
+        log_kv_copy_pool_policy: str = "per_token",
+        log_kv_copy_pool_seed: int = 0,
         log_kv_private_cap: int = 64,
         log_kv_group_budgets_path: str | None = None,
         log_kv_gamma_cue_tokens: int = 0,
@@ -1323,6 +1326,11 @@ class LogKVLM(LM):
         self.log_kv_storage_bits = int(log_kv_storage_bits)
         self.log_kv_sink_tokens = int(log_kv_sink_tokens)
         self.log_kv_shared_tier = bool(log_kv_shared_tier)
+        self.log_kv_copy_pool_tokens = log_kv_copy_pool_tokens
+        self.log_kv_copy_pool_policy = log_kv_copy_pool_policy
+        self.log_kv_copy_pool_seed = log_kv_copy_pool_seed
+        if log_kv_copy_pool_tokens and (log_kv_dense_mode or swa_window_size is not None):
+            raise ValueError("copy pool evaluation requires LogKV")
         self.log_kv_private_cap = int(log_kv_private_cap)
         self.log_kv_group_budgets_path = log_kv_group_budgets_path
         self.log_kv_gamma_cue_tokens = int(log_kv_gamma_cue_tokens)
@@ -1394,7 +1402,7 @@ class LogKVLM(LM):
             from litgpt.ulysses import Ulysses
 
             if log_kv_dense_mode or swa_window_size is not None or not log_kv_shared_tier or log_kv_alpha_exact_tokens:
-                raise ValueError("Ulysses evaluation requires the zero-pool shared-tier cache")
+                raise ValueError("Ulysses evaluation requires the shared-tier cache with Alpha spans disabled")
             backend = "nccl" if torch.device(device).type == "cuda" else "gloo"
             self.ulysses = Ulysses(ulysses_size, self.config.n_query_groups, backend=backend)
             self.model.set_ulysses(self.ulysses)
@@ -1517,6 +1525,9 @@ class LogKVLM(LM):
             storage_bits=self.log_kv_storage_bits,
             sink_tokens=self.log_kv_sink_tokens,
             shared_tier=self.log_kv_shared_tier,
+            copy_pool_tokens=self.log_kv_copy_pool_tokens,
+            copy_pool_policy=self.log_kv_copy_pool_policy,
+            copy_pool_seed=self.log_kv_copy_pool_seed,
             private_cap=self.log_kv_private_cap,
             group_budgets_path=self.log_kv_group_budgets_path,
             gamma_cue_tokens=self.log_kv_gamma_cue_tokens,
@@ -1600,12 +1611,16 @@ class LogKVLM(LM):
             if real:
                 self.cache_budget["ladder_and_pool_bytes_per_layer"] = [
                     shards * sum(x.numel() * x.element_size() for name, x in b.attn.kv_cache.named_buffers()
-                        if name.startswith(("level_", "alpha_")) or name in ("pad_mask", "tier_cluster", "pool_offsets"))
+                        if name.startswith(("level_", "alpha_"))
+                        or name in ("pad_mask", "tier_cluster", "pool_offsets", "copy_pool_scores"))
                     for b in self.model.transformer.h]
             if hasattr(first, "group_metadata_reserve_bytes"):
                 reserve = first.group_metadata_reserve_bytes
                 self.cache_budget.update(classic_reference_bytes_per_layer=shards * (first.alpha_budget_bytes[0] - reserve),
                                          group_metadata_reserve_bytes_per_layer=shards * reserve)
+        if getattr(first, "copy_pool_tokens", 0):
+            self.cache_budget.update(copy_pool_tokens_per_group=first.copy_pool_tokens,
+                                     copy_pool_policy=first.copy_pool_policy, copy_pool_seed=first.copy_pool_seed)
         if getattr(first, "alpha_exact_tokens", 0):
             self.cache_budget.update(alpha_exact_tokens=first.alpha_exact_tokens, effective_B=first.B,
                                      alpha_span_max_tokens=first.alpha_span_max_tokens,
@@ -1720,7 +1735,8 @@ class LogKVLM(LM):
         and the activations stay bounded. Dense 256K uses bounded chunks with fused lower-right causal attention."""
         if getattr(self, "log_kv_dense_mode", False):
             return 2048 if getattr(self, "_dense_256k_eval", False) else 0
-        return int(os.environ.get("LOGKV_EVAL_PREFILL_CHUNK", "32768"))
+        default = "0" if getattr(self, "log_kv_copy_pool_tokens", 0) else "32768"
+        return int(os.environ.get("LOGKV_EVAL_PREFILL_CHUNK", default))
 
     def _forward(self, tokens, start, lm_head_start):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks
@@ -2329,6 +2345,9 @@ def main(
     log_kv_storage_bits: int = 0,
     log_kv_sink_tokens: int = 0,
     log_kv_shared_tier: bool = False,
+    log_kv_copy_pool_tokens: int = 0,
+    log_kv_copy_pool_policy: str = "per_token",
+    log_kv_copy_pool_seed: int = 0,
     log_kv_private_cap: int = 64,
     log_kv_group_budgets_path: str | None = None,
     # Gamma cues (on by default): exact-pool selection also values spans that repeat
@@ -2454,6 +2473,9 @@ def main(
     log_kv_storage_bits = int(_o("log_kv_storage_bits", log_kv_storage_bits))
     log_kv_sink_tokens = int(_o("log_kv_sink_tokens", log_kv_sink_tokens))
     log_kv_shared_tier = bool(_o("log_kv_shared_tier", log_kv_shared_tier))
+    log_kv_copy_pool_tokens = int(_o("log_kv_copy_pool_tokens", log_kv_copy_pool_tokens))
+    log_kv_copy_pool_policy = str(_o("log_kv_copy_pool_policy", log_kv_copy_pool_policy))
+    log_kv_copy_pool_seed = int(_o("log_kv_copy_pool_seed", log_kv_copy_pool_seed))
     log_kv_private_cap = int(_o("log_kv_private_cap", log_kv_private_cap))
     log_kv_group_budgets_path = _o("log_kv_group_budgets_path", log_kv_group_budgets_path)
     log_kv_gamma_cue_tokens = int(_o("log_kv_gamma_cue_tokens", log_kv_gamma_cue_tokens))
@@ -2671,6 +2693,9 @@ def main(
             log_kv_storage_bits=log_kv_storage_bits,
             log_kv_sink_tokens=log_kv_sink_tokens,
             log_kv_shared_tier=log_kv_shared_tier,
+            log_kv_copy_pool_tokens=log_kv_copy_pool_tokens,
+            log_kv_copy_pool_policy=log_kv_copy_pool_policy,
+            log_kv_copy_pool_seed=log_kv_copy_pool_seed,
             log_kv_private_cap=log_kv_private_cap,
             log_kv_group_budgets_path=log_kv_group_budgets_path,
             log_kv_gamma_cue_tokens=log_kv_gamma_cue_tokens,
@@ -2856,6 +2881,9 @@ def main(
                     "log_kv_storage_bits": log_kv_storage_bits,
                     "log_kv_sink_tokens": log_kv_sink_tokens,
                     "log_kv_shared_tier": log_kv_shared_tier,
+                    "log_kv_copy_pool_tokens": log_kv_copy_pool_tokens,
+                    "log_kv_copy_pool_policy": log_kv_copy_pool_policy,
+                    "log_kv_copy_pool_seed": log_kv_copy_pool_seed,
                     "log_kv_private_cap": log_kv_private_cap,
                     "log_kv_group_budgets_path": log_kv_group_budgets_path,
                     "log_kv_gamma_cue_tokens": log_kv_gamma_cue_tokens,

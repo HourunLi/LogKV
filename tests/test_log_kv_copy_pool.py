@@ -1,0 +1,210 @@
+from copy import deepcopy
+from unittest.mock import patch
+
+import pytest
+import torch
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
+
+from litgpt.config import Config
+from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
+from litgpt.log_kv_cache import log_kv_chunk_attention
+from litgpt.log_kv_copy_pool import commit_candidates
+from litgpt.log_kv_int8 import copy_pool_ladder_width, read_exact_attention
+from litgpt.log_kv_pack import pack_mid_kv
+from litgpt.log_kv_shared import _tier
+from litgpt.model import Block, GPT
+from test_beta_log_kv import entry_block
+
+
+def make_model(device, slots):
+    config = Config(block_size=96, n_layer=1, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32)
+    model = GPT(config).to(device).eval()
+    model.set_log_kv_cache(
+        1, device=device, B=128, B_prime=16, recent_size=8, prefill_block=8, second_order_scale=0.,
+        semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+        semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
+        gamma_level_slack=0, budget_mode="direct_int8", storage_bits=8, shared_tier=True, semantic_replay_updates=True,
+        copy_pool_tokens=slots,
+    )
+    return model
+
+
+def allocated_bytes(cache):
+    storages = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes()
+                for name, x in cache.named_buffers() if name not in ("cos_cache", "sin_cache")}
+    return sum(storages.values())
+
+
+def test_copy_pool_uses_the_zero_pool_persistent_byte_budget():
+    caches = [make_model("cpu", slots).transformer.h[0].attn.kv_cache for slots in (0, 2)]
+    baseline, copy = caches
+    assert copy.B_prime < baseline.B_prime
+    assert allocated_bytes(copy) <= allocated_bytes(baseline)
+    assert copy.pool_offsets.tolist() == [0, 2, 4]
+    # A narrower width can add a level. The Ulysses 32K geometry uses three.
+    assert copy_pool_ladder_width(33792 - 2048, 12, 740, 8, 1, 256) == 733
+    assert copy_pool_ladder_width(33792 - 2048, 12, 740, 8, 1, 1024) == 712
+    with pytest.raises(ValueError, match="does not fit"):
+        make_model("cpu", 1024)
+
+
+def test_copy_pool_matches_the_simulated_training_byte_budget():
+    caches = []
+    for slots in (0, 2):
+        model = GPT(Config(block_size=96, n_layer=1, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32))
+        model.enable_log_kv_training(
+            1, dtype=torch.bfloat16, B=128, B_prime=16, recent_size=8, train_block=8, second_order_scale=0.,
+            semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+            semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
+            gamma_level_slack=0, budget_mode="direct", storage_bits=8, shared_tier=True,
+            copy_pool_tokens=slots, allocate_second_order=False, semantic_replay_updates=True,
+        )
+        caches.append(model.transformer.h[0].attn.kv_cache)
+    baseline, copy = caches
+    assert copy.alpha_k_raw.dtype == torch.bfloat16
+    assert allocated_bytes(copy) <= allocated_bytes(baseline)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+@torch.no_grad()
+def test_copy_pool_is_read_once_and_keeps_summary_mass(device):
+    cache = make_model(device, 2).transformer.h[0].attn.kv_cache
+    cache._count_tokens(8)
+    cache.level_w[:, :, 0, -1, 0] = 2
+    cache.level_v[:, :, 0, -1, 0] = 2
+    cache.level_v_scale[:, :, 0, -1, 0] = 1
+    k = torch.zeros((1, 128), device=device)
+    k[0, 0] = 1
+    v = torch.full_like(k, 8)
+    slot, pos = (torch.tensor([i], device=device) for i in (1, 5))
+    score = torch.tensor([0.75], device=device)
+    with pytest.raises(ValueError, match="committed positions"):
+        cache.write_copy_pool(0, slot, pos + 3, k, v, score)
+    cache.write_copy_pool(0, slot, pos, k, v, score)
+    keys, values, valid = read_exact_attention(cache, 2)
+    assert valid.tolist() == [[[False, True], [False, False]]]
+    torch.testing.assert_close(keys[0, 0, 1], k[0], atol=0.004, rtol=0)
+    assert cache.copy_pool_scores[0, 1] == 0.75
+    assert cache.total_tokens_covered == 8
+    assert cache.level_w.sum() == 4
+
+    current = torch.zeros((1, 2, 1, 128), device=device)
+    plan = cache._semantic_attention_plan()
+    packed = pack_mid_kv(cache, plan, current, current, 136, backend="torch")
+    pooled = plan[0].size(-1)
+    torch.testing.assert_close(packed[0][..., pooled:pooled + 2, :128], keys)
+    assert packed[0][0, 0, pooled + 1, 128] == 0
+    assert packed[0][0, 1, pooled + 1, 128] == -10000
+    q = current.clone()
+    q[..., 0] = 1
+    cache.semantic_pack_backend = "torch"
+    result = log_kv_chunk_attention(cache, q, current, current, 1., second_order_scale=0.)
+    weight = keys[0, 0, 1, 0].exp()
+    torch.testing.assert_close(result[0, 0, 0], (4 + weight * values[0, 0, 1]) / (3 + weight))
+    torch.testing.assert_close(result[0, 1, 0], torch.full_like(v[0], 4 / 3))
+    if device == "cuda":
+        pytest.importorskip("triton")
+        fast = pack_mid_kv(cache, plan, current, current, 136, backend="triton")
+        for actual, expected in zip(fast, packed):
+            torch.testing.assert_close(actual, expected)
+        cache.semantic_pack_backend = "triton"
+        fused = log_kv_chunk_attention(cache, q, current, current, 1., second_order_scale=0.)
+        torch.testing.assert_close(fused, result, rtol=0.008, atol=1e-4)
+
+    cache._mid_decode_state = object()
+    cache.write_copy_pool(0, slot, pos + 1, -k, -v, score)
+    assert cache._mid_decode_state is None
+    assert cache.alpha_pos[0, 1] == 6
+    cache.reset_parameters()
+    assert cache.alpha_count == 0
+    assert not cache.alpha_valid.any()
+    assert cache.copy_pool_scores.isneginf().all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+def test_live_shared_tier_admits_singletons_before_repeated_overwrite(device):
+    cache = make_model(device, 2).transformer.h[0].attn.kv_cache
+    cap = cache.K_max * cache.B
+    lane = (0, 0, 0)
+    block = list(entry_block([0., 100.] + [0.] * cap, [1.] * (cap + 2), device=device))
+    block[0], block[1] = (x.repeat(1, 16) for x in block[:2])
+    cache._copy_candidates = {}
+    if device == "cuda":
+        from litgpt.log_kv_updates_triton import shared_tier_batch
+
+        steps = torch.empty((cap + 2, 2), dtype=torch.int32, device=device)
+        shared_tier_batch(cache, [([lane], [cap + 2], block, steps, False)])
+        assert steps[cap:, 0].min() >= 0
+    else:
+        _tier(cache, lane, block, [], None)
+    commit_candidates(cache)
+    cache._copy_candidates = None
+    assert sorted(cache.alpha_pos[cache.alpha_valid].tolist()) == [0, 1]
+    _, values, valid = read_exact_attention(cache, 2)
+    assert valid.tolist() == [[[True, True], [False, False]]]
+    torch.testing.assert_close(values[0, 0, :, 0].sort().values, torch.tensor([0., 100.], device=device),
+                               rtol=0.009, atol=0)
+    assert cache.level_w.sum() == cap + 2
+
+
+@pytest.mark.parametrize("policy,kept", [("per_token", 2), ("one_per_pair", 1), ("random", 2)])
+def test_pool_policies_on_a_tied_pair(policy, kept):
+    cache = make_model("cpu", 2).transformer.h[0].attn.kv_cache
+    cache.copy_pool_policy = policy
+    positions = torch.tensor([10, 11])
+    kv = torch.ones((2, 128))
+    cache._copy_candidates = {(0, 0): [(positions, positions.flip(0), torch.ones(2), kv, kv)]}
+    commit_candidates(cache)
+    assert int(cache.alpha_valid.sum()) == kept
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+def test_layer_major_training_replays_copy_writes_without_reelection(device):
+    torch.manual_seed(2)
+    config = Config(block_size=96, n_layer=2, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32)
+    base = GPT(config).to(device)
+    models = [deepcopy(base), deepcopy(base)]
+    tokens = torch.randint(32, (1, 80), device=device)
+    results = []
+    for checkpointed, model in enumerate(models):
+        model.enable_log_kv_training(
+            1, device=device, B=128, B_prime=16, recent_size=8, train_block=8, second_order_scale=0.,
+            semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+            semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
+            gamma_level_slack=0, budget_mode="direct", storage_bits=8, shared_tier=True,
+            copy_pool_tokens=2, allocate_second_order=False, semantic_replay_updates=True,
+        )
+        caches = [block.attn.kv_cache for block in model.transformer.h]
+        if checkpointed:
+            apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
+            enable_logkv_checkpoint_replay(model, Block, reuse_attention_output=True)
+        logits = model(tokens)
+        assert all(cache.alpha_valid.any() for cache in caches)
+        positions = [cache.alpha_pos.clone() for cache in caches]
+        with patch("litgpt.log_kv_copy_pool.commit_candidates", side_effect=AssertionError("reranked copies")):
+            logits.float().square().mean().backward()
+        for cache, expected in zip(caches, positions):
+            torch.testing.assert_close(cache.alpha_pos, expected, atol=0, rtol=0)
+        results.append((logits.detach(), [p.grad for p in model.parameters()]))
+    torch.testing.assert_close(results[0][0], results[1][0])
+    for first, second in zip(results[0][1], results[1][1]):
+        assert first is not None and second is not None
+        torch.testing.assert_close(first, second, atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_layer_major_prefill_admits_at_beta_and_keeps_future_tokens_causal():
+    torch.manual_seed(3)
+    model = make_model("cpu", 2)
+    tokens = torch.randint(32, (1, 72))
+    scores = model(tokens, input_pos=torch.arange(72))
+    cache = model.transformer.h[0].attn.kv_cache
+    assert cache.alpha_valid.any()
+    assert (cache.alpha_pos[cache.alpha_valid] < 72 - cache.recent_size).all()
+    model.reset_log_kv_cache()
+    tokens[:, 49:] = (tokens[:, 49:] + 1) % 32
+    changed = model(tokens, input_pos=torch.arange(72))
+    torch.testing.assert_close(scores[:, :49], changed[:, :49], atol=1e-6, rtol=1e-6)

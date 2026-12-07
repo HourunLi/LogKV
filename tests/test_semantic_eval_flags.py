@@ -37,6 +37,19 @@ def _eval_arguments(config, script):
     return result.stdout.splitlines()
 
 
+@pytest.mark.parametrize("script", ["majob.sh", "eval.sh"])
+def test_copy_pool_settings_reach_evaluation(script, tmp_path):
+    config = tmp_path / "copy_pool.yaml"
+    config.write_text("save_path: /tmp/checkpoint\nlog_kv_semantic_clusters: true\n"
+                      "log_kv_alpha_exact_tokens: 0\nlog_kv_shared_tier: true\n"
+                      "log_kv_budget_mode: direct_int8\nlog_kv_B_prime: 740\n"
+                      "log_kv_copy_pool_tokens: 1024\nlog_kv_copy_pool_policy: one_per_pair\n"
+                      "log_kv_copy_pool_seed: 17\n")
+    args = _eval_arguments(config, script)
+    for key, value in (("tokens", "1024"), ("policy", "one_per_pair"), ("seed", "17")):
+        assert args[args.index(f"--log_kv_copy_pool_{key}") + 1] == value
+
+
 def test_detector_path_options_and_fixed_quota_reach_eval_as_single_arguments(tmp_path):
     config = tmp_path / "detector.yaml"
     config.write_text("save_path: /tmp/checkpoint\nlog_kv_semantic_clusters: true\n"

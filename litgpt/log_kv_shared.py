@@ -35,7 +35,7 @@ def _tier_plan(tags, weights, ages, cluster, new_weights, new_ages):
     return steps
 
 
-def _tier(cache, lane, rows, plans, replay):
+def _tier(cache, lane, rows, plans, replay, *, observe_merge=None):
     b, g, c = lane
     fields = cache._semantic_flat_level_fields()
     device = rows[0].device
@@ -72,6 +72,12 @@ def _tier(cache, lane, rows, plans, replay):
             left, slot = steps[i]
             a, z = physical(left), physical(slot)
             pair = ladder_rows(cache, fields, [a, z])
+            if observe_merge is not None:
+                observe_merge(int(cache.tier_cluster[b, g, left]), pair)
+            if cache._copy_candidates is not None:
+                from litgpt.log_kv_copy_pool import collect_tier_pair
+
+                collect_tier_pair(cache, b, g, pair)
             merged = cache._semantic_merge_block_pairs(pair)
             store_rows(cache, fields, torch.tensor([a], device=device), merged)
             store_rows(cache, fields, torch.tensor([z], device=device), _take(rows, slice(i, i+1)))
@@ -184,6 +190,10 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
                 stage, cuts = fused.shared_beta(compact, cuts, limit, stats, layout=layout)
         if row_counts is not None:
             row_counts["computed_rows"] += stage[0].size(0)
+        if cache._copy_candidates is not None:
+            from litgpt.log_kv_copy_pool import collect_beta
+
+            collect_beta(cache, compact, stage, layout, cuts, [lanes[i] for i in active], lengths)
         if replay is None:
             decisions.append(cuts)
         lengths = lengths // 2

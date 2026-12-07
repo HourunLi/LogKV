@@ -744,6 +744,9 @@ class LogStructuredKVCache(nn.Module):
         gamma_query_cue: bool = False,
         gamma_query_pool_tokens: int = 0,
         retention_head: bool = False,
+        copy_pool_tokens: int = 0,
+        copy_pool_policy: str = "per_token",
+        copy_pool_seed: int = 0,
     ) -> None:
         super().__init__()
 
@@ -759,6 +762,10 @@ class LogStructuredKVCache(nn.Module):
         self.allocate_second_order = bool(allocate_second_order)
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
+        self.copy_pool_tokens = copy_pool_tokens
+        self.copy_pool_policy = copy_pool_policy
+        self.copy_pool_seed = copy_pool_seed
+        self._copy_candidates = None
         self.alpha_span_max_tokens = int(alpha_span_max_tokens)
         self.beta_novelty = bool(beta_novelty)
         self.beta_adaptive_merge = bool(beta_adaptive_merge)
@@ -984,6 +991,16 @@ class LogStructuredKVCache(nn.Module):
                     or sum(self.group_budgets) != n_groups * alpha_exact_tokens or gamma_query_pool_tokens or retention_head):
                 raise ValueError("invalid group quotas or unsupported exact pool mode")
         self.real_int8 = budget_mode == "direct_int8"
+        if type(copy_pool_tokens) is not int or copy_pool_tokens < 0:
+            raise ValueError("copy_pool_tokens must be a nonnegative integer")
+        if copy_pool_tokens:
+            from litgpt.log_kv_copy_pool import COPY_POLICIES
+
+            if (not shared_tier or allocate_second_order or alpha_exact_tokens or group_budgets_path
+                    or k_dim != 128 or v_dim != 128):
+                raise ValueError("copy pool requires a first-order 128-dimensional shared tier without Alpha")
+            if copy_pool_policy not in COPY_POLICIES:
+                raise ValueError(f"copy pool policy must be one of {COPY_POLICIES}")
         if self.real_int8:
             if not (shared_tier and v_dim == k_dim == 128):
                 raise ValueError("direct_int8 requires 128-dimensional entries and the shared tier")
@@ -1005,25 +1022,36 @@ class LogStructuredKVCache(nn.Module):
             ref_entry = (k_dim + v_dim + 2 * packed) * 2 + 41
             baseline = n_groups * 12 * ref_levels * (B * ref_entry + 2)
             kv_bytes = k_dim + v_dim + 2 * ((k_dim + v_dim) // 32)
+            simulated_bytes = torch.empty((), dtype=dtype).element_size() if copy_pool_tokens and not self.real_int8 else 0
             levels = max(1, math.ceil(math.log2(max_seq_length / (self.K_max * B_prime) + 1)))
             if shared_tier:
-                archived = max_seq_length - self.recent_size - (min(self.group_budgets) if self.group_budgets else alpha_exact_tokens)
-                private = 1
-                while private < 6 and self.K_max * B_prime * (2**private - 1 + 2**(private - 1)) < archived:
-                    private += 1
-                levels = private + 1
+                from litgpt.log_kv_int8 import copy_pool_ladder_width, shared_tier_levels
+
+                archived = max_seq_length - self.recent_size
+                archived -= min(self.group_budgets) if self.group_budgets else alpha_exact_tokens
+                if copy_pool_tokens:
+                    B_prime = copy_pool_ladder_width(archived, self.K_max, B_prime, n_groups, batch_size,
+                                                    copy_pool_tokens, simulated_bytes)
+                levels = shared_tier_levels(archived, self.K_max, B_prime)
             needed = n_groups * self.K_max * levels * (B_prime * (kv_bytes + 26) + 2)
             # Reserve group-local exact metadata in the common expanded envelope.
             metadata_reserve = self.alpha_exact_tokens * (n_groups - 1) * 9 if self.group_budgets else 0
             self.group_metadata_reserve_bytes = batch_size * metadata_reserve
             baseline += metadata_reserve
             needed += self.alpha_exact_tokens * (n_groups * kv_bytes + (n_groups if self.group_budgets else 1) * 9)
-            if needed > baseline:
-                raise ValueError(f"direct persistent budget {needed} exceeds expanded baseline {baseline}")
+            persistent_needed = batch_size * needed
+            if copy_pool_tokens:
+                from litgpt.log_kv_int8 import copy_pool_bytes, shared_ladder_bytes
+
+                if self.real_int8:
+                    persistent_needed = batch_size * shared_ladder_bytes(archived, self.K_max, B_prime, n_groups)
+                    persistent_needed += copy_pool_bytes(copy_pool_tokens, n_groups, batch_size)
+            if persistent_needed > batch_size * baseline:
+                raise ValueError(f"direct persistent budget {persistent_needed} exceeds expanded baseline {batch_size * baseline}")
             self.alpha_baseline_B = B
             B = self.B = B_prime
             self.L_alloc = self.max_levels = levels
-            self.alpha_budget_bytes = batch_size * baseline, batch_size * needed
+            self.alpha_budget_bytes = batch_size * baseline, persistent_needed
         elif budget_mode != "classic" or B_prime:
             raise ValueError("an explicit B_prime requires direct budget mode")
         elif self.alpha_exact_tokens or slack != 2:
@@ -1086,7 +1114,9 @@ class LogStructuredKVCache(nn.Module):
                 [0] * self.recent_capacity for _ in range(batch_size)
             ]
         self.recent_count: int = 0
-        if self.alpha_exact_tokens:
+        if copy_pool_tokens:
+            self.group_budgets = [copy_pool_tokens] * n_groups
+        if self.alpha_exact_tokens or copy_pool_tokens:
             P = max(self.group_budgets) if self.group_budgets else self.alpha_exact_tokens
             pos_shape = (batch_size, n_groups, P) if self.group_budgets else (batch_size, P)
             if self.real_int8 and self.group_budgets:
@@ -1100,6 +1130,10 @@ class LogStructuredKVCache(nn.Module):
             self.register_buffer("alpha_v", torch.zeros(*kv_shape, v_dim, device=device, dtype=kv_dtype), persistent=False)
             self.register_buffer("alpha_pos", torch.zeros(pos_shape, device=device, dtype=torch.int64), persistent=False)
             self.register_buffer("alpha_valid", torch.zeros(pos_shape, device=device, dtype=torch.bool), persistent=False)
+        if copy_pool_tokens:
+            self.register_buffer("copy_pool_scores", torch.full(pos_shape, float("-inf"), device=device,
+                                                               dtype=torch.float32), persistent=False)
+        if self.alpha_exact_tokens:
             self._alpha_spans = [[] for _ in range(batch_size * (n_groups if self.group_budgets else 1))]
             self._alpha_positions = [[] for _ in self._alpha_spans]
             self._alpha_dual_spans = [[[] for _ in range(batch_size)] for _ in range(2)]
@@ -1136,7 +1170,7 @@ class LogStructuredKVCache(nn.Module):
         )
         if self.real_int8:
             names = ("level_k", "level_v")
-            if self.alpha_exact_tokens:
+            if self.alpha_exact_tokens or copy_pool_tokens:
                 names += ("alpha_k_raw", "alpha_v")
             for name in names:
                 codes = getattr(self, name)
@@ -5680,7 +5714,8 @@ class LogStructuredKVCache(nn.Module):
             return
         if self.storage_bits == 8 and not self.real_int8:
             with torch.no_grad():
-                for name in ("level_k", "level_v", "alpha_k_raw", "alpha_v"):
+                names = ("level_k", "level_v") if self.copy_pool_tokens else ("level_k", "level_v", "alpha_k_raw", "alpha_v")
+                for name in names:
                     buf = getattr(self, name, None)
                     if buf is None:
                         continue
@@ -5697,7 +5732,20 @@ class LogStructuredKVCache(nn.Module):
     @property
     def v2_replay_config(self):
         return (self.B, self.L_alloc, self.shared_tier, self.private_cap, self.storage_bits, self.sink_tokens,
-                tuple(self.group_budgets or ()), self.real_int8)
+                tuple(self.group_budgets or ()), self.real_int8, self.copy_pool_tokens,
+                self.copy_pool_policy, self.copy_pool_seed)
+
+    def _flush_with_copy_candidates(self, *args, **kwargs):
+        if not self.copy_pool_tokens:
+            return self._route_and_flush_batch(*args, **kwargs)
+        from litgpt.log_kv_copy_pool import commit_candidates
+
+        self._copy_candidates = {}
+        try:
+            self._route_and_flush_batch(*args, **kwargs)
+            commit_candidates(self)
+        finally:
+            self._copy_candidates = None
 
     def _flush_with_replay(self, *args, **kwargs) -> None:
         self._mid_decode_state = None
@@ -5707,7 +5755,7 @@ class LogStructuredKVCache(nn.Module):
         with logkv_timed(phase), diagnostics.warn_on_sync(phase) if diagnostics else contextlib.nullcontext():
             updates = self._active_updates
             if updates is None:
-                return self._route_and_flush_batch(*args, **kwargs)
+                return self._flush_with_copy_candidates(*args, **kwargs)
             k, v = args[:2]
             host = kwargs.get("positions_host")
             if host is None:
@@ -5767,7 +5815,9 @@ class LogStructuredKVCache(nn.Module):
                                 for tensor in block:
                                     if tensor is not None:
                                         tensor.record_stream(stream)
-                            if kind == "shared":
+                            if kind == "copy_pool":
+                                self._apply_copy_rows(*metadata, *block)
+                            elif kind == "shared":
                                 lanes, counts, refs = metadata
                                 decisions = [updates.tensors[x] if isinstance(x, int) else x for x in refs]
                                 if ready is not None:
@@ -5802,7 +5852,7 @@ class LogStructuredKVCache(nn.Module):
             starts = _copy_host(self._op_log_len_host)
             self._update_actions = []
             try:
-                self._route_and_flush_batch(*args, **kwargs)
+                self._flush_with_copy_candidates(*args, **kwargs)
                 with logkv_timed("route_update_record"):
                     state = tuple(updates.save(getattr(self, name)) for name in self._UPDATE_DEVICE_FIELDS)
                     host_state = tuple(_copy_host(getattr(self, name)) for name in self._UPDATE_HOST_FIELDS)
@@ -6821,12 +6871,10 @@ class LogStructuredKVCache(nn.Module):
         v_parts: list[torch.Tensor] = [slot_v]
         w_parts: list[torch.Tensor] = [slot_w]
         if self.alpha_count:
-            count = self.alpha_count
-            from litgpt.log_kv_int8 import exact_prefix
-            raw, values, positions, valid = exact_prefix(self, count)
-            keys = materialize_anchor_keys(raw, positions[..., None], self.cos_cache, self.sin_cache,
-                                           self.rope_n_elem).squeeze(-2)
-            k_parts.append(keys.masked_fill(~valid[..., None], 0))
+            from litgpt.log_kv_int8 import read_exact_attention
+
+            keys, values, valid = read_exact_attention(self, self.alpha_count)
+            k_parts.append(keys)
             v_parts.append(values)
             w_parts.append(valid.float())
             slot_valid = torch.cat((slot_valid, valid), dim=-1)
@@ -7066,6 +7114,64 @@ class LogStructuredKVCache(nn.Module):
             self.level_gamma_b = self.level_gamma_b.to(dtype)
             self.level_gamma = self.level_gamma.to(dtype)
 
+    @torch.no_grad()
+    def write_copy_pool(self, group, slots, positions, keys, values, scores, *, batch=0):
+        """Write caller-selected slots for a zero-based inference sequence after a cache commit."""
+        if not self.copy_pool_tokens:
+            raise ValueError("copy pool is disabled")
+        if self._active_updates is not None:
+            raise ValueError("copy pool writes require inference without route recording or replay")
+        if not 0 <= batch < self.batch_size or not 0 <= group < self.n_groups:
+            raise ValueError("copy pool lane is outside the cache")
+        n = slots.numel()
+        if (slots.shape != (n,) or positions.shape != (n,) or scores.shape != (n,)
+                or keys.shape != (n, self.k_dim) or values.shape != (n, self.v_dim)
+                or slots.dtype != torch.int64 or positions.dtype != torch.int64
+                or any(x.device != self.level_k.device for x in (slots, positions, keys, values, scores))):
+            raise ValueError("copy pool rows must match the slot count, shape and cache device")
+        if not n:
+            return
+        if (torch.unique(slots).numel() != n or bool(((slots < 0) | (slots >= self.copy_pool_tokens)).any())
+                or bool(((positions < 0) | (positions >= self.token_count)).any())):
+            raise ValueError("copy pool requires distinct in-range slots and committed positions")
+        self._store_copy_rows(batch, group, slots, positions, keys, values, scores.float())
+
+    def _copy_pool_lane(self, batch, group):
+        if self.real_int8:
+            start, stop = self.exact_offsets[group:group + 2]
+            return batch, slice(start, stop)
+        return batch, group
+
+    def _store_copy_rows(self, batch, group, slots, positions, keys, values, scores):
+        from litgpt.log_kv_int8 import decode, encode
+
+        k_codes, k_scale = encode(keys)
+        v_codes, v_scale = encode(values)
+        if not self.real_int8:
+            k_codes = decode(k_codes, k_scale, self.alpha_k_raw.dtype)
+            v_codes = decode(v_codes, v_scale, self.alpha_v.dtype)
+            k_scale = v_scale = None
+        rows = (slots, positions, k_codes, v_codes, scores, k_scale, v_scale)
+        self._apply_copy_rows(batch, group, *rows)
+        if self._update_actions is not None:
+            saved = tuple(self._active_updates.save(tensor, owned=True) for tensor in rows)
+            self._update_actions.append(("copy_pool", (batch, group), saved))
+
+    def _apply_copy_rows(self, batch, group, slots, positions, keys, values, scores, k_scale, v_scale):
+        if self.real_int8:
+            dst = batch, self.exact_offsets[group] + slots
+            self.alpha_k_raw_scale[dst] = k_scale
+            self.alpha_v_scale[dst] = v_scale
+        else:
+            dst = batch, group, slots
+        self.alpha_k_raw[dst] = keys
+        self.alpha_v[dst] = values
+        self.alpha_pos[dst] = positions
+        self.copy_pool_scores[dst] = scores
+        self.alpha_valid[dst] = True
+        self.alpha_count = self.copy_pool_tokens
+        self._mid_decode_state = None
+
     def reset_parameters(self) -> None:
         """Reset all buffers to zero."""
         self._mid_decode_state = None
@@ -7079,6 +7185,9 @@ class LogStructuredKVCache(nn.Module):
                 row[:] = [0] * self.recent_capacity
         self.recent_count = 0
         self.alpha_count = 0
+        if self.copy_pool_tokens:
+            self.alpha_valid.zero_()
+            self.copy_pool_scores.fill_(float("-inf"))
         if self.alpha_exact_tokens:
             for name in ("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid"):
                 getattr(self, name).zero_()
@@ -7146,6 +7255,8 @@ class LogStructuredKVCache(nn.Module):
         exact = 0
         if self.alpha_exact_tokens:
             exact = sum(map(len, self._alpha_positions)) * (1 if self.group_budgets else self.n_groups)
+        elif self.copy_pool_tokens:
+            exact = int(self.alpha_valid.count_nonzero().item())
         return recent + exact + int(self.level_w.count_nonzero().item())
 
     @property

@@ -646,6 +646,9 @@ class GPT(nn.Module):
         gamma_query_pool_tokens: int = 0,
         retention_head: bool = False,
         gamma_surprisal: str | None = None,
+        copy_pool_tokens: int = 0,
+        copy_pool_policy: str = "per_token",
+        copy_pool_seed: int = 0,
     ) -> None:
         """Initialize log-structured KV caches for all attention layers.
 
@@ -757,6 +760,9 @@ class GPT(nn.Module):
                 gamma_query_cue=gamma_query_cue,
                 gamma_query_pool_tokens=gamma_query_pool_tokens,
                 retention_head=retention_head,
+                copy_pool_tokens=copy_pool_tokens,
+                copy_pool_policy=copy_pool_policy,
+                copy_pool_seed=copy_pool_seed,
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
             )
@@ -851,6 +857,9 @@ class GPT(nn.Module):
         gamma_query_cue: bool = False,
         retention_head: bool = False,
         precomputed_surprisal_score: str | None = None,
+        copy_pool_tokens: int = 0,
+        copy_pool_policy: str = "per_token",
+        copy_pool_seed: int = 0,
     ) -> None:
         """Attach a LogStructuredKVCache to every attention layer and switch
         each layer into ``training_log_kv`` mode.
@@ -879,6 +888,8 @@ class GPT(nn.Module):
         likewise plain scalars (no new learnable params) -- see
         ``set_log_kv_cache``.
         """
+        if copy_pool_tokens and (not semantic_replay_updates or second_order_scale != 0.):
+            raise ValueError("copy pool training requires first-order attention and semantic update replay")
         if budget_mode == "direct_int8":
             raise ValueError("direct_int8 is an inference configuration; CPT uses the direct budget and packed attention")
         if semantic_clusters:
@@ -954,6 +965,9 @@ class GPT(nn.Module):
                 gamma_cue_guard=gamma_cue_guard,
                 gamma_query_cue=gamma_query_cue,
                 retention_head=retention_head,
+                copy_pool_tokens=copy_pool_tokens,
+                copy_pool_policy=copy_pool_policy,
+                copy_pool_seed=copy_pool_seed,
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
             )
@@ -1860,6 +1874,9 @@ class CausalSelfAttention(nn.Module):
         gamma_query_cue: bool = False,
         gamma_query_pool_tokens: int = 0,
         retention_head: bool = False,
+        copy_pool_tokens: int = 0,
+        copy_pool_policy: str = "per_token",
+        copy_pool_seed: int = 0,
     ) -> "LogStructuredKVCache":
         """Build a log-structured KV cache with strict O(B * log(N)) memory.
 
@@ -1888,7 +1905,7 @@ class CausalSelfAttention(nn.Module):
         groups = self.config.n_query_groups
         if ulysses is not None:
             if not shared_tier or alpha_exact_tokens:
-                raise ValueError("Ulysses requires the zero-pool shared-tier cache")
+                raise ValueError("Ulysses requires the shared-tier cache with Alpha spans disabled")
             groups //= ulysses.size
             if torch.is_tensor(semantic_s_h) and semantic_s_h.ndim:
                 semantic_s_h = semantic_s_h[..., ulysses.rank * groups:(ulysses.rank + 1) * groups]
@@ -1953,6 +1970,9 @@ class CausalSelfAttention(nn.Module):
             gamma_query_cue=gamma_query_cue,
             gamma_query_pool_tokens=gamma_query_pool_tokens,
             retention_head=retention_head,
+            copy_pool_tokens=copy_pool_tokens,
+            copy_pool_policy=copy_pool_policy,
+            copy_pool_seed=copy_pool_seed,
             cos_cache=cos_cache,
             sin_cache=sin_cache,
             rope_n_elem=rope_n_elem,
