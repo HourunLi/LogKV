@@ -4,8 +4,8 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 case "$#:${1:-}" in
-    1:0|1:256) ;;
-    *) echo "Usage: bash eval_copy_pool.sh {0|256}" >&2; exit 2 ;;
+    1:0|1:256|1:1024) ;;
+    *) echo "Usage: bash eval_copy_pool.sh {0|256|1024}" >&2; exit 2 ;;
 esac
 
 unset GPUS_PER_NODE LITGPT_EXPECTED_WORLD_SIZE

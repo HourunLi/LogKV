@@ -140,7 +140,7 @@ def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error
     assert error in result.stderr
 
 
-@pytest.mark.parametrize("pool", ["0", "256", None])
+@pytest.mark.parametrize("pool", ["0", "256", "1024", None])
 def test_copy_pool_launcher_requires_pool_and_leaves_gpu_detection_to_eval(tmp_path, pool):
     shutil.copyfile(ROOT / "eval_copy_pool.sh", tmp_path / "eval_copy_pool.sh")
     (tmp_path / "eval.sh").write_text(
