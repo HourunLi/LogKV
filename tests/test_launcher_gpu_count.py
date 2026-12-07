@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -28,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_launcher_selects_visible_gpus(tmp_path, script, visible, overrides, expected):
     source = (ROOT / script).read_text()
     start = source.index('GPUS_PER_NODE=$("${PYTHON_BIN}" ')
-    stop = source.index('\nNUM_NODES=', start)
+    stop = source.index('\nPY_GPU_COUNT\n) || exit 1', start) + len('\nPY_GPU_COUNT\n) || exit 1')
     # Replace only the CUDA query, keeping the real launcher selection and errors.
     (tmp_path / "torch.py").write_text(
         "import os\nfrom types import SimpleNamespace\n"
@@ -58,6 +59,7 @@ def test_eval_starts_with_only_python3_and_custom_caches(tmp_path, explicit):
     # Exercise the real entry point through GPU detection, stopping before a model is loaded.
     python = tmp_path / ("job python" if explicit else "python3")
     python.symlink_to(sys.executable)
+    (tmp_path / "dirname").symlink_to(shutil.which("dirname"))
     (tmp_path / "torch.py").write_text(
         "import os\nfrom types import SimpleNamespace\n"
         "assert os.environ['HF_HOME'] == '/shared/hf'\n"
@@ -90,6 +92,7 @@ def test_eval_starts_with_only_python3_and_custom_caches(tmp_path, explicit):
 def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, filename, modelarts, samples, topology):
     launcher = tmp_path / "niah_diag.sh"
     launcher.write_text((ROOT / "niah_diag.sh").read_text())
+    shutil.copyfile(ROOT / "modelarts_nodes.sh", tmp_path / "modelarts_nodes.sh")
     (tmp_path / "diag.sh").write_text(
         'printf "received\\n"\n'
         'printf "%s\\n" "$PWD" "$LOGKV_EVAL_PREFILL_CHUNK" "$PYTHONUNBUFFERED" '
@@ -135,3 +138,21 @@ def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error
                             capture_output=True, text=True)
     assert result.returncode == 1
     assert error in result.stderr
+
+
+@pytest.mark.parametrize("pool", ["0", "256", None])
+def test_copy_pool_launcher_requires_pool_and_leaves_gpu_detection_to_eval(tmp_path, pool):
+    shutil.copyfile(ROOT / "eval_copy_pool.sh", tmp_path / "eval_copy_pool.sh")
+    (tmp_path / "eval.sh").write_text(
+        'test -z "${GPUS_PER_NODE:-}${LITGPT_EXPECTED_WORLD_SIZE:-}" || exit 1\n'
+        'printf "%s\\n" "$DIAG_ARGS" "$EVAL_RESULT_BASENAME" "$1"\n'
+    )
+    args = [] if pool is None else [pool]
+    result = subprocess.run(["bash", "eval_copy_pool.sh", *args], cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, "GPUS_PER_NODE": "1", "LITGPT_EXPECTED_WORLD_SIZE": "2"})
+    if pool is None:
+        assert result.returncode == 2 and "Usage:" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines()[1:] == [f"--log_kv_copy_pool_tokens {pool}", f"eval_results_p{pool}.json",
+                                                 "exp/qwen8b-32k/eval_ulysses_k12_copy_pool_32k.yaml"]

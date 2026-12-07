@@ -238,8 +238,14 @@ to align their prefill layout.
 
 ```bash
 GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_copy_pool_smoke.yaml
-GPUS_PER_NODE=1 EVAL_CHECKPOINT_DIR="$CPT_CHECKPOINT" bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_copy_pool_32k.yaml
+bash eval_copy_pool.sh 0
+bash eval_copy_pool.sh 256
 ```
+
+Submit one job for each pool size. Each job screens 32 samples per NIAH task on the same CPT
+checkpoint and uses all allocated GPUs visible on its ModelArts nodes. Results share
+`evaluate/ulysses_copy_pool_k12_niah_32k/` and use filenames beginning with `eval_results_p0_` or
+`eval_results_p256_`.
 
 ### 重放与训练计时
 

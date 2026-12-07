@@ -134,7 +134,7 @@ def test_repair_hf_cache_runs_on_node_zero_before_its_barrier():
         source = (root / script).read_text()
         start = source.index("HF_DATASETS_ROOT=${HF_DATASETS_ROOT:-")
         block = source[start:source.index("\nfi\n", start) + 4]
-        assert source.index(block) < source.index('touch "${BARRIER_DIR}/node_${NODE_RANK}"'), script
+        assert source.index(block) < source.index('touch "${BARRIER_DIR}/node_${NODE_RANK}'), script
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp, "calls")
             stub = Path(tmp, "python")
@@ -235,17 +235,20 @@ def test_eval_barrier_is_one_folder_per_job(tmp_path=None):
     import tempfile
     source = (Path(__file__).resolve().parents[1] / "eval.sh").read_text()
     snippet = source[source.index("BARRIER_DIR="):source.index('echo "All nodes are ready. Starting eval.py"')]
-    shell = 'sleep() { :; }\nSAVE_DIR=$1\nNODE_RANK=0\nNUM_NODES=2\nMASTER_ADDR=host-a\n' + snippet + 'echo "DIR=${BARRIER_DIR}"\n'
+    shell = ('sleep() { :; }\nSAVE_DIR=$1\nNODE_RANK=0\nNUM_NODES=2\nGPUS_PER_NODE=2\nMASTER_ADDR=host-a\n'
+             'unset LITGPT_EXPECTED_WORLD_SIZE\n' + snippet
+             + 'echo "DIR=${BARRIER_DIR}"\necho "WORLD_SIZE=${LITGPT_EXPECTED_WORLD_SIZE}:${TORCH_ELASTIC_WORKER_IDENTICAL}"\n')
     with tempfile.TemporaryDirectory() as tmp:
         shared = Path(tmp, ".eval_only_barrier_d")
         (shared / "job-a").mkdir(parents=True)
-        for name in ("node_0", "node_1", "job-a/node_0", "job-a/node_1"):  # a failed run's, another job's
+        for name in ("node_0_2", "node_1_2", "job-a/node_0_2", "job-a/node_1_2"):  # a failed run's, another job's
             (shared / name).touch()
         (shared / "job-b").mkdir()
-        (shared / "job-b" / "node_1").touch()  # this job's other node has arrived
+        (shared / "job-b" / "node_1_3").touch()  # this job's other node has arrived with three GPUs
         env = {**os.environ, "MA_VJ_NAME": "job-b"}
         done = subprocess.run(["bash", "-c", shell, "_", tmp], env=env, capture_output=True, text=True, timeout=30)
         assert done.returncode == 0 and f"DIR={shared}/job-b" in done.stdout, done.stdout + done.stderr
+        assert "WORLD_SIZE=5:0" in done.stdout
         # Alone, a job waits for its own nodes: the leftovers and the other job's files do not count.
         try:
             subprocess.run(["bash", "-c", shell, "_", tmp], env={**os.environ, "MA_VJ_NAME": "job-c"},
@@ -253,7 +256,7 @@ def test_eval_barrier_is_one_folder_per_job(tmp_path=None):
             raise AssertionError("job-c passed its barrier on files that are not its own")
         except subprocess.TimeoutExpired:
             pass
-        assert sorted(p.name for p in (shared / "job-a").iterdir()) == ["node_0", "node_1"]
+        assert sorted(p.name for p in (shared / "job-a").iterdir()) == ["node_0_2", "node_1_2"]
 
 
 if __name__ == "__main__":

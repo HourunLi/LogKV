@@ -119,13 +119,8 @@ print(f"GPU detection: visible={visible}, MA_NUM_GPUS={allocated}, using={select
 print(selected)
 PY_GPU_COUNT
 ) || exit 1
-NUM_NODES=${MA_NUM_HOSTS:-${GROUP_WORLD_SIZE:-1}}
-MASTER_ADDR=${MASTER_ADDR:-localhost}
-if [ -n "${MA_VJ_NAME:-}" ]; then
-    MASTER_ADDR="${MA_VJ_NAME}-${MA_TASK_NAME}-${MA_MASTER_INDEX:-0}.${MA_VJ_NAME}"
-fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/modelarts_nodes.sh" || exit 1
 MASTER_PORT=${MASTER_PORT:-6000}
-NODE_RANK=${VC_TASK_INDEX:-${NODE_RANK:-${GROUP_RANK:-0}}}
 MAIN_EVAL_MASTER_PORT=${MAIN_EVAL_MASTER_PORT:-${EVAL_MASTER_PORT:-${MASTER_PORT}}}
 NIAH_EVAL_MASTER_PORT=${NIAH_EVAL_MASTER_PORT:-${NIAH_MASTER_PORT:-$((MASTER_PORT + 1))}}
 
@@ -137,16 +132,7 @@ for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT MAIN_EVAL_MASTER_PORT 
     fi
 done
 
-if [ "${NUM_NODES}" -gt 1 ] && [ "${MASTER_ADDR}" = "localhost" ]; then
-    echo "ERROR: NUM_NODES=${NUM_NODES} but MASTER_ADDR=localhost."
-    echo "Multi-node torchrun needs a master address reachable from every node."
-    exit 1
-fi
-
-export LITGPT_EXPECTED_WORLD_SIZE=${LITGPT_EXPECTED_WORLD_SIZE:-$((NUM_NODES * GPUS_PER_NODE))}
-
-echo "Starting eval-only job: Node ${NODE_RANK} / ${NUM_NODES}"
-echo "Expected world size: ${LITGPT_EXPECTED_WORLD_SIZE} (= ${NUM_NODES} nodes x ${GPUS_PER_NODE} gpus)"
+echo "Starting eval-only job: Node ${NODE_RANK} / ${NUM_NODES}, local GPUs: ${GPUS_PER_NODE}"
 echo "Main eval rendezvous: ${MASTER_ADDR}:${MAIN_EVAL_MASTER_PORT}"
 echo "NIAH eval rendezvous: ${MASTER_ADDR}:${NIAH_EVAL_MASTER_PORT}"
 
@@ -232,6 +218,8 @@ tokenizer_dir = os.environ.get("EVAL_TOKENIZER_DIR") or cfg.get("tokenizer_dir")
 # eval_tag: methods evaluated on one checkpoint (baseline, word_first, query, ...) each get their own folder,
 # <save_path>/evaluate/<eval_tag>, instead of sharing <save_path>/evaluate; an explicit output_path wins.
 output_path = cfg.get("output_path") or os.path.join(save_dir, "evaluate", *([str(cfg["eval_tag"])] if cfg.get("eval_tag") else []))
+if not cfg.get("output_path") and os.environ.get("EVAL_RESULT_BASENAME"):
+    output_path = os.path.join(output_path, os.environ["EVAL_RESULT_BASENAME"])
 benchmark = cfg.get("benchmark") or ""
 
 try:
@@ -619,22 +607,40 @@ if [ "${REPAIR_HF_CACHE:-0}" = "1" ] && [ "${NODE_RANK}" = "0" ]; then
     fi
 fi
 
-# One barrier folder per job (MA_VJ_NAME names the ModelArts job, MASTER_ADDR elsewhere): evals of the same
-# checkpoint may run at once, and node 0 of one must not count or remove another's node files, nor a
-# failed run's leftovers.
-BARRIER_DIR="${SAVE_DIR}/.eval_only_barrier_d/${MA_VJ_NAME:-${MASTER_ADDR}}"
-mkdir -p "${BARRIER_DIR}"
-touch "${BARRIER_DIR}/node_${NODE_RANK}"
+# Scope the ready markers to the job and optional evaluation setting.
+BARRIER_DIR="${SAVE_DIR}/.eval_only_barrier_d/${MA_VJ_NAME:-${MASTER_ADDR}}${EVAL_BARRIER_TAG:+-${EVAL_BARRIER_TAG}}"
+mkdir -p "${BARRIER_DIR}" || exit 1
+touch "${BARRIER_DIR}/node_${NODE_RANK}_${GPUS_PER_NODE}" || exit 1
 
-CUR_COUNT=0
-LOOP_ITER=0
-while [ "${CUR_COUNT}" -lt "${NUM_NODES}" ]; do
-    CUR_COUNT=$(ls -1 "${BARRIER_DIR}"/node_* 2>/dev/null | wc -l)
-    LOOP_ITER=$((LOOP_ITER + 1))
-    echo "Barrier check ${LOOP_ITER}: ${CUR_COUNT}/${NUM_NODES} nodes ready"
+while :; do
+    READY_NODES=0
+    TOTAL_GPUS=0
+    for ((rank = 0; rank < NUM_NODES; rank++)); do
+        markers=("${BARRIER_DIR}/node_${rank}_"*)
+        [ -f "${markers[0]}" ] || continue
+        if (( ${#markers[@]} != 1 )); then
+            echo "ERROR: conflicting GPU counts from node ${rank} in ${BARRIER_DIR}" >&2
+            exit 1
+        fi
+        count=${markers[0]##*_}
+        if [[ ! ${count} =~ ^[1-9][0-9]*$ ]]; then
+            echo "ERROR: invalid GPU count in ${markers[0]}" >&2
+            exit 1
+        fi
+        if (( count != GPUS_PER_NODE )); then
+            # Use torchrun's rank assignment for nodes with different local worker counts.
+            export TORCH_ELASTIC_WORKER_IDENTICAL=0
+        fi
+        READY_NODES=$((READY_NODES + 1))
+        TOTAL_GPUS=$((TOTAL_GPUS + count))
+    done
+    (( READY_NODES == NUM_NODES )) && break
+    echo "Barrier check: ${READY_NODES}/${NUM_NODES} nodes ready"
     sleep 5
 done
 
+export LITGPT_EXPECTED_WORLD_SIZE=${LITGPT_EXPECTED_WORLD_SIZE:-${TOTAL_GPUS}}
+echo "Expected world size: ${LITGPT_EXPECTED_WORLD_SIZE} (${TOTAL_GPUS} GPUs across ${NUM_NODES} nodes)"
 echo "All nodes are ready. Starting eval.py"
 sleep 30
 
@@ -728,8 +734,8 @@ run_stages() {
             --nnodes=${NUM_NODES} \
             --nproc_per_node=${GPUS_PER_NODE} \
             --node_rank=${NODE_RANK} \
-            --master_addr=${MASTER_ADDR} \
-            --master_port=${MAIN_EVAL_MASTER_PORT} \
+            --rdzv_backend=static \
+            --rdzv_endpoint="${MASTER_ADDR}:${MAIN_EVAL_MASTER_PORT}" \
             eval.py \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${BENCHMARKS}" \
@@ -754,8 +760,8 @@ run_stages() {
             --nnodes=${NUM_NODES} \
             --nproc_per_node=${GPUS_PER_NODE} \
             --node_rank=${NODE_RANK} \
-            --master_addr=${MASTER_ADDR} \
-            --master_port=${NIAH_EVAL_MASTER_PORT} \
+            --rdzv_backend=static \
+            --rdzv_endpoint="${MASTER_ADDR}:${NIAH_EVAL_MASTER_PORT}" \
             eval.py \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${NIAH_BENCHMARKS}" \
