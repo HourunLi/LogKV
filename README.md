@@ -7,8 +7,8 @@
 重复压缩（只重排第 0 层），让饱和顶层合并最轻的相邻对，并在精确池选片段时给重复开头指令里
 稀有 token 的片段加分（cue）。目标是固定簇数与窗口大小下 O(log N) 的推理 KV 存储。
 
-本分支的 8B、256K 流程见 [Ulysses CPT 与评测](#ulysses-256k-cpt-与评测)。该流程关闭精确池和
-surprisal，使用 attach 路由、Beta 自适应合并、post-RoPE K 和组内共享顶层。
+本分支的 [8B Ulysses CPT 与评测](#ulysses-256k-cpt-与评测) 使用 attach 路由、Beta 自适应合并、
+post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 精确池配方在训练和评测中都按首次合并失真保留副本。
 
 [1.7B 语义簇配置](exp/qwen1.7b-32k/arc_semantic_fast.yaml) 保留带 Alpha、Beta 和 Gamma 的 32K 实验路线。
 它采用 K=12、2K recent/flush、256 个精确 token、64-token 片段上限、mid anchor 和一阶 attention。精确池从
@@ -36,6 +36,24 @@ surprisal，使用 attach 路由、Beta 自适应合并、post-RoPE K 和组内�
 
 不同 Ulysses 组处理独立样本，训练继续使用 FSDP `FULL_SHARD`。
 
+### 当前进度
+
+- **K12 32K 首次合并诊断已完成。** 数字和 UUID 各筛 16 条，Dense 全部答对，各追踪 2 条零池 LogKV 错例。
+  只有 `P=1024` 在两项任务里都达标。按 token 失真排序时，各有同层同 KV group 在两条错例上都保住至少
+  三分之一的已合并答案 token，覆盖率至少是随机保留期望的 3 倍。数字有 3 个这样的层组，例如层 34、组 5
+  保住 `2/5` 和 `4/6`；UUID 有 5 个，例如层 7、组 3 两次都是 `2/2`。分母只计该层组已合并的答案 token。[诊断判定](unused/niah_surprisal.py#L782)
+- **K12 32K 端到端配对已完成。** 同一个 checkpoint、每项同样 32 条。三档常驻 KV 字节数与零池相差不到 0.1%。
+  `P=1024` 合计救回 6 条、丢掉 2 条。失真排序相对随机入池的端到端收益仍待测。
+
+| 任务 | P=0 | P=256 | P=1024 | P=1024 相对零池 |
+| --- | ---: | ---: | ---: | --- |
+| 数字 | 26/32 | 27/32 | 28/32 | 救回 3 条，丢掉 1 条 |
+| UUID | 28/32 | 29/32 | 30/32 | 救回 3 条，丢掉 1 条 |
+
+截至 2026-12-07 的作业记录，64 卡 K12 CPT 已启动，64 卡 K24 精确池 CPT 已提交。
+16 卡 K24 smoke 和五组冻结 K12 权重的长文本对照已备好启动入口。配置和交接已在本地检查，
+ModelArts 上的训练后评测、1M 显存与长文本质量结果仍待确认。[运行命令](#精确池运行命令)
+
 ### Layer-major training at 256K
 
 With eight Ulysses ranks, each rank projects Q/K/V for its 32K-token shard. One all-to-all gives each rank
@@ -52,7 +70,7 @@ cached entries stops gradients even while those entries are still in the recent 
 exchanges themselves support backpropagation.
 [Attention and cache commit](litgpt/log_kv_cache.py#L7911) · [Backward](litgpt/log_kv_cache.py#L7985)
 
-### 正式 CPT 与单机 smoke
+### K12 零池 CPT 与单机 smoke
 
 在 ModelArts 的仓库根目录运行启动脚本。运行环境使用 Bash 4+，沿用 `niahLogKV` 的 `torch218`、HF 缓存、CUDA 和 NCCL 设置。
 
@@ -101,7 +119,7 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 让 `eval.sh` 评测本次 `save_path` 下的权重。已有完成产物时，重跑同一命令直接进入评测。
 单独运行 `eval.sh` 时可用 `EVAL_CHECKPOINT_DIR` 指向要评测的 CPT 目录。
 
-### 评测范围和并行方式
+### K12 零池 CPT 自带的评测
 
 正式 CPT 和流程 smoke 的自动评测均使用 `ulysses_size: 8`。64 卡作业最多同时评测 8 条独立请求，流程 smoke 一次评测 1 条。
 正式配置先跑完整主线和主线 NIAH，再跑 32K、64K、128K、256K、512K、1M 六档。每档模型窗口为目标长度加
@@ -110,171 +128,85 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。主线使用完整样本，长文本每任务默认上限 100 条。
 结果写入 `evaluate/ulysses_zero_pool_k12/`。 [正式评测配置](exp/qwen8b-32k/eval_ulysses_k12.yaml)
 
+精确池实验的 K12 零池基线单独提交，与两个 `P=1024` 对照使用相同的六档长文本套件。[精确池运行命令](#精确池运行命令)
+
 Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本各评 1 条 `niah_turns`，验证长上下文预填充和
 在同一份 KV 缓存上逐轮生成。结果写入 `evaluate/ulysses_zero_pool_k12_smoke_long/long<L>/`。
 从结果 JSON 的 `inference_metrics.generate_until[0].context_len` 核对模型实际处理的上下文 token 数。
 [Smoke 评测配置](exp/qwen8b-32k/eval_ulysses_k12_smoke.yaml)
 
-### Layer-major evaluation and current cache
+### 逐层评测与 LogKV 缓存
 
-The single-GPU reference (`ulysses_size: 1`) assigns independent requests to model replicas. Its YAML
-points to the 600-step training directory. Set `EVAL_CHECKPOINT_DIR` when running `eval.sh` on the formal
-CPT checkpoint. With eight ranks per request, weights are replicated and KV groups are sharded. Prefill uses
-two all-to-all exchanges per layer per model call. Single-token decode uses one all-gather per layer.
-[Single-GPU reference](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) · [Grouped evaluation](exp/qwen8b-32k/eval_ulysses_k12.yaml)
+Ulysses 评测默认 `eval_prefill_chunk: 0`，整段 prompt 一次前向，启动日志打印实际值。各层内部仍按
+2K 块依次完成因果 attention 和缓存更新。每 8 卡服务一条序列，prefill 每层两次 all-to-all，单 token decode
+每层一次 all-gather。`ulysses_size: 1` 的参考配置由各卡独立处理请求。复现旧的分块 prefill 时可在评测
+YAML 显式设正数，缺省时才读取 `LOGKV_EVAL_PREFILL_CHUNK`。
+[评测入口](eval.py#L1738) · [单卡参考](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml)
 
-LogKV training sends each microbatch through the model layer by layer. LogKV evaluation defaults to
-`eval_prefill_chunk: 0`, which sends the whole prompt through the model in one forward. Each layer
-reads and commits successive 2K blocks in causal order. The evaluation startup log prints the effective
-`eval_prefill_chunk`. To reproduce outer chunking, set a positive value in the evaluation YAML.
-`LOGKV_EVAL_PREFILL_CHUNK` applies when the configuration omits the setting. Whole-prompt prefill uses
-larger activation and communication buffers. Assess fit using the maximum-rank peak.
-[Prefill switch](eval.py#L1732) · [Layer-local attention](litgpt/model.py#L1659) · [Memory metrics](docs/evaluation-metrics.md)
+每层、每条序列、每个 KV group 都独立维护三部分历史。
 
-The 8B zero-pool presets use attach routing, adaptive Beta, post-RoPE keys and a top tier shared by
-clusters within each KV group. K=12 uses ladder width `B′=740`. The K=24 and K=48 presets use 370 and
-185. The recent window, training block, prefill block and flush size are all 2,048. The exact pool and sink
-have zero slots, and surprisal is disabled. Evaluation stores historical KV in physical INT8 and gives each
-summary of mass `w` a `log(w)` attention bias. Grouped evaluation supports the shared-tier cache with
-the optional copy pool. The single-device path also supports the existing Alpha span pool.
-[Evaluation preset](exp/qwen8b-32k/eval_ulysses_k12.yaml) · [Grouped cache check](eval.py#L1393)
+1. **近期窗口。** 保留最近 2K token 的独立 K/V。窗口溢出时，最早的 token 经 attach 路由按语义距离和位置分到
+   各簇，以质量 `w=1` 的条目进入簇的私有阶梯。空闲簇可接收远离现有簇的 token。
+2. **私有阶梯。** 低层溢出时，Beta 按簇内顺序对四个条目选择切分，合成两个向上推。摘要保存按质量加权的
+   K（已应用 RoPE）和 V，同时记录质量与位置统计。质量 `w` 是该条目代表的原始 token 数，attention 读摘要时给 logit 加 `log(w)`。
+3. **共享顶层。** 同一 KV group 的簇共享顶层容量。最后一个私有层的溢出条目先写入空槽。顶层满时，在各簇的
+   相邻条目对里选总质量最小的一对合并，腾一格放入新条目。刚到顶层的条目可以仍是 singleton。
+   [Attach 路由](litgpt/log_kv_cache.py#L5324) · [阶梯和顶层](litgpt/log_kv_shared.py#L18)
 
-### Exact KV copy pool for retrieval
+### 精确副本池
 
-From the first diagnostic and prototype, both private Beta merges and shared-top-tier merges can
-nominate a token when its singleton first becomes part of a summary. Nominees from both sites
-compete for the same copy slots in their layer and KV group. Moving a singleton into a free tier
-slot preserves it and creates no candidate. The ladder still owns the token's mass and position
-statistics. Attention reads the ordinary summary and the copy in the same softmax, giving the selected token
-extra weight. Eviction simply frees the copy's slot. “Exact” describes an unmerged entry at the cache's
-storage precision. The intended benefit is retrieval of names, identifiers and their associated values.
-Every copied position still counts toward archived history. In copy mode the ladder must therefore be
-sized for `max_seq_length - recent_size`. Under `direct_int8`, choose a ladder width `B′` that pays for
-the copies and their metadata within the zero-pool byte budget. The prototype can reuse Alpha's grouped
-storage for positions and validity. Its token-level admission requires no minimum span length per group.
-[Alpha quota checks](litgpt/log_kv_cache.py#L981) · [Ladder capacity](litgpt/log_kv_cache.py#L1010)
+选副本要回答的是“这次压缩把哪个 token 表示得最差”。query cue 和语言模型 surprisal 都可以给其他缓存方法选 token，
+而且当前层更新时还没有最终层的 logits。用实际合并产生的失真评分，训练和评测都可以逐层做出相同规则的决定。
 
-A query cue or an offline surprisal score could also rank tokens for a baseline. Neither measures what
-LogKV's chosen merge discards. Online token surprisal also needs final-layer logits, which are unavailable
-when an early layer commits its cache during whole-prompt prefill. Merge distortion is available at that
-commit, so each layer and KV group can select its own positions. The proposed score adds the squared
-residuals of the token's post-RoPE K and V from the mass-weighted means of all children in its new summary.
-Normalize each residual by the corresponding mass-weighted mean squared norm across the scoring input.
-For Beta, use the whole four-entry input or two-entry tail. For the shared tier, use the two resident
-entries selected for merging. The fused tier must capture the singleton before either slot is overwritten.
-[Beta cut selection](litgpt/beta_log_kv.py#L31) · [Fused tier merge](litgpt/log_kv_updates_triton.py#L675) · [Online surprisal](litgpt/model.py#L365)
+- **入池。** 私有层 Beta 合并和共享顶层实际合并时，若一个 singleton 首次进入多 token 摘要，就提名它原来的
+  K/V。仅搬到顶层空槽时也保持 singleton。评分只用本次合并，`per_token` 把 token 的 K 和 V 到新摘要的平方残差
+  分别按合并输入的质量加权平均能量归一化，再相加。Beta 用整个切分输入，顶层用被选中的一对。
+- **保留和淘汰。** 每次 flush 结束时，新候选和已有副本在本层、本样本、本 KV group 内竞争 `P` 个槽。不同组可以保留不同位置。两个单位质量条目
+  合成一个时共用失真分数，按位置和固定 seed 打破平局。`random` 用位置和 seed 排序，`one_per_pair` 在排序前对
+  这种二元合并只提名一个成员。淘汰时直接回收槽位，阶梯继续保有原来的质量和位置统计。attention 同时读摘要和
+  入池副本，因而给该 token 额外权重。
+- **预算和训练重放。** `log_kv_copy_pool_tokens` 指每层、每个 KV group 的槽数。分配器缩小零池配置的阶梯宽度
+  `B′`，为副本 K/V 和元数据腾出同一常驻字节预算。训练模拟 group-32 INT8，评测用实际 `direct_int8` 存储。
+  前向记录写入的槽和副本，checkpoint 重算与反向重放这些写入。“精确”指缓存存储精度下保留单 token 的 K/V。
+  [评分和选槽](litgpt/log_kv_copy_pool.py) · [字节分配](litgpt/log_kv_int8.py#L31) · [缓存重放](litgpt/log_kv_cache.py#L5732)
 
-When two unit-mass entries merge into one, each has the same distortion. Compute the pair's K and V
-contributions once and assign the same score to both. At 256 and 1,024 slots per layer and KV group,
-compare three policies on the same trace. Per-token ranking admits both members as candidates and
-breaks ties with a fixed seed. The one-per-pair policy nominates one seeded member before ranking,
-so another pair can compete for the freed slot. Other eligible singletons compete as usual. The
-random control samples uniformly from all eligible tokens before any pair filtering. Report the
-number of target tokens tied at each score cutoff and how many were kept. Multiple pairs can share
-a cutoff score. Track whether partners belong to the same value occurrence and whether the complete
-value survives in the cell. Routing neighbours can be far apart in the prompt.
+### 精确池运行命令
 
-The 32K screen ranks candidates from both sites on prompts that dense answers correctly and zero-pool
-LogKV misses. With a 33,792-position window, K=12 and `B′=740`, the cache allocates three levels. Level 0
-applies Beta. Level 1 forwards overflow to the shared tier, which has 8,880 slots per group and merges
-only once full. Routing skew determines whether it fills on a given prompt. Record the configured
-`max_seq_length`, `L_alloc` and `B′` alongside the actual prompt length. Report candidate counts,
-target first losses and retained targets separately by merge site. If no tier merge occurs, the 32K
-screen gives evidence about Beta alone. Pair the first 32K checkpoint run with a small synthetic
-case that fills the tier and forces a singleton merge. Later, a trace at the intended deployment
-length measures how often that path matters on real prompts.
-[Allocation](litgpt/log_kv_cache.py#L1008) · [Private-level overflow](litgpt/log_kv_shared.py#L106) · [Shared-tier insertion](litgpt/log_kv_shared.py#L17)
+下列各行可提交为独立 ModelArts 作业。前五组使用同一份 K12 CPT 最终 checkpoint，写完后即可并行评测。
+两组迁移评测在推理时使用 K24 路由，结果标签为 `ulysses_zero_pool_k12_checkpoint_k24_cache_probe`。
+末两组是 K24 精确池训评，正式作业使用 64 卡训练 2,000 步，smoke 使用 16 卡训练 1 步并评测每任务 1 条。
+这些作业每 8 卡处理一条序列，评测只跑 32K、64K、128K、256K、512K 和 1M 六档完整长文本套件。
+512K 和 1M 的 PPL 与 Books PPL 需要至少 1,048,576 token 的文档。
+[长文本数据准备](docs/eval-512k-1m.md) · [评测指标](docs/evaluation-metrics.md)
 
-For each missed prompt, first record whether any target value token was merged. The proposed bar is
-roughly one-third coverage of merged value tokens and at least three times the matched random
-expectation in recurring layer/group cells on at least two independent misses. Report raw counts.
-A screen yielding fewer than two misses is inconclusive. The end-to-end decision counts answers
-recovered and answers lost on the same prompts at equal resident KV bytes, including the shared tier
-and copy metadata. In the paired K12 32K evaluation, 1,024 slots recovered three answers and lost one
-on each of the numeric and UUID tasks (32 prompts each), with resident KV bytes within 0.1% of zero pool.
-[Paired screening loop](unused/niah_surprisal.py#L735) · [Resident KV bytes](docs/evaluation-metrics.md)
+下一步优先比较同一 K12 checkpoint 的三组结果。逐任务、逐长度配对统计救回和丢掉的样本：
+`0 → 1024 per_token` 衡量开启精确池的净收益，两组 `1024` 的对比检验按失真选 token 是否优于随机选择。
 
-For ModelArts, submit one job per task. Use the first command for numeric retrieval and the second
-for UUID retrieval. [Startup script](niah_diag.sh)
+```bash
+# K12 权重 + K12 缓存
+bash eval_copy_pool_k12.sh 0 per_token
+bash eval_copy_pool_k12.sh 1024 per_token
+bash eval_copy_pool_k12.sh 1024 random
+
+# K12 权重 + K24 缓存迁移评测
+bash eval_copy_pool_k24_long.sh 0
+bash eval_copy_pool_k24_long.sh 1024
+
+# K24 训评 smoke 和正式作业
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
+```
+
+32K 诊断由各卡独立筛样本，输出 `first_merge_32k_numbers.jsonl` 或 `first_merge_32k_uuid.jsonl`。
+32K 配对评测在同一 CPT checkpoint 上每任务用 32 条样本，结果按池容量写入 `evaluate/ulysses_copy_pool_k12_niah_32k/`。
 
 ```bash
 bash niah_diag.sh niah_single_2
 bash niah_diag.sh niah_single_3
-```
-
-The launcher discovers nodes using the ModelArts settings from `majob.sh`. It uses `VC_WORKER_HOSTS`
-for the rendezvous address when available and assigns torchrun rank 0 to the selected master.
-Each node uses its visible GPUs up to its ModelArts allocation, with the optional `GPUS_PER_NODE` override.
-By default the job screens at least eight prompts and assigns at least one to every GPU.
-`NIAH_SAMPLES` overrides the job-wide sample count,
-and `NIAH_FAILURES` sets the job-wide limit on distinct misses to replay (default 2).
-The primary node writes `first_merge_32k_numbers.jsonl` or `first_merge_32k_uuid.jsonl` under the
-CPT checkpoint's `evaluate/` directory. Set `NIAH_OUTPUT_TAG` to add a filename suffix for a rerun.
-
-#### Training and evaluation
-
-Set `log_kv_copy_pool_tokens` to the number of slots per layer and KV group. Set
-`log_kv_copy_pool_policy` to `per_token` (default), `one_per_pair`, or `random`.
-`log_kv_copy_pool_seed` controls tie-breaking, pair selection, and random retention.
-The same causal admission logic runs in training and evaluation. Candidates are gathered during each
-flush from private Beta and the shared tier. Each group compares them with its current pool and
-overwrites the slots it evicts. The summaries retain their original mass. Training uses a simulated
-group-32 cache. Evaluation uses the `direct_int8` cache and defaults to whole-prompt prefill when
-copy admission is enabled. The 2K attention and cache commits occur inside each layer.
-[Admission and selection](litgpt/log_kv_copy_pool.py) · [Evaluation prefill](eval.py#L1732)
-
-Pass the zero-pool width as `log_kv_B_prime`. The allocator finds the largest width within the same
-resident byte ceiling for the chosen storage mode, including shared-tier rows, positions, scores,
-validity and any group offsets. At the 33,792-position K=12 evaluation reference with eight KV
-groups, 256 and 1,024 slots per group give widths of 733 and 712 from a zero-pool width of 740.
-[Budget calculation](litgpt/log_kv_int8.py#L7)
-
-Forward records the changed pool slots and their stored payloads alongside the existing merge
-decisions. Activation checkpoint recompute and backward restore those writes. Copies are detached
-historical KV. The evaluation experiment compares answer recovery against losses on the same
-checkpoint and prompts. The diagnostic accepts `--copy-seed` to match the evaluation priorities.
-The paired zero-pool and copy-pool launcher uses the same layer-major prefill for all pool sizes.
-[Replay path](litgpt/log_kv_cache.py#L5732) · [Replay and causal-attention tests](tests/test_log_kv_copy_pool.py)
-
-The frozen-checkpoint transfer probe uses weights trained with K12 and a zero pool.
-Run `bash eval_copy_pool_k24_long.sh 0` and `bash eval_copy_pool_k24_long.sh 1024` to compare
-pool sizes with K24 routing held fixed at inference. Report these results as a K12-to-K24 transfer
-probe. Its output tag is `ulysses_zero_pool_k12_checkpoint_k24_cache_probe`.
-
-For a matched K12 checkpoint and K12 cache, submit the three commands below as separate
-ModelArts jobs. Each runs the six long-context passes with eight GPUs per sequence and
-layer-major prefill. The result directories include both the pool size and the selection policy.
-
-```bash
-bash eval_copy_pool_k12.sh 0 per_token
-bash eval_copy_pool_k12.sh 1024 per_token
-bash eval_copy_pool_k12.sh 1024 random
-```
-
-The matched K24 runs use eight ranks per sequence for training and post-training evaluation, with
-1,024 copy slots per layer and KV group. The evaluation YAML selects layer-major prefill
-with `eval_prefill_chunk: 0`. Both run only the six long-context passes from 32K to 1M.
-Both runs use the full long-context suite. The 16-GPU smoke takes one 256K optimizer step,
-saves a separate checkpoint, then evaluates one sample per supported task at each length.
-At 512K and 1M, the PPL and book-curve datasets both require documents of at least 1,048,576 tokens.
-See [long-context data preparation](docs/eval-512k-1m.md).
-
-```bash
-bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
-bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml
-```
-
-```bash
-GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_copy_pool_smoke.yaml
 bash eval_copy_pool.sh 0
 bash eval_copy_pool.sh 256
 bash eval_copy_pool.sh 1024
 ```
-
-Submit one job for each pool size. Each job screens 32 samples per NIAH task on the same CPT
-checkpoint and uses all allocated GPUs visible on its ModelArts nodes. Results share
-`evaluate/ulysses_copy_pool_k12_niah_32k/` and use filenames beginning with `eval_results_p0_`,
-`eval_results_p256_`, or `eval_results_p1024_`.
 
 ### 重放与训练计时
 
