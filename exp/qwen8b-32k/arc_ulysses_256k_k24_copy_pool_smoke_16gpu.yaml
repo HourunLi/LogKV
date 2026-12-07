@@ -1,0 +1,15 @@
+config: arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
+expid: qwen8b-256k-ulysses-k24-copy-pool-smoke-16gpu
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k24-copy-pool-smoke-16gpu
+merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen8b-256k-ulysses-k24-copy-pool-smoke-16gpu
+
+expected_world_size: 16
+global_batch_size: 2
+max_steps: 1
+ulysses_selection_size: 2
+warmup_steps: 0
+auto_resume: false
+save_ckpt: true
+enable_tensorboard: false
+
+post_train_eval_config: eval_ulysses_k24_copy_pool_smoke_16gpu.yaml

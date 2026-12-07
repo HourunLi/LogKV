@@ -86,25 +86,11 @@ print(f"GPU detection: visible={visible}, MA_NUM_GPUS={allocated}, using={select
 print(selected)
 PY_GPU_COUNT
 ) || exit 1
-NUM_NODES=${MA_NUM_HOSTS:-${GROUP_WORLD_SIZE:-1}}
-MASTER_ADDR=${MASTER_ADDR:-localhost}
-if [ -n "${MA_VJ_NAME:-}" ]; then
-    MASTER_ADDR="${MA_VJ_NAME}-${MA_TASK_NAME}-${MA_MASTER_INDEX:-0}.${MA_VJ_NAME}"
-fi
+source "$(dirname -- "${BASH_SOURCE[0]}")/modelarts_nodes.sh" || exit 1
 MASTER_PORT=${MASTER_PORT:-6000}
-NODE_RANK=${VC_TASK_INDEX:-${NODE_RANK:-${GROUP_RANK:-0}}}
 
-for name in GPUS_PER_NODE NUM_NODES NODE_RANK MASTER_PORT; do
-    value=${!name}
-    if [[ -z "${value}" || "${value}" == *[!0-9]* ]]; then
-        echo "❌ 致命错误：${name} 必须是非负整数，当前值为 '${value}'"
-        exit 1
-    fi
-done
-
-if [ "${NUM_NODES}" -gt 1 ] && [ "${MASTER_ADDR}" = "localhost" ]; then
-    echo "❌ 致命错误：NUM_NODES=${NUM_NODES} 但 MASTER_ADDR=localhost。"
-    echo "   多节点 torchrun 必须使用所有节点可访问的 master 地址；否则每个节点会各自组成 world_size=${GPUS_PER_NODE}。"
+if [[ ! ${MASTER_PORT} =~ ^[0-9]+$ ]]; then
+    echo "❌ 致命错误：MASTER_PORT 必须是非负整数，当前值为 '${MASTER_PORT}'"
     exit 1
 fi
 
@@ -672,10 +658,10 @@ if [ -n "${POST_TRAIN_EVAL_CONFIG}" ]; then
         exit 1
     fi
     echo "🧭 [Node ${NODE_RANK}] CPT 已完成，按 ${POST_TRAIN_EVAL_CONFIG} 启动评测。"
-    # eval.sh prepends the same CUDA and library paths before launching.
+    # eval.sh prepends the runtime paths and resolves the torchrun rank from the original node index.
     PATH="${PATH#/usr/local/cuda-12.8/bin:}" \
         LD_LIBRARY_PATH="${LD_LIBRARY_PATH#/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64:}" \
-        PYTHON_BIN="${PYTHON_BIN}" GPUS_PER_NODE="${GPUS_PER_NODE}" \
+        PYTHON_BIN="${PYTHON_BIN}" GPUS_PER_NODE="${GPUS_PER_NODE}" NODE_RANK="${NODE_INDEX}" \
         EVAL_MASTER_PORT="${EVAL_MASTER_PORT}" NIAH_MASTER_PORT="${NIAH_MASTER_PORT}" \
         EVAL_CHECKPOINT_DIR="${SAVE_DIR}" EVAL_SUITES="${EVAL_SUITES:-${CONFIG_POST_TRAIN_EVAL_SUITES}}" \
         exec bash eval.sh "${POST_TRAIN_EVAL_CONFIG}"

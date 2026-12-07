@@ -1,0 +1,4 @@
+config: eval_ulysses_k24_copy_pool.yaml
+eval_tag: ulysses_copy_pool_k24_smoke_16gpu
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k24-copy-pool-smoke-16gpu
+long_limit: 1

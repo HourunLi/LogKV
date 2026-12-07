@@ -32,7 +32,7 @@ else
     fi
     case "${MASTER_ADDR:-}" in
         ''|localhost|127.*|0.0.0.0|::|::1|\[::1\])
-            echo "Multi-node diagnostics require a master address reachable from every node. Set VC_WORKER_HOSTS, MA_VJ_NAME and MA_TASK_NAME, or MASTER_ADDR." >&2
+            echo "Multi-node jobs require a master address reachable from every node. Set VC_WORKER_HOSTS, MA_VJ_NAME and MA_TASK_NAME, or MASTER_ADDR." >&2
             return 1 ;;
     esac
     # torchrun starts the TCP store on rank 0. Put it on the advertised master node.

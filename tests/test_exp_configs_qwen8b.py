@@ -36,6 +36,7 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         expected_batch = {
             "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
             "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml": 8,
+            "arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml": 2,
             "arc_ulysses_256k_copy_pool_smoke.yaml": 1,
             "arc_ulysses_256k_smoke_batch1.yaml": 1,
             "arc_ulysses_256k_smoke_batch1_eval.yaml": 1,
@@ -55,18 +56,36 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
     assert not leftovers, leftovers
 
 
-def test_k24_copy_pool_train_and_post_train_eval_use_the_same_recipe():
-    train = resolve(QWEN8B / "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml")
+@pytest.mark.parametrize(("train_file", "ranks", "steps", "limit"), [
+    ("arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml", 64, 2000, 100),
+    ("arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml", 16, 1, 1),
+])
+def test_k24_copy_pool_train_and_post_train_eval_use_the_same_recipe(train_file, ranks, steps, limit):
+    train = resolve(QWEN8B / train_file)
     evaluation = resolve(QWEN8B / train["post_train_eval_config"])
-    assert train["expected_world_size"] == 64
-    assert train["context_length"] == 262144 and train["max_steps"] == 2000 and train["save_ckpt"]
+    assert train["expected_world_size"] == ranks
+    assert train["global_batch_size"] == ranks // 8
+    assert train["context_length"] == 262144 and train["max_steps"] == steps and train["save_ckpt"]
     assert train["ulysses_selection_size"] == train["global_batch_size"] * train["max_steps"]
     assert train["save_path"] == evaluation["save_path"]
     for config in (train, evaluation):
         assert config["ulysses_size"] == 8
         assert config["log_kv_cluster_k_max"] == 24 and config["log_kv_B_prime"] == 370
         assert config["log_kv_copy_pool_tokens"] == 1024 and config["log_kv_copy_pool_policy"] == "per_token"
+        assert config["log_kv_copy_pool_seed"] == 0
     assert evaluation["eval_prefill_chunk"] == 0 and evaluation["log_kv_budget_mode"] == "direct_int8"
+    assert evaluation["eval_main"] is False
+    assert evaluation["benchmark"] == evaluation["niah_benchmark"] == "none"
+    assert evaluation["eval_lengths"] == ["32k", "64k", "128k", "256k", "512k", "1m"]
+    assert train["eval_suites"] == evaluation["eval_suites"] == [
+        "ruler", "babilong", "ppl", "books", "turns", "longbench2", "infinitebench",
+    ]
+    assert evaluation["long_limit"] == limit
+
+    if steps == 1:
+        formal = resolve(QWEN8B / "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml")
+        assert train["save_path"] != formal["save_path"]
+        assert train["merged_state_staging_dir"] != formal["merged_state_staging_dir"]
 
 
 def test_8b_batch_is_valid_for_64_ranks():

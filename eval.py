@@ -2952,7 +2952,7 @@ def main(
                             gen_df.to_excel(writer, sheet_name="generate_until", index=False)
                             # 按 prompt 长度分桶统计
                             gen_df["prompt_bucket"] = pd.cut(gen_df["prompt_len"],
-                                bins=[0, 1024, 4096, 8192, 16384, 32768, 999999],
+                                bins=[0, 1024, 4096, 8192, 16384, 32768, float("inf")],
                                 labels=["0-1K", "1K-4K", "4K-8K", "8K-16K", "16K-32K", "32K+"])
                             summary = pd.DataFrame([
                                 {"prompt_bucket": str(bucket), **summarize_inference_metrics(

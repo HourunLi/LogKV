@@ -234,11 +234,17 @@ checkpoint and prompts. The diagnostic accepts `--copy-seed` to match the evalua
 The paired zero-pool and copy-pool launcher uses the same layer-major prefill for all pool sizes.
 [Replay path](litgpt/log_kv_cache.py#L5732) · [Replay and causal-attention tests](tests/test_log_kv_copy_pool.py)
 
-The 64-GPU K24 run uses eight ranks per sequence for training and post-training evaluation, with
-1,024 copy slots per layer and KV group. The evaluation YAML specifies whole-prompt prefill.
+Both K24 runs use eight ranks per sequence for training and post-training evaluation, with
+1,024 copy slots per layer and KV group. The evaluation YAML selects layer-major prefill
+with `eval_prefill_chunk: 0`. Both run only the six long-context passes from 32K to 1M.
+Both runs use the full long-context suite. The 16-GPU smoke takes one 256K optimizer step,
+saves a separate checkpoint, then evaluates one sample per supported task at each length.
+At 512K and 1M, the PPL and book-curve datasets both require documents of at least 1,048,576 tokens.
+See [long-context data preparation](docs/eval-512k-1m.md).
 
 ```bash
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml
 ```
 
 ```bash
