@@ -35,6 +35,8 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         expected_batch = 16 if name.startswith(("arc_v2_", "eval_v2_final", "arc_ulysses_", "eval_ulysses_")) else 128
         expected_batch = {
             "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
+            "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml": 8,
+            "arc_ulysses_256k_copy_pool_smoke.yaml": 1,
             "arc_ulysses_256k_smoke_batch1.yaml": 1,
             "arc_ulysses_256k_smoke_batch1_eval.yaml": 1,
             "arc_ulysses_256k_smoke_batch4.yaml": 4,
@@ -51,6 +53,20 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         assert cfg["log_kv_dense_mode"] is True
     leftovers = [f"{k}={v}" for k, v in cfg.items() if "1.7b" in str(v).lower()]
     assert not leftovers, leftovers
+
+
+def test_k24_copy_pool_train_and_post_train_eval_use_the_same_recipe():
+    train = resolve(QWEN8B / "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml")
+    evaluation = resolve(QWEN8B / train["post_train_eval_config"])
+    assert train["expected_world_size"] == 64
+    assert train["context_length"] == 262144 and train["max_steps"] == 2000 and train["save_ckpt"]
+    assert train["ulysses_selection_size"] == train["global_batch_size"] * train["max_steps"]
+    assert train["save_path"] == evaluation["save_path"]
+    for config in (train, evaluation):
+        assert config["ulysses_size"] == 8
+        assert config["log_kv_cluster_k_max"] == 24 and config["log_kv_B_prime"] == 370
+        assert config["log_kv_copy_pool_tokens"] == 1024 and config["log_kv_copy_pool_policy"] == "per_token"
+    assert evaluation["eval_prefill_chunk"] == 0 and evaluation["log_kv_budget_mode"] == "direct_int8"
 
 
 def test_8b_batch_is_valid_for_64_ranks():

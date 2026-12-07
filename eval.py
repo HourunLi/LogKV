@@ -1273,6 +1273,7 @@ class LogKVLM(LM):
         process_group=None,
         arch_name: str | None = None,
         ulysses_size: int = 1,
+        eval_prefill_chunk: int | None = None,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1281,6 +1282,9 @@ class LogKVLM(LM):
         self.log_kv_B = log_kv_B
         self.log_kv_recent_size = log_kv_recent_size
         self.log_kv_prefill_block = log_kv_prefill_block
+        self.eval_prefill_chunk = None if eval_prefill_chunk is None else int(eval_prefill_chunk)
+        if self.eval_prefill_chunk is not None and self.eval_prefill_chunk < 0:
+            raise ValueError("eval_prefill_chunk must be non-negative")
         self.log_kv_second_order_scale = float(log_kv_second_order_scale)
         self.log_kv_dense_mode = bool(log_kv_dense_mode)
         if swa_window_size is not None and (swa_window_size < 0 or log_kv_dense_mode):
@@ -1730,13 +1734,16 @@ class LogKVLM(LM):
     # 🌟 核心 1：PPL 与 选择题评测
     # ==========================================
     def _prefill_chunk(self) -> int:
-        """Tokens per forward when a long input enters the LogKV cache (LOGKV_EVAL_PREFILL_CHUNK, default 32768;
-        0 = one forward). The cache streams, so chunked input gives bit-identical logits (tests/test_eval_compression.py),
-        and the activations stay bounded. Dense 256K uses bounded chunks with fused lower-right causal attention."""
+        """Tokens per outer prefill forward. Zero sends the whole prompt through the model once."""
         if getattr(self, "log_kv_dense_mode", False):
             return 2048 if getattr(self, "_dense_256k_eval", False) else 0
-        default = "0" if getattr(self, "log_kv_copy_pool_tokens", 0) else "32768"
-        return int(os.environ.get("LOGKV_EVAL_PREFILL_CHUNK", default))
+        override = os.environ.get("LOGKV_EVAL_PREFILL_CHUNK")
+        if override is not None:
+            return int(override)
+        configured = getattr(self, "eval_prefill_chunk", None)
+        if configured is not None:
+            return configured
+        return 0 if getattr(self, "ulysses", None) is not None or getattr(self, "log_kv_copy_pool_tokens", 0) else 32768
 
     def _forward(self, tokens, start, lm_head_start):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks
@@ -2279,6 +2286,7 @@ def main(
     # false = 默认 LogKV 压缩注意力路径。dense 模式只用于手动基线对比。
     log_kv_dense_mode: bool = False,
     ulysses_size: int = 1,
+    eval_prefill_chunk: int | None = None,
     # None = LogKV; 0 = SWA matched to LogKV's allocated cache bytes; >0 = explicit window.
     swa_window_size: int | None = None,
     log_kv_B: int = 512,
@@ -2442,6 +2450,7 @@ def main(
     metadata = _o("metadata", metadata)
     log_kv_dense_mode = bool(_o("log_kv_dense_mode", log_kv_dense_mode))
     ulysses_size = int(_o("ulysses_size", ulysses_size))
+    eval_prefill_chunk = _o("eval_prefill_chunk", eval_prefill_chunk)
     if ulysses_size < 1:
         raise ValueError("ulysses_size must be positive")
     swa_window_size = _o("swa_window_size", swa_window_size)
@@ -2710,6 +2719,7 @@ def main(
             tokenizer_dir=tokenizer_dir,
             process_group=eval_group,
             ulysses_size=ulysses_size,
+            eval_prefill_chunk=eval_prefill_chunk,
         )
         if metadata and metadata.get("pretrained") == requested_checkpoint_dir:
             # RULER and long-text datasets load the same tokenizer as the LM.
@@ -2843,6 +2853,7 @@ def main(
                     "log_kv_B": log_kv_B,
                     "log_kv_recent_size": log_kv_recent_size,
                     "ulysses_size": ulysses_size,
+                    "eval_prefill_chunk": lm_model._prefill_chunk(),
                     "log_kv_prefill_block": log_kv_prefill_block,
                     "log_kv_second_order_scale": log_kv_second_order_scale,
                     "metadata": metadata,

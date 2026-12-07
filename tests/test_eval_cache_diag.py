@@ -221,6 +221,8 @@ BENCHMARKS=social_iqa
 NIAH_BENCHMARKS=niah_single_1
 NODE_RANK=1
 SAVE_DIR="/checkpoint with spaces"
+EVAL_OUTPUT_DIR="/results with spaces/long256k"
+EVAL_OUTPUT_BASENAME=eval_results_p1024.json
 selected_python() { printf 'CALL'; printf ' <%s>' "$@"; printf '\\n'; }
 torchrun() { echo WRONG_INTERPRETER; return 99; }
 '''
@@ -228,6 +230,7 @@ torchrun() { echo WRONG_INTERPRETER; return 99; }
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.count("CALL <-m> <torch.distributed.run>") == 2
     assert result.stdout.count("</checkpoint with spaces>") >= 2
+    assert result.stdout.count("<--output_path> </results with spaces/long256k/eval_results_p1024.json>") == 2
     assert "WRONG_INTERPRETER" not in result.stdout
 
 

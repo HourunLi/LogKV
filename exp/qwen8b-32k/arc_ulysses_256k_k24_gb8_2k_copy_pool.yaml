@@ -1,0 +1,13 @@
+config: arc_ulysses_256k_k12_gb8_2k.yaml
+expid: qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
+merged_state_staging_dir: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/_fsdp_staging-qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
+tensorboard_root: /home/ma-user/work/bucket-pangu-green/lihourun/tb/qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
+
+log_kv_cluster_k_max: 24
+log_kv_B_prime: 370
+log_kv_copy_pool_tokens: 1024
+log_kv_copy_pool_policy: per_token
+log_kv_copy_pool_seed: 0
+
+post_train_eval_config: eval_ulysses_k24_copy_pool.yaml

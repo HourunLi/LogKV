@@ -218,8 +218,7 @@ tokenizer_dir = os.environ.get("EVAL_TOKENIZER_DIR") or cfg.get("tokenizer_dir")
 # eval_tag: methods evaluated on one checkpoint (baseline, word_first, query, ...) each get their own folder,
 # <save_path>/evaluate/<eval_tag>, instead of sharing <save_path>/evaluate; an explicit output_path wins.
 output_path = cfg.get("output_path") or os.path.join(save_dir, "evaluate", *([str(cfg["eval_tag"])] if cfg.get("eval_tag") else []))
-if not cfg.get("output_path") and os.environ.get("EVAL_RESULT_BASENAME"):
-    output_path = os.path.join(output_path, os.environ["EVAL_RESULT_BASENAME"])
+result_basename = None if cfg.get("output_path") else os.environ.get("EVAL_RESULT_BASENAME")
 benchmark = cfg.get("benchmark") or ""
 
 try:
@@ -239,10 +238,12 @@ for path in (tokenizer_dir, save_dir, resume_dir, ckpt_dir, os.path.join("checkp
 emit("SAVE_DIR", save_dir)
 emit("EVAL_ARCH_NAME", cfg.get("arch_name") or "")
 emit("EVAL_OUTPUT_DIR", output_path)
+emit("EVAL_OUTPUT_BASENAME", result_basename)
 emit("CONFIG_BENCHMARKS", benchmark)
 emit("LOG_KV_B", value_or("log_kv_B", 512))
 emit("LOG_KV_RECENT", value_or("log_kv_recent_size", 1024))
 emit("LOG_KV_PREFILL", value_or("log_kv_prefill_block", 256))
+emit("EVAL_PREFILL_CHUNK", cfg.get("eval_prefill_chunk"))
 emit("LOG_KV_SECOND_ORDER_SCALE", value_or("log_kv_second_order_scale", 1.0))
 emit("LOG_KV_DENSE_MODE", str(bool(cfg.get("log_kv_dense_mode", False))).lower())
 emit("ULYSSES_SIZE", int(value_or("ulysses_size", 1)))
@@ -462,6 +463,9 @@ done
 
 LOG_KV_ARG_LIST=(--log_kv_dense_mode "${LOG_KV_DENSE_MODE}" --log_kv_B "${LOG_KV_B}" --log_kv_recent_size "${LOG_KV_RECENT}" --log_kv_prefill_block "${LOG_KV_PREFILL}")
 LOG_KV_ARG_LIST+=(--ulysses_size "${ULYSSES_SIZE}")
+if [ -n "${EVAL_PREFILL_CHUNK}" ]; then
+    LOG_KV_ARG_LIST+=(--eval_prefill_chunk "${EVAL_PREFILL_CHUNK}")
+fi
 if [ -n "${EVAL_ARCH_NAME}" ]; then
     LOG_KV_ARG_LIST+=(--arch_name "${EVAL_ARCH_NAME}")
 fi
@@ -717,6 +721,10 @@ if [ -n "${EVAL_LENGTHS}" ]; then
 fi
 # The main stage, then the NIAH stage, with the current task lists, lengths, output dir and PASS_ARGS.
 run_stages() {
+    local output_path=${EVAL_OUTPUT_DIR}
+    if [ -n "${EVAL_OUTPUT_BASENAME}" ]; then
+        output_path="${output_path%/}/${EVAL_OUTPUT_BASENAME}"
+    fi
     echo "Main benchmarks: ${BENCHMARKS}"
     echo "NIAH benchmarks: ${NIAH_BENCHMARKS}"
     # RULER / NIAH context lengths: the YAML's eval_max_seq_lengths (default 1K-32K).
@@ -739,7 +747,7 @@ run_stages() {
             eval.py \
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${BENCHMARKS}" \
-            --output_path "${EVAL_OUTPUT_DIR}" \
+            --output_path "${output_path}" \
             "${MAIN_METADATA_ARGS[@]}" \
             "${LOG_KV_ARG_LIST[@]}" \
             "${PASS_ARGS[@]}" \
@@ -766,7 +774,7 @@ run_stages() {
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${NIAH_BENCHMARKS}" \
             --metadata "${META}" \
-            --output_path "${EVAL_OUTPUT_DIR}" \
+            --output_path "${output_path}" \
             "${LOG_KV_ARG_LIST[@]}" \
             "${PASS_ARGS[@]}" \
             ${DIAG_ARGS} \

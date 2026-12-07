@@ -1,0 +1,7 @@
+config: eval_ulysses_k24.yaml
+eval_tag: ulysses_copy_pool_k24
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
+eval_prefill_chunk: 0
+log_kv_copy_pool_tokens: 1024
+log_kv_copy_pool_policy: per_token
+log_kv_copy_pool_seed: 0

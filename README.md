@@ -123,12 +123,11 @@ CPT checkpoint. With eight ranks per request, weights are replicated and KV grou
 two all-to-all exchanges per layer per model call. Single-token decode uses one all-gather per layer.
 [Single-GPU reference](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) · [Grouped evaluation](exp/qwen8b-32k/eval_ulysses_k12.yaml)
 
-LogKV evaluation sends up to 32,768 prompt tokens through all layers in each model call by default.
-Set `LOGKV_EVAL_PREFILL_CHUNK=0` to send the whole prompt through layer 1, then layer 2, and so on.
-Within a layer, attention still reads and commits successive 2K blocks in causal order. At 256K this
-changes eight outer calls to one, with larger activation and communication buffers. Use the maximum-rank
-peak to assess fit and time prefill separately from autoregressive decode. A single GPU can serve more
-independent requests when the context fits. Grouped evaluation also supports long individual requests.
+Ulysses LogKV evaluation defaults to `eval_prefill_chunk: 0`, which sends the whole prompt through the
+model in one forward. Each layer reads and commits successive 2K blocks in causal order. The existing
+zero-pool Ulysses presets specify `32768` to reproduce their chunked prefill. `LOGKV_EVAL_PREFILL_CHUNK`
+can override the setting for an individual run. At 256K, whole-prompt prefill uses one outer forward
+with larger activation and communication buffers. Assess fit using the maximum-rank peak.
 [Prefill switch](eval.py#L1732) · [Layer-local attention](litgpt/model.py#L1659) · [Memory metrics](docs/evaluation-metrics.md)
 
 The 8B zero-pool presets use attach routing, adaptive Beta, post-RoPE keys and a top tier shared by
@@ -232,9 +231,15 @@ Forward records the changed pool slots and their stored payloads alongside the e
 decisions. Activation checkpoint recompute and backward restore those writes. Copies are detached
 historical KV. The evaluation experiment compares answer recovery against losses on the same
 checkpoint and prompts. The diagnostic accepts `--copy-seed` to match the evaluation priorities.
-Use `LOGKV_EVAL_PREFILL_CHUNK=0` for the paired zero-pool and copy-pool evaluation at longer contexts
-to align their prefill layout.
+The paired zero-pool and copy-pool launcher uses the same layer-major prefill for all pool sizes.
 [Replay path](litgpt/log_kv_cache.py#L5732) · [Replay and causal-attention tests](tests/test_log_kv_copy_pool.py)
+
+The 64-GPU K24 run uses eight ranks per sequence for training and post-training evaluation, with
+1,024 copy slots per layer and KV group. The evaluation YAML specifies whole-prompt prefill.
+
+```bash
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
+```
 
 ```bash
 GPUS_PER_NODE=8 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_copy_pool_smoke.yaml
