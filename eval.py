@@ -2816,8 +2816,9 @@ def main(
                 print(f"🔬 诊断汇总已保存到: {diag_file}")
 
             # 🌟 第一步：立即保存原始 results 对象，便于后续恢复
-            results_cache_file = Path("eval_results_cache.json")
+            results_cache_file = Path(os.environ.get("EVAL_RESULTS_CACHE_FILE") or "eval_results_cache.json").expanduser()
             try:
+                results_cache_file.parent.mkdir(parents=True, exist_ok=True)
                 with open(results_cache_file, "w", encoding="utf-8") as f:
                     json.dump(results, f, indent=2, ensure_ascii=False, cls=SafeJSONEncoder)
                 print(f"💾 原始 results 已缓存到: {results_cache_file}")

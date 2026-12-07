@@ -162,20 +162,20 @@ def test_copy_pool_launcher_requires_pool_and_leaves_gpu_detection_to_eval(tmp_p
 def test_k24_long_copy_pool_launcher_passes_only_long_eval(tmp_path, pool):
     shutil.copyfile(ROOT / "eval_copy_pool_k24_long.sh", tmp_path / "eval_copy_pool_k24_long.sh")
     (tmp_path / "eval.sh").write_text(
-        'test -z "${GPUS_PER_NODE:-}${LITGPT_EXPECTED_WORLD_SIZE:-}${LOGKV_EVAL_PREFILL_CHUNK:-}$LIMIT" || exit 1\n'
+        'test -z "${GPUS_PER_NODE:-}${LITGPT_EXPECTED_WORLD_SIZE:-}${LOGKV_EVAL_PREFILL_CHUNK:-}$LIMIT$REPAIR_HF_CACHE" || exit 1\n'
         'printf "%s\\n" "$EVAL_CHECKPOINT_DIR" "$EVAL_MAIN" "$EVAL_LENGTHS" "$EVAL_SUITES" '
-        '"$NIAH_ONLY" "$DIAG_ARGS" "$EVAL_RESULT_BASENAME" "$EVAL_BARRIER_TAG" "$1"\n'
+        '"$NIAH_ONLY" "$DIAG_ARGS" "$EVAL_RESULT_BASENAME" "$EVAL_BARRIER_TAG" "$EVAL_RESULTS_CACHE_FILE" "$1"\n'
     )
     args = [] if pool is None else [pool]
     env = dict(os.environ, GPUS_PER_NODE="1", LITGPT_EXPECTED_WORLD_SIZE="2", LOGKV_EVAL_PREFILL_CHUNK="32768",
-               LIMIT="32", NIAH_ONLY="1", EVAL_MAIN="1", EVAL_LENGTHS="none")
+               LIMIT="32", NIAH_ONLY="1", EVAL_MAIN="1", EVAL_LENGTHS="none", REPAIR_HF_CACHE="1", MA_VJ_NAME="job-a")
     result = subprocess.run(["bash", "eval_copy_pool_k24_long.sh", *args], cwd=tmp_path, env=env,
                             capture_output=True, text=True)
     if pool in (None, "256"):
         assert result.returncode == 2 and "Usage:" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
-        checkpoint, main, lengths, suites, niah_only, diag, basename, barrier, config = result.stdout.splitlines()[1:]
+        checkpoint, main, lengths, suites, niah_only, diag, basename, barrier, cache, config = result.stdout.splitlines()[1:]
         assert checkpoint.endswith("/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k")
         assert (main, lengths, suites, niah_only) == (
             "0", "32k,64k,128k,256k,512k,1m", "ruler,babilong,ppl,books,turns,longbench2,infinitebench", "0"
@@ -184,3 +184,4 @@ def test_k24_long_copy_pool_launcher_passes_only_long_eval(tmp_path, pool):
             f"--log_kv_copy_pool_tokens {pool}", f"eval_results_p{pool}.json", f"k24_long_copy_pool_{pool}",
             "exp/qwen8b-32k/eval_ulysses_k24_copy_pool.yaml"
         )
+        assert cache == f"{checkpoint}/evaluate/ulysses_copy_pool_k24/eval_results_cache_p{pool}_job-a.json"

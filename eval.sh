@@ -725,6 +725,12 @@ run_stages() {
     if [ -n "${EVAL_OUTPUT_BASENAME}" ]; then
         output_path="${output_path%/}/${EVAL_OUTPUT_BASENAME}"
     fi
+    local ruler_output_path=${output_path}
+    if [ -n "${EVAL_LENGTHS}" ] && [[ ${EVAL_OUTPUT_BASENAME} == *.json ]]; then
+        # Both stages can finish in the same second within one length directory.
+        ruler_output_path="${output_path%.json}_ruler.json"
+        output_path="${output_path%.json}_long_tasks.json"
+    fi
     echo "Main benchmarks: ${BENCHMARKS}"
     echo "NIAH benchmarks: ${NIAH_BENCHMARKS}"
     # RULER / NIAH context lengths: the YAML's eval_max_seq_lengths (default 1K-32K).
@@ -774,7 +780,7 @@ run_stages() {
             --checkpoint_dir "${SAVE_DIR}" \
             --benchmark "${NIAH_BENCHMARKS}" \
             --metadata "${META}" \
-            --output_path "${output_path}" \
+            --output_path "${ruler_output_path}" \
             "${LOG_KV_ARG_LIST[@]}" \
             "${PASS_ARGS[@]}" \
             ${DIAG_ARGS} \

@@ -8,7 +8,7 @@ case "$#:${1:-}" in
     *) echo "Usage: bash eval_copy_pool_k24_long.sh {0|1024}" >&2; exit 2 ;;
 esac
 
-unset GPUS_PER_NODE LITGPT_EXPECTED_WORLD_SIZE LOGKV_EVAL_PREFILL_CHUNK LIMIT LONG_EVAL_LIMIT
+unset GPUS_PER_NODE LITGPT_EXPECTED_WORLD_SIZE LOGKV_EVAL_PREFILL_CHUNK LIMIT LONG_EVAL_LIMIT REPAIR_HF_CACHE
 export EVAL_CHECKPOINT_DIR=/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k
 export EVAL_LENGTHS=32k,64k,128k,256k,512k,1m
 export EVAL_MAIN=0
@@ -17,6 +17,7 @@ export YARN_MODE=per_length
 export NIAH_ONLY=0
 export EVAL_BARRIER_TAG="k24_long_copy_pool_$1"
 export EVAL_RESULT_BASENAME="eval_results_p$1.json"
+export EVAL_RESULTS_CACHE_FILE="${EVAL_CHECKPOINT_DIR}/evaluate/ulysses_copy_pool_k24/eval_results_cache_p${1}_${MA_VJ_NAME:-local}.json"
 export DIAG_ARGS="--log_kv_copy_pool_tokens $1"
 
 echo "K24 long-context evaluation on the K12 CPT checkpoint: P=$1"
