@@ -182,6 +182,6 @@ def test_k24_long_copy_pool_launcher_passes_only_long_eval(tmp_path, pool):
         )
         assert (diag, basename, barrier, config) == (
             f"--log_kv_copy_pool_tokens {pool}", f"eval_results_p{pool}.json", f"k24_long_copy_pool_{pool}",
-            "exp/qwen8b-32k/eval_ulysses_k24_copy_pool.yaml"
+            "exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_cache_probe.yaml"
         )
-        assert cache == f"{checkpoint}/evaluate/ulysses_copy_pool_k24/eval_results_cache_p{pool}_job-a.json"
+        assert cache == f"{checkpoint}/evaluate/ulysses_zero_pool_k12_checkpoint_k24_cache_probe/eval_results_cache_p{pool}_job-a.json"

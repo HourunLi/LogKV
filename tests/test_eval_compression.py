@@ -299,10 +299,10 @@ def test_long_inputs_enter_the_logkv_cache_in_chunks_with_the_same_result(wrappe
     assert lm._prefill_chunk() == 0  # dense keeps one forward
 
 
-def test_ulysses_prefill_defaults_to_one_forward_and_accepts_explicit_chunks(wrapper_class, monkeypatch):
+def test_logkv_prefill_defaults_to_one_forward_and_prefers_config_over_environment(wrapper_class, monkeypatch):
     monkeypatch.delenv("LOGKV_EVAL_PREFILL_CHUNK", raising=False)
     lm = wrapper_class()
-    assert lm._prefill_chunk() == 32768
+    assert lm._prefill_chunk() == 0
     lm.ulysses = object()
     assert lm._prefill_chunk() == 0
     lm.eval_prefill_chunk = 32768
@@ -310,4 +310,6 @@ def test_ulysses_prefill_defaults_to_one_forward_and_accepts_explicit_chunks(wra
     lm.eval_prefill_chunk = 0
     assert lm._prefill_chunk() == 0
     monkeypatch.setenv("LOGKV_EVAL_PREFILL_CHUNK", "2048")
+    assert lm._prefill_chunk() == 0
+    lm.eval_prefill_chunk = None
     assert lm._prefill_chunk() == 2048

@@ -1384,6 +1384,8 @@ class LogKVLM(LM):
             print(f"🧩 Inference MLP chunk: {chunk} tokens (0 = full sequence); attention/KV policy is unchanged")
             if self._dense_256k_eval:
                 print(f"🧩 Dense 256K: {self._prefill_chunk()} tokens per forward, fused GQA, full KV")
+            elif not self.log_kv_dense_mode:
+                print(f"🧩 LogKV eval_prefill_chunk={self._prefill_chunk()} (0 = layer-major prefill)", flush=True)
 
         # ==========================================
         self.log_kv_semantic_s_h = (
@@ -1737,13 +1739,10 @@ class LogKVLM(LM):
         """Tokens per outer prefill forward. Zero sends the whole prompt through the model once."""
         if getattr(self, "log_kv_dense_mode", False):
             return 2048 if getattr(self, "_dense_256k_eval", False) else 0
-        override = os.environ.get("LOGKV_EVAL_PREFILL_CHUNK")
-        if override is not None:
-            return int(override)
         configured = getattr(self, "eval_prefill_chunk", None)
         if configured is not None:
             return configured
-        return 0 if getattr(self, "ulysses", None) is not None or getattr(self, "log_kv_copy_pool_tokens", 0) else 32768
+        return int(os.environ.get("LOGKV_EVAL_PREFILL_CHUNK", "0"))
 
     def _forward(self, tokens, start, lm_head_start):
         """``self.model`` on ``tokens`` at positions start..start+T-1, logits from ``lm_head_start`` on, in chunks

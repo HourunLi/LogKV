@@ -88,6 +88,30 @@ def test_k24_copy_pool_train_and_post_train_eval_use_the_same_recipe(train_file,
         assert train["merged_state_staging_dir"] != formal["merged_state_staging_dir"]
 
 
+@pytest.mark.parametrize(("pool", "policy"), [(0, "per_token"), (1024, "per_token"), (1024, "random")])
+def test_matched_k12_long_eval_launch(tmp_path, pool, policy):
+    launcher = "eval_copy_pool_k12.sh"
+    shutil.copyfile(EXP.parent / launcher, tmp_path / launcher)
+    (tmp_path / "eval.sh").write_text(
+        'test -z "$DIAG_ARGS$LIMIT$EVAL_LENGTHS$GPUS_PER_NODE" || exit 1\n'
+        'printf "%s\\n" "$1" "$EVAL_CHECKPOINT_DIR" "$EVAL_BARRIER_TAG" "$EVAL_RESULTS_CACHE_FILE" "$EVAL_RESULT_BASENAME"\n'
+    )
+    env = dict(os.environ, MA_VJ_NAME="job", DIAG_ARGS="stale", LIMIT="1", EVAL_LENGTHS="none", GPUS_PER_NODE="1")
+    run = subprocess.run(["bash", launcher, str(pool), policy], cwd=tmp_path, env=env,
+                         text=True, capture_output=True, check=True)
+    config, checkpoint, barrier, cache, basename = run.stdout.splitlines()
+    cfg = resolve(EXP.parent / config)
+    assert checkpoint == cfg["save_path"] and checkpoint.endswith("/qwen8b-256k-ulysses-k12-gb8-2k")
+    assert barrier == cfg["eval_tag"] == f"ulysses_copy_pool_k12_p{pool}_{policy}"
+    assert cache == f"{checkpoint}/evaluate/{barrier}/eval_results_cache_job.json"
+    assert basename == f"eval_results_p{pool}_{policy}.json"
+    assert (cfg["log_kv_copy_pool_tokens"], cfg["log_kv_copy_pool_policy"], cfg["log_kv_copy_pool_seed"]) == (pool, policy, 0)
+    assert (cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"], cfg["ulysses_size"], cfg["eval_prefill_chunk"]) == (12, 740, 8, 0)
+    assert cfg["eval_main"] is False and cfg["benchmark"] == cfg["niah_benchmark"] == "none"
+    assert cfg["eval_lengths"] == ["32k", "64k", "128k", "256k", "512k", "1m"]
+    assert cfg["eval_suites"] == ["ruler", "babilong", "ppl", "books", "turns", "longbench2", "infinitebench"]
+
+
 def test_8b_batch_is_valid_for_64_ranks():
     cfg = resolve(QWEN8B / "arc_gamma_k12_b128_p1024_2k.yaml")
     tree = ast.parse((EXP.parent / "demo.py").read_text())

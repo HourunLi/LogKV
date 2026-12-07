@@ -123,11 +123,12 @@ CPT checkpoint. With eight ranks per request, weights are replicated and KV grou
 two all-to-all exchanges per layer per model call. Single-token decode uses one all-gather per layer.
 [Single-GPU reference](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml) · [Grouped evaluation](exp/qwen8b-32k/eval_ulysses_k12.yaml)
 
-Ulysses LogKV evaluation defaults to `eval_prefill_chunk: 0`, which sends the whole prompt through the
-model in one forward. Each layer reads and commits successive 2K blocks in causal order. The existing
-zero-pool Ulysses presets specify `32768` to reproduce their chunked prefill. `LOGKV_EVAL_PREFILL_CHUNK`
-can override the setting for an individual run. At 256K, whole-prompt prefill uses one outer forward
-with larger activation and communication buffers. Assess fit using the maximum-rank peak.
+LogKV training sends each microbatch through the model layer by layer. LogKV evaluation defaults to
+`eval_prefill_chunk: 0`, which sends the whole prompt through the model in one forward. Each layer
+reads and commits successive 2K blocks in causal order. The evaluation startup log prints the effective
+`eval_prefill_chunk`. To reproduce outer chunking, set a positive value in the evaluation YAML.
+`LOGKV_EVAL_PREFILL_CHUNK` applies when the configuration omits the setting. Whole-prompt prefill uses
+larger activation and communication buffers. Assess fit using the maximum-rank peak.
 [Prefill switch](eval.py#L1732) · [Layer-local attention](litgpt/model.py#L1659) · [Memory metrics](docs/evaluation-metrics.md)
 
 The 8B zero-pool presets use attach routing, adaptive Beta, post-RoPE keys and a top tier shared by
@@ -189,7 +190,8 @@ roughly one-third coverage of merged value tokens and at least three times the m
 expectation in recurring layer/group cells on at least two independent misses. Report raw counts.
 A screen yielding fewer than two misses is inconclusive. The end-to-end decision counts answers
 recovered and answers lost on the same prompts at equal resident KV bytes, including the shared tier
-and copy metadata. Retrieval gains have yet to be measured.
+and copy metadata. In the paired K12 32K evaluation, 1,024 slots recovered three answers and lost one
+on each of the numeric and UUID tasks (32 prompts each), with resident KV bytes within 0.1% of zero pool.
 [Paired screening loop](unused/niah_surprisal.py#L735) · [Resident KV bytes](docs/evaluation-metrics.md)
 
 For ModelArts, submit one job per task. Use the first command for numeric retrieval and the second
@@ -234,7 +236,22 @@ checkpoint and prompts. The diagnostic accepts `--copy-seed` to match the evalua
 The paired zero-pool and copy-pool launcher uses the same layer-major prefill for all pool sizes.
 [Replay path](litgpt/log_kv_cache.py#L5732) · [Replay and causal-attention tests](tests/test_log_kv_copy_pool.py)
 
-Both K24 runs use eight ranks per sequence for training and post-training evaluation, with
+The frozen-checkpoint transfer probe uses weights trained with K12 and a zero pool.
+Run `bash eval_copy_pool_k24_long.sh 0` and `bash eval_copy_pool_k24_long.sh 1024` to compare
+pool sizes with K24 routing held fixed at inference. Report these results as a K12-to-K24 transfer
+probe. Its output tag is `ulysses_zero_pool_k12_checkpoint_k24_cache_probe`.
+
+For a matched K12 checkpoint and K12 cache, submit the three commands below as separate
+ModelArts jobs. Each runs the six long-context passes with eight GPUs per sequence and
+layer-major prefill. The result directories include both the pool size and the selection policy.
+
+```bash
+bash eval_copy_pool_k12.sh 0 per_token
+bash eval_copy_pool_k12.sh 1024 per_token
+bash eval_copy_pool_k12.sh 1024 random
+```
+
+The matched K24 runs use eight ranks per sequence for training and post-training evaluation, with
 1,024 copy slots per layer and KV group. The evaluation YAML selects layer-major prefill
 with `eval_prefill_chunk: 0`. Both run only the six long-context passes from 32K to 1M.
 Both runs use the full long-context suite. The 16-GPU smoke takes one 256K optimizer step,

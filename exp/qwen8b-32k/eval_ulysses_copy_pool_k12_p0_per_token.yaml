@@ -1,0 +1,12 @@
+config: eval_ulysses_k12.yaml
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k
+eval_tag: ulysses_copy_pool_k12_p0_per_token
+eval_main: false
+benchmark: none
+niah_benchmark: none
+eval_lengths: [32k, 64k, 128k, 256k, 512k, 1m]
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
+eval_prefill_chunk: 0
+log_kv_copy_pool_tokens: 0
+log_kv_copy_pool_policy: per_token
+log_kv_copy_pool_seed: 0

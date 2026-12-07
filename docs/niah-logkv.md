@@ -263,9 +263,10 @@ beta_slow 1，与 Qwen 的 `rope_scaling` 相同），dense 与 LogKV 用同一�
   `_compute_yarn_parameters` 修正：低于 beta_fast 转数的高频维保持原频率，高于 beta_slow 的低频维插值，温度为
   `attention_factor`，否则 mscale / mscale_all_dim，否则 0.1·ln(factor)+1。LogKV 缓存的位置编码全部来自模型的 cos/sin 表，
   所以 YaRN 同样作用于精确池与梯子的期望 RoPE。
-- 长输入分块进 LogKV 缓存：`eval.py` 的打分、生成与逐轮问在输入长于 `LOGKV_EVAL_PREFILL_CHUNK`（默认 32768，0 为一次前向）时分块预填充；
+- 长输入预填充：`eval.py` 的 LogKV 打分、生成与逐轮问默认使用 `eval_prefill_chunk: 0`，整段输入一次前向。
+  在评测 YAML 中指定正数可按该长度分次前向。未设置 YAML 时可用 `LOGKV_EVAL_PREFILL_CHUNK`。
   缓存按相同状态机流式推进，测试核对普通、语义聚类、惊异度准入与 Gamma cue 的 logits 和生成结果；限制输入块大小可降低激活峰值。
-  惊异度准入本来就在 `GPT.forward` 里按 recent 窗口分块。dense 仍一次前向（后续分块要建块长 × 位置的掩码）。
+  在线惊异度准入在 `GPT.forward` 里按 recent 窗口推进。256K dense 专用评测路径仍使用 2048-token 前向块。
   每类请求结束时各 rank 打印显存峰值（`显存峰值 X / Y GiB`）；`LIMIT=2` 临时覆盖 YAML 的每任务条数，用于上长跑之前在单卡上测一下：`GPUS_PER_NODE=1 LIMIT=2 EVAL_LENGTHS=256k EVAL_SUITES=babilong,books,turns bash eval.sh <yaml>` 覆盖生成、打分与逐轮问三条路径。
 - 推理 MLP 激活分块：所有 `eval.py` 入口（包括 8B 的六份全量 YAML）默认每 2048 tokens 计算 norm/MLP/残差，
   由 `LOGKV_EVAL_MLP_CHUNK` 覆盖，0 恢复旧整段路径；`config_overrides.inference_mlp_chunk_size` 也可设置，环境变量优先。

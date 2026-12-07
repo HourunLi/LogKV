@@ -50,11 +50,11 @@ def test_copy_pool_settings_reach_evaluation(script, tmp_path):
         assert args[args.index(f"--log_kv_copy_pool_{key}") + 1] == value
 
 
-def test_k24_copy_pool_yaml_passes_zero_outer_prefill_to_eval():
+def test_ulysses_yamls_pass_zero_outer_prefill_to_eval():
     config_dir = Path(__file__).resolve().parents[1] / "exp" / "qwen8b-32k"
-    for name, chunk in (("eval_ulysses_k24_copy_pool.yaml", "0"), ("eval_ulysses_k24.yaml", "32768")):
-        args = _eval_arguments(config_dir / name, "eval.sh")
-        assert args[args.index("--eval_prefill_chunk") + 1] == chunk
+    for config in sorted(config_dir.glob("eval_ulysses_*.yaml")):
+        args = _eval_arguments(config, "eval.sh")
+        assert args[args.index("--eval_prefill_chunk") + 1] == "0", config.name
 
 
 def test_detector_path_options_and_fixed_quota_reach_eval_as_single_arguments(tmp_path):

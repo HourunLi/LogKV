@@ -17,8 +17,8 @@ export YARN_MODE=per_length
 export NIAH_ONLY=0
 export EVAL_BARRIER_TAG="k24_long_copy_pool_$1"
 export EVAL_RESULT_BASENAME="eval_results_p$1.json"
-export EVAL_RESULTS_CACHE_FILE="${EVAL_CHECKPOINT_DIR}/evaluate/ulysses_copy_pool_k24/eval_results_cache_p${1}_${MA_VJ_NAME:-local}.json"
+export EVAL_RESULTS_CACHE_FILE="${EVAL_CHECKPOINT_DIR}/evaluate/ulysses_zero_pool_k12_checkpoint_k24_cache_probe/eval_results_cache_p${1}_${MA_VJ_NAME:-local}.json"
 export DIAG_ARGS="--log_kv_copy_pool_tokens $1"
 
-echo "K24 long-context evaluation on the K12 CPT checkpoint: P=$1"
-exec bash eval.sh exp/qwen8b-32k/eval_ulysses_k24_copy_pool.yaml
+echo "Transfer probe with frozen zero-pool K12 CPT weights and K24 evaluation routing (P=$1)"
+exec bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_cache_probe.yaml
