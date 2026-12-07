@@ -89,7 +89,9 @@ def test_eval_starts_with_only_python3_and_custom_caches(tmp_path, explicit):
     ("niah_single_2", "numbers", {"GROUP_WORLD_SIZE": "2", "GROUP_RANK": "1", "MASTER_ADDR": "host0",
                                  "MA_VJ_NAME": "job"}, None, ("2", "1", "host0:6002")),
 ])
-def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, filename, modelarts, samples, topology):
+@pytest.mark.parametrize("compare_gain", [False, True])
+def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, filename, modelarts, samples, topology,
+                                                               compare_gain):
     launcher = tmp_path / "niah_diag.sh"
     launcher.write_text((ROOT / "niah_diag.sh").read_text())
     shutil.copyfile(ROOT / "modelarts_nodes.sh", tmp_path / "modelarts_nodes.sh")
@@ -101,7 +103,8 @@ def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, 
     env = dict(PATH=os.environ["PATH"], NIAH_OUTPUT_TAG="test", **modelarts)
     if samples is not None:
         env["NIAH_SAMPLES"] = samples
-    result = subprocess.run(["bash", str(launcher), task], cwd=tmp_path.parent, env=env,
+    mode = ["gi"] if compare_gain else []
+    result = subprocess.run(["bash", str(launcher), task, *mode], cwd=tmp_path.parent, env=env,
                             capture_output=True, text=True, check=True)
     root, prefill, unbuffered, nodes, node_rank, *args = result.stdout.split("received\n", 1)[1].splitlines()
     assert Path(root).resolve() == tmp_path.resolve()
@@ -110,12 +113,16 @@ def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, 
     assert "unused/niah_surprisal.py" in args and "--trace-first-merge" in args
     assert (nodes, node_rank) == topology[:2]
     checkpoint = "/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k"
+    output = f"{checkpoint}/evaluate/first_merge_32k_{filename}{'_gi' if compare_gain else ''}_test.jsonl"
     for flag, value in (("--tasks", task), ("--devices", "auto"), ("--checkpoint", checkpoint),
                         ("--nnodes", nodes), ("--node_rank", node_rank),
                         ("--nproc_per_node", "1"), ("--failures", "2"),
                         ("--rdzv_backend", "static"), ("--rdzv_endpoint", topology[2]),
-                        ("--out", f"{checkpoint}/evaluate/first_merge_32k_{filename}_test.jsonl")):
+                        ("--out", output)):
         assert args[args.index(flag) + 1] == value
+    assert ("--compare-copy-gain" in args) == compare_gain
+    if compare_gain and samples is None:
+        samples = "16"
     if samples is None:
         assert "--samples" not in args
     else:

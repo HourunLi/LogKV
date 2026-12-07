@@ -11,6 +11,8 @@ from litgpt.log_kv_cache import LogStructuredKVCache
 from litgpt.log_kv_shared import _tier
 from test_beta_log_kv import entry_block
 from unused import niah_surprisal as diag
+from unused.niah_copy_gain import beta_copy_gains, tier_copy_gains
+from unused.niah_evidence import qa2_evidence, qa2_labels
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
@@ -62,7 +64,7 @@ def test_forced_tier_overflow_observes_live_inputs_and_preserves_cache(device):
     block = list(entry_block([1., 3., 7., 11.], [1.] * 4, device=device))
     block[0], block[1] = (x.repeat(1, 16) for x in block[:2])
     lane = (0, 0, 0)
-    trace = diag.FirstMergeTrace(range(4), 4)
+    trace = diag.FirstMergeTrace(range(4), 4, compare_gain=True)
     trace.layers = {observed: 0}
     if device == "cuda":
         from litgpt.log_kv_updates_triton import shared_tier_batch
@@ -92,6 +94,93 @@ def test_forced_tier_overflow_observes_live_inputs_and_preserves_cache(device):
     assert first["score"] == second["score"] == pytest.approx(0.2, abs=0.004)
     assert third["score"] == pytest.approx((7. - (2 * 2. + 7.) / 3) ** 2 / 19., abs=0.007)
     assert first["pair_partner"] == 1 and third["pair_partner"] is None and last is None
+    # Equal keys have no covariance to restore, so the copy only biases the mean.
+    assert first["gi"] == second["gi"] == pytest.approx(-0.2 / 9, abs=0.001)
+    assert third["gi"] == pytest.approx(-third["v_distortion"] / 16)
+
+
+def test_gain_uses_both_committed_parents_and_changes_answer_token_cutoff(monkeypatch):
+    block = list(entry_block([-1., 1., -1., -1.], [1.] * 4))
+    block[0] = block[1] = block[1][:, :1]
+    layout = make_layout([4], "cpu")
+    cuts = torch.tensor([2], dtype=torch.uint8)
+    parents, _ = merge_blocks(block, [4], cuts=cuts, layout=layout)
+    gain, = beta_copy_gains(block, parents, layout).tolist()
+    assert gain == pytest.approx([-0.0201, 0.1239, -0.0201, -0.0201])
+
+    monkeypatch.setattr(diag, "GAIN_BUDGET", 1)
+    cache = type("Cache", (), {"token_count": 4})()
+    tracer = diag.FirstMergeTrace({0, 1}, 4, compare_gain=True)
+    tracer.layers = {cache: 0}
+    tracer.append = cache, {4: (0, [(0, 0, 0)], [4])}
+    tracer.wrap_beta(merge_blocks, fused=False)(block, [4], cuts, 4, layout=layout)
+    snapshot = [dict(layer=0, group=0, position=i, first_merge=tracer.events[0, 0, i]) for i in (0, 1)]
+    # Choose a stable tie-break that retains position 0 under the residual score.
+    from litgpt.log_kv_copy_pool import copy_token_priority
+
+    seed = next(seed for seed in range(8) if copy_token_priority(0, seed) > copy_token_priority(1, seed))
+    report, = diag.simulate_copy_pools(tracer, snapshot, [dict(key=[], value=[0, 1])], seed)
+    assert report["candidates"] == 4
+    assert report["gi_only"] == [1]
+    assert report["per_token_only"] == [0]
+
+
+def test_weighted_tier_gain_matches_beta_two_row_gain():
+    from litgpt.log_kv_copy_pool import tier_distortion
+
+    block = list(entry_block([-1., 3.], [1., 5.]))
+    block[0] = block[1] * 2
+    layout = make_layout([2], "cpu")
+    parents, _ = merge_blocks(block, [2], layout=layout)
+    expected = beta_copy_gains(block, parents, layout)[0, 0].item()
+    key_mse = (block[0][0] - block[0][1]).square().mean().item()
+    gain, _ = tier_copy_gains([(1,), (5,)], tier_distortion(block).tolist(), key_mse)
+    assert gain == pytest.approx(expected)
+
+
+def test_qa2_uses_annotated_occurrences_inside_the_current_document():
+    labels = qa2_labels([
+        "1 Mary got the milk.",
+        "2 Mary moved to the office.",
+        "3 Where is the milk?\toffice\t1 2",
+        "4 Mary got the milk.",
+        "5 Where is the milk?\toffice\t4 2",
+    ])
+    doc = dict(input="Mary got the milk. Other text. Mary moved to the office. More text. Mary got the milk.",
+               question="Where is the milk?", target="office")
+    prompt = "Example: Mary moved to the office.\n" + doc["input"] + "\n" + doc["question"]
+    move, pickup = qa2_evidence(prompt, doc, labels)
+    assert move["start"] == prompt.rfind("Mary moved to the office.")
+    assert pickup["start"] == prompt.rfind("Mary got the milk.")
+
+
+def test_evidence_oracle_replays_real_copy_admission_at_fixed_capacity():
+    from litgpt import log_kv_copy_pool
+    from test_log_kv_copy_pool import make_model
+
+    model = make_model("cpu", 2)
+    cache = model.transformer.h[0].attn.kv_cache
+    request = SimpleNamespace(task_name="niah_multikey_1", doc_id=0, args=("complete prompt", {"max_gen_toks": 8}),
+                              evidence=[dict(positions=[3]), dict(positions=[4])])
+
+    class LM:
+        _device = torch.device("cpu")
+
+        def generate_until(self, requests):
+            assert requests == [request]
+            positions = torch.arange(1, 5)
+            kv = torch.ones(4, 128)
+            cache._copy_candidates = {(0, 0): [(positions, torch.full_like(positions, -1),
+                                               torch.tensor([10., 9., 1., 2.]), kv, kv)]}
+            log_kv_copy_pool.commit_candidates(cache)
+            kept = set(cache.alpha_pos[cache.alpha_valid].tolist())
+            return ["answer" if kept == {3, 4} else "miss"]
+
+    lm = LM()
+    assert lm.generate_until([request]) == ["miss"]
+    result = diag.replay_evidence_oracle(lm, request, 4, "answer", "miss", ["answer"])
+    assert result["rescued"] is True and result["prompt"] == "complete prompt"
+    assert cache.alpha_valid.sum() == 2
 
 
 def test_pool_policies_report_cutoff_whole_value_and_uniform_expectation(monkeypatch):

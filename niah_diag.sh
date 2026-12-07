@@ -3,22 +3,51 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-if [[ $# -ne 1 ]]; then
-    echo "Usage: bash niah_diag.sh {niah_single_2|niah_single_3}" >&2
+if [[ $# -lt 1 || $# -gt 3 || ( $# -eq 3 && ${3:-} != --check ) ]]; then
+    echo "Usage: bash niah_diag.sh {niah_single_2|niah_single_3} [gi] or {niah_multikey_1|babilong_qa2_32k} oracle. Add --check after gi or oracle for a local preflight." >&2
     exit 1
 fi
 TASK=$1
-case "${TASK}" in
-    niah_single_2) TASK_NAME=numbers ;;
-    niah_single_3) TASK_NAME=uuid ;;
-    *) echo "Task must be niah_single_2 or niah_single_3." >&2
+MODE=${2:-}
+CHECK=${3:-}
+case "${TASK}:${MODE}" in
+    niah_single_2:|niah_single_2:gi) TASK_NAME=numbers ;;
+    niah_single_3:|niah_single_3:gi) TASK_NAME=uuid ;;
+    niah_multikey_1:oracle) TASK_NAME=multikey_1 ;;
+    babilong_qa2_32k:oracle) TASK_NAME=babilong_qa2 ;;
+    *) echo "Task must be niah_single_2 or niah_single_3 with optional gi, or niah_multikey_1 or babilong_qa2_32k with oracle." >&2
        exit 1 ;;
 esac
 
 NIAH_CHECKPOINT=${NIAH_CHECKPOINT:-/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k}
-NIAH_FAILURES=${NIAH_FAILURES:-2}
-source ./modelarts_nodes.sh
+set --
+RESULT="${NIAH_CHECKPOINT}/evaluate/first_merge_32k_${TASK_NAME}"
+if [[ ${MODE} == gi ]]; then
+    set -- --compare-copy-gain --samples "${NIAH_SAMPLES:-16}"
+    RESULT="${RESULT}_gi"
+elif [[ ${MODE} == oracle ]]; then
+    set -- --oracle-evidence --samples "${NIAH_SAMPLES:-32}"
+    RESULT="${RESULT}_oracle"
+    NIAH_FAILURES=${NIAH_FAILURES:-8}
+elif [[ -n ${NIAH_SAMPLES:-} ]]; then
+    set -- --samples "${NIAH_SAMPLES}"
+fi
+NIAH_OUT="${RESULT}${NIAH_OUTPUT_TAG:+_${NIAH_OUTPUT_TAG}}.jsonl"
+export LOGKV_EVAL_PREFILL_CHUNK=0
+export PYTHONUNBUFFERED=1
+NIAH_ARGS=(
+    unused/niah_surprisal.py
+    --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml
+    --checkpoint "${NIAH_CHECKPOINT}"
+    --trace-first-merge --tasks "${TASK}" --length 32768
+    "$@" --failures "${NIAH_FAILURES:-2}" --out "${NIAH_OUT}"
+)
+if [[ ${CHECK} == --check ]]; then
+    unset NIAH_EXPECTED_NODES NIAH_EXPECTED_NODE_RANK
+    exec env RANK=0 WORLD_SIZE=1 LOCAL_RANK=0 bash diag.sh "${NIAH_ARGS[@]}" --device cpu --check-only
+fi
 
+source ./modelarts_nodes.sh
 if [[ -z ${NIAH_MASTER_PORT:-} ]]; then
     MASTER_PORT=${MASTER_PORT:-6000}
     if [[ ! ${MASTER_PORT} =~ ^[1-9][0-9]{0,4}$ ]] || (( MASTER_PORT > 65533 )); then
@@ -31,17 +60,10 @@ if [[ ! ${NIAH_MASTER_PORT} =~ ^[1-9][0-9]{0,4}$ ]] || (( NIAH_MASTER_PORT > 655
     echo "NIAH_MASTER_PORT must be within 1..65535." >&2
     exit 1
 fi
-set --
-if [[ -n ${NIAH_SAMPLES:-} ]]; then
-    set -- --samples "${NIAH_SAMPLES}"
-fi
-NIAH_OUT="${NIAH_CHECKPOINT}/evaluate/first_merge_32k_${TASK_NAME}${NIAH_OUTPUT_TAG:+_${NIAH_OUTPUT_TAG}}.jsonl"
-export LOGKV_EVAL_PREFILL_CHUNK=0
-export PYTHONUNBUFFERED=1
 export NIAH_EXPECTED_NODES=${NUM_NODES}
 export NIAH_EXPECTED_NODE_RANK=${NODE_RANK}
 
-echo "NIAH task=${TASK}, node index=${NODE_INDEX}, rank=${NODE_RANK}/${NUM_NODES}, samples=${NIAH_SAMPLES:-auto}"
+echo "NIAH task=${TASK}, mode=${MODE:-screen}, node index=${NODE_INDEX}, rank=${NODE_RANK}/${NUM_NODES}"
 echo "NIAH rendezvous: ${MASTER_ADDR}:${NIAH_MASTER_PORT}"
 echo "Checkpoint: ${NIAH_CHECKPOINT}"
 echo "Output: ${NIAH_OUT}"
@@ -50,9 +72,4 @@ echo "Output: ${NIAH_OUT}"
 exec bash diag.sh --torchrun \
     --nnodes "${NUM_NODES}" --node_rank "${NODE_RANK}" --nproc_per_node 1 \
     --rdzv_backend static --rdzv_endpoint "${MASTER_ADDR}:${NIAH_MASTER_PORT}" \
-    unused/niah_surprisal.py \
-    --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \
-    --checkpoint "${NIAH_CHECKPOINT}" \
-    --trace-first-merge --tasks "${TASK}" --devices auto \
-    --length 32768 "$@" --failures "${NIAH_FAILURES}" \
-    --out "${NIAH_OUT}"
+    "${NIAH_ARGS[@]}" --devices auto

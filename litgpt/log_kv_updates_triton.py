@@ -615,7 +615,7 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                  K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
                  BD: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr, TRACE: tl.constexpr,
-                 CAPTURE: tl.constexpr):
+                 CAPTURE: tl.constexpr, SCORE_FIELDS: tl.constexpr):
     program = tl.program_id(0)
     lane = tl.load(GROUP + program).to(tl.int64)
     BASE = lane * K * L * B
@@ -700,9 +700,14 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                     if (wa == 1.0) | (wz == 1.0):
                         energy = tl.sum(wa * x * x + wz * y * y, 0) / total
                         delta = x - y
-                        residual = tl.sum(delta * delta, 0) / tl.maximum(energy, 1.e-12)
-                        tl.store(DISTORTION + 4 * step + f, residual * (1.0 - alpha) * (1.0 - alpha))
-                        tl.store(DISTORTION + 4 * step + 2 + f, residual * alpha * alpha)
+                        diff2 = tl.sum(delta * delta, 0)
+                        residual = diff2 / tl.maximum(energy, 1.e-12)
+                        dst = DISTORTION + 2 * SCORE_FIELDS * step
+                        tl.store(dst + f, residual * (1.0 - alpha) * (1.0 - alpha))
+                        tl.store(dst + SCORE_FIELDS + f, residual * alpha * alpha)
+                        if SCORE_FIELDS == 3 and f == 0:
+                            # Live resident keys, before either slot is overwritten.
+                            tl.store(dst + 2, diff2 / DK)
                 if CAPTURE:
                     tl.store(COPIES[f + 2] + (2 * step) * dim + d, x, pick_a & (d < dim))
                     tl.store(COPIES[f + 2] + (2 * step + 1) * dim + d, y, pick_z & (d < dim))
@@ -740,7 +745,7 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
     tl.store(TAG + slot, tag, slot < CAP)
 
 
-def shared_tier_batch(cache, jobs, *, trace_distortion=False):
+def shared_tier_batch(cache, jobs, *, trace_distortion=False, trace_gain=False):
     """One program per (batch, KV group); stable order preserves the serial insertion plan."""
     from litgpt.log_kv_cache import _upload
     fields = cache._semantic_flat_level_fields()
@@ -753,9 +758,11 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False):
         raise ValueError("recorded shared tier steps do not match the insertion layout")
     steps = torch.cat(parts) if replay else torch.empty((sum(sizes), 2), dtype=torch.int32, device=device)
     capture = cache._copy_candidates is not None and not replay
+    trace_distortion = trace_distortion or trace_gain
     distortion = steps
+    score_fields = 3 if trace_gain else 2
     if trace_distortion or capture:
-        distortion = torch.full((len(steps), 2, 2), float("nan"), dtype=torch.float32, device=device)
+        distortion = torch.full((len(steps), 2, score_fields), float("nan"), dtype=torch.float32, device=device)
     copies = (steps,) * 4
     if capture:
         positions = torch.full((len(steps), 2), -1, dtype=torch.int64, device=device)
@@ -781,7 +788,7 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False):
             cache.K_max, cache.B, cache.L_alloc, cap,
             triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
             triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
-            trace_distortion, capture,
+            trace_distortion, capture, score_fields,
             num_warps=8, enable_fp_fusion=False,
         )
     diagnostics = logkv_cache_diagnostics(cache)
@@ -795,7 +802,7 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False):
                 dest.copy_(source)
     if capture:
         positions, partners, keys, values = copies
-        scores = distortion.sum(-1)
+        scores = distortion[..., :2].sum(-1)
         start = 0
         for lanes, lengths, _, _, _ in jobs:
             for (batch, group, _), n in zip(lanes, lengths):

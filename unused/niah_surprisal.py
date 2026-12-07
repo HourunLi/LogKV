@@ -43,6 +43,8 @@ losses from Beta and the shared tier together and simulates three copy-pool poli
 1024 slots per layer and KV group. Trace timings include diagnostic GPU synchronization.
 Use `--devices 0,1,2,3,4,5,6,7` to split the sample set among independent GPU workers. The
 parent selects up to `--failures` distinct misses per task after screening and writes one JSONL file.
+With `--compare-copy-gain`, rank the same committed first losses by residual and by marginal
+readout gain at P=1024. Each failure includes its prompt for future replay.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -57,6 +59,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import random
 import re
 import sys
 import time
@@ -78,6 +81,7 @@ SCORES = ("max", "top4", "mean", "sum", "uni_max")
 BUDGETS = (256, 1024, 2048)
 COPY_BUDGETS = (256, 1024)
 COPY_SEED = 0
+GAIN_BUDGET = 1024
 MERGE_SITES = ("beta", "shared_tier")
 # Task name -> RULER generator settings; a suffix _qend / _preamble / _paraphrase picks the niah_cue template.
 # The multi-needle tasks are lm-eval's (niah_utils): four keys, four values for one key, or four queried keys.
@@ -374,12 +378,13 @@ def prompt_ids(sample, tokenizer, hf_tokenizer):
 class FirstMergeTrace:
     """Observe the committed cuts and tier steps without substituting them."""
 
-    def __init__(self, positions, prompt_length):
+    def __init__(self, positions, prompt_length, *, compare_gain=False):
         self.positions = set(positions)
         self.prompt_length = prompt_length
         self.layers = {}
         self.events = {}
         self.candidates = {}
+        self.gains = {} if compare_gain else None
         self.tier_merges = {}
         self.append = None
 
@@ -435,13 +440,20 @@ class FirstMergeTrace:
             self.candidates[cell] = (np.zeros(self.prompt_length, dtype=np.uint8),
                                      np.zeros(self.prompt_length, dtype=np.float32),
                                      np.full(self.prompt_length, -1, dtype=np.int32))
+            if self.gains is not None:
+                self.gains[cell] = np.full(self.prompt_length, np.nan)
         sites, scores, partners = self.candidates[cell]
         for i, lo in singletons:
             if not 0 <= lo < self.prompt_length:
                 raise RuntimeError(f"first merge position {lo} is outside the prefill")
             if sites[lo]:
                 continue
-            key_score, value_score = distortion[i]
+            key_score, value_score = distortion[i][:2]
+            if self.gains is not None:
+                gain = distortion[i][2]
+                if not math.isfinite(gain):
+                    raise RuntimeError(f"missing gain at layer {layer}, group {group}, position {lo}")
+                self.gains[cell][lo] = gain
             if not math.isfinite(key_score + value_score):
                 raise RuntimeError(f"missing distortion for layer {layer}, group {group}, position {lo}")
             sites[lo] = 1 if alternatives is not None else 2
@@ -456,6 +468,8 @@ class FirstMergeTrace:
                 if alternatives is not None:
                     chosen, legal = alternatives
                     event.update(chosen_beta_cut=chosen, legal_beta_cuts=legal[lo])
+                if self.gains is not None:
+                    event["gi"] = gain
                 self.events[layer, group, lo] = event
 
     def observe_beta(self, cache, level, lanes, lengths, rows, cuts, scores, mass_limit):
@@ -509,6 +523,11 @@ class FirstMergeTrace:
                 from litgpt.log_kv_copy_pool import beta_copy_scores
 
                 _, _, _, scores = beta_copy_scores(block, out, layout, cuts)
+                if self.gains is not None:
+                    from unused.niah_copy_gain import beta_copy_gains
+
+                    gains = beta_copy_gains(block, out, layout)
+                    scores = torch.cat((scores, gains.unsqueeze(-1)), dim=-1)
                 self.observe_beta(cache, level, lanes, lengths, self.rows(block), cuts.tolist(), scores.tolist(), limit)
             return out, cuts
         return merge
@@ -539,6 +558,13 @@ class FirstMergeTrace:
     def record_tier(self, cache, group, cluster, children, distortion):
         cell = (self.layers[cache], group)
         self.tier_merges[cell] = self.tier_merges.get(cell, 0) + 1
+        if self.gains is not None and any(row[0] == 1 for row in children) and sum(row[0] for row in children) > 1:
+            from unused.niah_copy_gain import tier_copy_gains
+
+            key_mse = distortion[0][2]
+            distortion = [r[:2] for r in distortion]
+            gains = tier_copy_gains(children, distortion, key_mse)
+            distortion = [[*r, gain] for r, gain in zip(distortion, gains)]
         self.record(cache, group, cluster, cache.L_alloc - 1, children, distortion)
 
     def wrap_gpu_tier(self, run):
@@ -546,7 +572,7 @@ class FirstMergeTrace:
             if cache not in self.layers:
                 return run(cache, jobs)
             state = self.tier_state(cache)
-            scores = run(cache, jobs, trace_distortion=True)
+            scores = run(cache, jobs, trace_distortion=True, trace_gain=self.gains is not None)
             for (lanes, lengths, block, steps, _), distortion in zip(jobs, scores):
                 self.observe_tier(cache, state, lanes, lengths, self.rows(block), steps.tolist(), distortion.tolist())
         return tier
@@ -561,6 +587,8 @@ class FirstMergeTrace:
                 from litgpt.log_kv_copy_pool import tier_distortion
 
                 scores = tier_distortion(pair).tolist() if any(w == 1 for w, _, _ in children) else None
+                if self.gains is not None and scores is not None:
+                    scores[0].append((pair[0][0].float() - pair[0][1].float()).square().mean().item())
                 self.record_tier(cache, lane[1], cluster, children, scores)
 
             return run(cache, lane, rows, plans, replay, observe_merge=observe)
@@ -627,9 +655,22 @@ def simulate_copy_pools(tracer, trace, needles, seed=COPY_SEED):
         candidates = np.flatnonzero(sites)
         lost_values = value_positions[sites[value_positions] > 0]
         lost_keys = key_positions[sites[key_positions] > 0]
+        shuffled = candidates[np.argsort(-copy_token_priority(candidates, seed), kind="stable")]
+        ranked = shuffled[np.argsort(-scores[shuffled], kind="stable")] if len(shuffled) else shuffled
+        if tracer.gains is not None:
+            gain_ranked = (shuffled[np.argsort(-tracer.gains[cell][shuffled], kind="stable")]
+                           if len(shuffled) else shuffled)
+            old, new = (set(lost_values[np.isin(lost_values, order[:GAIN_BUDGET])].tolist())
+                        for order in (ranked, gain_ranked))
+            merged = set(lost_values.tolist())
+            reports.append(dict(layer=layer, group=group, candidates=len(candidates),
+                                candidates_by_site=count_by_site(sites, candidates),
+                                merged_value_positions=sorted(merged), per_token_kept=sorted(old),
+                                gi_kept=sorted(new), gi_only=sorted(new - old), per_token_only=sorted(old - new),
+                                per_token_whole_values=[(value & merged) <= old for value in value_occurrences],
+                                gi_whole_values=[(value & merged) <= new for value in value_occurrences]))
+            continue
         if len(candidates):
-            shuffled = candidates[np.argsort(-copy_token_priority(candidates, seed), kind="stable")]
-            ranked = shuffled[np.argsort(-scores[shuffled], kind="stable")]
             left = candidates[partners[candidates] > candidates]
             right = partners[left].astype(np.int64)
             coin_seed = seed ^ 0x9e3779b9
@@ -681,9 +722,9 @@ def matched_capacity(dense, logkv):
                 excludes_h2o_score_and_index_metadata=True, dense=dense, logkv=logkv)
 
 
-def replay_missed_prompt(lm, request, length, needles, expected_output, seed=COPY_SEED):
+def replay_missed_prompt(lm, request, length, needles, expected_output, seed=COPY_SEED, *, compare_gain=False):
     positions = {pos for needle in needles for field in ("key", "value") for pos in needle[field]}
-    tracer = FirstMergeTrace(positions, length)
+    tracer = FirstMergeTrace(positions, length, compare_gain=compare_gain)
     seen, trace = 0, None
     with ExitStack() as stack:
         tracer.install(lm.model, stack)
@@ -709,6 +750,13 @@ def first_merge_budget(lm, args):
     if (lm.log_kv_dense_mode or lm.swa_window_size is not None or not lm.log_kv_shared_tier
             or getattr(lm, "log_kv_copy_pool_tokens", 0)):
         raise ValueError("--trace-first-merge requires a v2 shared-tier LogKV configuration with copy admission disabled")
+    oracle = getattr(args, "oracle_evidence", False)
+    if oracle:
+        if lm._prefill_chunk() != 0:
+            raise ValueError("evidence oracle requires layer-major prefill")
+        lm.log_kv_copy_pool_tokens = GAIN_BUDGET
+        lm.log_kv_copy_pool_policy = "per_token"
+        lm.log_kv_copy_pool_seed = args.copy_seed
     lm._set_eval_cache()
     first = lm.model.transformer.h[0].attn.kv_cache
     quotas = first.group_budgets or [first.alpha_exact_tokens] * first.n_groups
@@ -716,16 +764,21 @@ def first_merge_budget(lm, args):
                  gamma_surprisal=lm.log_kv_gamma_surprisal, L_alloc=first.L_alloc,
                  B_prime=first.B_prime, max_seq_length=first.max_seq_length)
     del first
+    compare_gain = getattr(args, "compare_copy_gain", False)
+    if compare_gain and lm._prefill_chunk() != 0:
+        raise ValueError("copy-gain comparison requires layer-major prefill")
     set_trace_cache_mode(lm, dense=True)
     dense = dict(lm.cache_budget, positions=lm.model.max_seq_length)
-    return dict(kind="budget", config=args.config, checkpoint=str(lm.checkpoint_dir), copy_budgets=COPY_BUDGETS,
+    return dict(kind="budget", config=args.config, checkpoint=str(lm.checkpoint_dir),
+                copy_budgets=(GAIN_BUDGET,) if compare_gain or oracle else COPY_BUDGETS,
                 copy_seed=args.copy_seed, **matched_capacity(dense, logkv))
 
 
-def set_trace_cache_mode(lm, *, dense):
+def set_trace_cache_mode(lm, *, dense, pool_tokens=0):
     lm.model.clear_kv_cache()
     lm._eval_cache_ready = False
     lm.log_kv_dense_mode = dense
+    lm.log_kv_copy_pool_tokens = pool_tokens
     lm.cache_budget.clear()
     lm._set_eval_cache()
 
@@ -734,30 +787,54 @@ def trace_stats(tasks):
     return {task: dict(screened=0, dense_correct=0, logkv_tested=0, traced_failures=0) for task in tasks}
 
 
+def missing_answers(task, answers, output):
+    if task == "babilong_qa2_32k":
+        from eval_tasks.babilong_long.babilong_long_utils import process_results
+
+        return [answer for answer in answers if not process_results({"target": answer}, [output])["acc"]]
+    return [answer for answer in answers if answer.lower() not in output.lower()]
+
+
 def screen_first_merges(lm, hf_tokenizer, args, sample_sets, stats):
+    oracle = getattr(args, "oracle_evidence", False)
     eligible = []
     for task, samples in sample_sets.items():
         for ordinal, sample in samples:
             prompt, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
-            if len(ids) + args.max_new > lm.model.max_seq_length:
+            generation = sample.get("generation", dict(max_gen_toks=args.max_new, do_sample=False))
+            if len(ids) + generation["max_gen_toks"] > lm.model.max_seq_length:
                 raise ValueError("diagnostic prompt would be truncated; lower --length")
-            request = SimpleNamespace(args=(prompt, dict(max_gen_toks=args.max_new, do_sample=False)),
-                                      task_name=task, doc_id=sample["index"])
+            request = SimpleNamespace(args=(prompt, generation),
+                                      task_name=task, doc_id=sample["index"], prompt_ids=ids)
             answers = sample["outputs"]
             dense_output, = lm.generate_until([request])
             stats[task]["screened"] += 1
-            if all(a.lower() in dense_output.lower() for a in answers):
+            if not missing_answers(task, answers, dense_output):
                 stats[task]["dense_correct"] += 1
-                needles, _ = locate(prompt, offsets, answers, asked_only=True)
+                if "evidence" in sample:
+                    needles = []
+                    request.evidence = [dict(fact, positions=[
+                        i for i, (start, end) in enumerate(offsets) if start < fact["end"] and end > fact["start"]
+                    ]) for fact in sample["evidence"]]
+                else:
+                    needles, _ = locate(prompt, offsets, answers, asked_only=True)
+                    if oracle:
+                        request.evidence = []
+                        if len(needles) == 1:
+                            for field in ("key", "value"):
+                                positions = needles[0][field]
+                                lo, hi = offsets[positions[0]][0], offsets[positions[-1]][1]
+                                request.evidence.append(dict(kind=field, text=prompt[lo:hi],
+                                                             start=lo, end=hi, positions=positions))
                 eligible.append((ordinal, request, answers, len(ids), needles, dense_output))
-    set_trace_cache_mode(lm, dense=False)
+    set_trace_cache_mode(lm, dense=False, pool_tokens=GAIN_BUDGET if oracle else 0)
     for ordinal, request, answers, length, needles, dense_output in eligible:
         task_stats = stats[request.task_name]
         if task_stats["traced_failures"] >= args.failures:
             continue
         logkv_output, = lm.generate_until([request])
         task_stats["logkv_tested"] += 1
-        missing = [a for a in answers if a.lower() not in logkv_output.lower()]
+        missing = missing_answers(request.task_name, answers, logkv_output)
         if missing:
             fingerprint = hashlib.sha256(request.args[0].encode()).hexdigest()
             yield (request.task_name, ordinal), fingerprint, (request, length, needles, dense_output, logkv_output, missing)
@@ -765,21 +842,82 @@ def screen_first_merges(lm, hf_tokenizer, args, sample_sets, stats):
 
 def trace_failure(lm, args, case):
     request, length, needles, dense_output, logkv_output, missing = case
+    if getattr(args, "oracle_evidence", False):
+        return replay_evidence_oracle(lm, request, length, dense_output, logkv_output, missing)
     missing_needles = [needle for needle in needles if needle["text"] in missing]
     if {needle["text"] for needle in missing_needles} != set(missing):
         raise RuntimeError("could not locate all missed values in the prompt")
-    trace, cells = replay_missed_prompt(lm, request, length, missing_needles, logkv_output, args.copy_seed)
+    trace, cells = replay_missed_prompt(lm, request, length, missing_needles, logkv_output, args.copy_seed,
+                                       compare_gain=bool(getattr(args, "compare_copy_gain", None)))
     merges = [row["first_merge"] for row in trace if row["first_merge"] is not None]
     summary = dict(target_copies=len(trace), first_merges=len(merges),
                    beta_first_merges=sum(event["legal_beta_cuts"] is not None for event in merges),
                    legal_singleton_cuts=sum(bool(event["legal_beta_cuts"]) for event in merges),
                    any_value_merged=any(cell["merged_value_positions"] for cell in cells))
-    return dict(kind="failure", task=request.task_name, index=request.doc_id, prompt_tokens=length,
-                dense_output=dense_output, logkv_output=logkv_output, missing=missing,
-                needles=missing_needles, trace_summary=summary, trace=trace, copy_pools=cells)
+    result = dict(kind="failure", task=request.task_name, index=request.doc_id, prompt_tokens=length,
+                  dense_output=dense_output, logkv_output=logkv_output, missing=missing,
+                  needles=missing_needles, trace_summary=summary, trace=trace, copy_pools=cells)
+    prompt = request.args[0]
+    result.update(prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(),
+                  value_tokens={pos: request.prompt_ids[pos] for needle in missing_needles for pos in needle["value"]})
+    return result
 
 
-def write_trace_summary(out, stats, failures):
+def replay_evidence_oracle(lm, request, length, dense_output, logkv_output, answers):
+    from litgpt import log_kv_copy_pool
+    from unused.niah_evidence import boost_copy_candidates
+
+    prompt = request.args[0]
+    result = dict(kind="failure", task=request.task_name, index=request.doc_id,
+                  prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(),
+                  prompt_tokens=length, generation_kwargs=request.args[1], answers=answers,
+                  evidence=request.evidence, dense_output=dense_output, logkv_output=logkv_output,
+                  oracle_output=None, rescued=None)
+    if len(request.evidence) != 2 or any(not span["positions"] for span in request.evidence):
+        result["evidence_status"] = "unmatched_or_ambiguous"
+        return result
+    positions = torch.tensor(sorted({i for span in request.evidence for i in span["positions"]}), device=lm._device)
+    if positions.numel() > GAIN_BUDGET:
+        raise ValueError("evidence positions exceed the per-group copy quota")
+    commit = log_kv_copy_pool.commit_candidates
+
+    def prioritize(cache):
+        boost_copy_candidates(cache, positions)
+        commit(cache)
+
+    with patch.object(log_kv_copy_pool, "commit_candidates", prioritize):
+        output, = lm.generate_until([request])
+    result.update(oracle_output=output, rescued=not missing_answers(request.task_name, answers, output),
+                  evidence_status="matched")
+    return result
+
+
+def write_trace_summary(out, stats, failures, *, compare_gain=False, oracle_evidence=False):
+    if oracle_evidence:
+        for task, counts in stats.items():
+            outcomes = [row["rescued"] for row in failures if row["task"] == task]
+            counts.update(oracle_replayed=sum(x is not None for x in outcomes),
+                          rescued=sum(x is True for x in outcomes),
+                          unmatched_evidence=sum(x is None for x in outcomes))
+        result = dict(kind="summary", pool_tokens_per_group=GAIN_BUDGET, tasks=stats)
+        write_trace_record(out, result)
+        print(json.dumps(result), flush=True)
+        return
+    if compare_gain:
+        cases = []
+        for failure in failures:
+            cells = failure["copy_pools"]
+            counts = {field: sum(len(cell[field]) for cell in cells)
+                      for field in ("merged_value_positions", "per_token_kept", "gi_kept", "gi_only", "per_token_only")}
+            whole = {policy: sum(all(cell[f"{policy}_whole_values"]) for cell in cells)
+                     for policy in ("per_token", "gi")}
+            cases.append(dict(task=failure["task"], index=failure["index"],
+                              answer_token_copies=counts, cells_with_whole_answer=whole))
+        result = dict(kind="summary", budget=GAIN_BUDGET, tasks=stats, cases=cases,
+                      insufficient_misses=any(counts["traced_failures"] < 2 for counts in stats.values()))
+        write_trace_record(out, result)
+        print(json.dumps(result), flush=True)
+        return
     qualifying = {}
     for failure in failures:
         for cell in failure["copy_pools"]:
@@ -806,13 +944,25 @@ def write_trace_record(out, record):
 
 
 def trace_sample_sets(hf_tokenizer, args):
-    return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
+    if getattr(args, "oracle_evidence", False) and args.tasks == "babilong_qa2_32k":
+        from unused.niah_evidence import qa2_samples
+
+        return {args.tasks: enumerate(qa2_samples(args.samples))}
+    # Pin the upstream RULER RNG for the paired diagnostics.
+    if not (getattr(args, "compare_copy_gain", False) or getattr(args, "oracle_evidence", False)):
+        return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
+    state = random.getstate()
+    try:
+        random.seed(COPY_SEED)
+        return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
+    finally:
+        random.setstate(state)
 
 
 def trace_first_merges(lm, hf_tokenizer, args):
-    budget = first_merge_budget(lm, args)
     samples = trace_sample_sets(hf_tokenizer, args)
     stats = trace_stats(samples)
+    budget = first_merge_budget(lm, args)
     seen = set()
     failures = []
     with open(args.out, "x") as out:
@@ -825,7 +975,8 @@ def trace_first_merges(lm, hf_tokenizer, args):
             write_trace_record(out, failure)
             failures.append(failure)
             stats[task]["traced_failures"] += 1
-        write_trace_summary(out, stats, failures)
+        write_trace_summary(out, stats, failures, compare_gain=getattr(args, "compare_copy_gain", False),
+                            oracle_evidence=getattr(args, "oracle_evidence", False))
 
 
 def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
@@ -836,8 +987,8 @@ def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
         torch.cuda.set_device(device)
         lm = tr.build_lm(cfg, args.checkpoint, f"cuda:{device}")
         tokenizer = AutoTokenizer.from_pretrained(hf_dir)
-        budget = first_merge_budget(lm, args)
         stats = trace_stats(samples)
+        budget = first_merge_budget(lm, args)
         cases = {}
         fingerprints = {}
         for key, fingerprint, case in screen_first_merges(lm, tokenizer, args, samples, stats):
@@ -906,9 +1057,10 @@ def trace_first_merges_parallel(args, cfg, hf_dir, tokenizer, devices):
         args.samples = max(8, total_gpus)
     work = None
     if rank == 0:
-        print(f"NIAH diagnostics: {len(topology)} node(s), {total_gpus} GPUs "
-              f"({[len(node) for node in topology]} per node), {args.samples} samples per task", flush=True)
         samples = {task: list(rows) for task, rows in trace_sample_sets(tokenizer, args).items()}
+        print(f"NIAH diagnostics: {len(topology)} node(s), {total_gpus} GPUs "
+              f"({[len(node) for node in topology]} per node), "
+              f"{[len(rows) for rows in samples.values()]} samples by task", flush=True)
         work, gpu_rank = [], 0
         for node_devices in topology:
             shards = {}
@@ -955,7 +1107,9 @@ def trace_first_merges_parallel(args, cfg, hf_dir, tokenizer, devices):
                 write_trace_record(out, budget)
                 for _, row in failures:
                     write_trace_record(out, row)
-                write_trace_summary(out, stats, [row for _, row in failures])
+                write_trace_summary(out, stats, [row for _, row in failures],
+                                    compare_gain=getattr(args, "compare_copy_gain", False),
+                                    oracle_evidence=getattr(args, "oracle_evidence", False))
         complete = True
     finally:
         for _, worker, conn in workers:
@@ -999,8 +1153,8 @@ def check_trace_startup(args, devices):
             raise ValueError("CUDA is unavailable in this environment")
         if rank == 0:
             output = Path(args.out)
-            if output.exists():
-                raise ValueError(f"output already exists: {output}")
+            if output.exists() or output.is_symlink():
+                raise ValueError(f"output already exists: {output}; set NIAH_OUTPUT_TAG for a new run")
             output.parent.mkdir(parents=True, exist_ok=True)
     except (ValueError, OSError) as exc:
         error = f"node rank {rank}: {exc}"
@@ -1031,6 +1185,13 @@ def main():
     p.add_argument("--report", default=None, help="a finished run's .jsonl: write its summary, load no model")
     p.add_argument("--trace-first-merge", action="store_true",
                    help="trace v2 merge provenance on paired dense-correct and LogKV-miss samples")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--compare-copy-gain", action="store_true",
+                      help="compare per_token and Gi on screened misses at P=1024")
+    mode.add_argument("--oracle-evidence", action="store_true",
+                      help="replay Dense-correct P=1024 misses with annotated evidence given copy priority")
+    p.add_argument("--check-only", action="store_true",
+                   help="load the diagnostic samples and tokenizer without loading weights or writing results")
     p.add_argument("--failures", type=int, default=2, help="maximum traced failures per task")
     p.add_argument("--copy-seed", type=int, default=COPY_SEED, help="seed for the simulated copy-pool priorities")
     p.add_argument("--max-new", type=int, default=128, help="generation budget for paired tracing")
@@ -1040,6 +1201,13 @@ def main():
         return
     if not args.config:
         p.error("--config is required (or --report <run>.jsonl)")
+    if args.compare_copy_gain and not args.trace_first_merge:
+        p.error("--compare-copy-gain requires --trace-first-merge")
+    if args.oracle_evidence and (not args.trace_first_merge or args.length != 32768
+                                 or args.tasks not in ("niah_multikey_1", "babilong_qa2_32k")):
+        p.error("--oracle-evidence requires --trace-first-merge at 32K on niah_multikey_1 or babilong_qa2_32k")
+    if args.check_only and (not args.trace_first_merge or args.devices is not None):
+        p.error("--check-only requires --trace-first-merge and a single process without --devices")
     devices = None
     if args.devices is not None:
         if not args.trace_first_merge or args.device != "cuda":
@@ -1076,12 +1244,44 @@ def main():
         # Use the evaluation timeout so slower nodes can finish long prompts before gathering.
         dist.init_process_group("gloo", timeout=timedelta(hours=12))
     try:
-        if args.trace_first_merge:
+        if args.trace_first_merge and not args.check_only:
             devices = check_trace_startup(args, devices)
         run_diagnostic(args, devices)
     finally:
         if distributed:
             dist.destroy_process_group()
+
+
+def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
+    from litgpt import Tokenizer
+
+    if args.compare_copy_gain:
+        from unused import niah_copy_gain  # noqa: F401
+    if args.oracle_evidence:
+        from unused import niah_evidence  # noqa: F401
+    output = Path(args.out)
+    if output.exists() or output.is_symlink():
+        raise SystemExit(f"output already exists: {output}; set NIAH_OUTPUT_TAG for a new run")
+    tokenizer = Tokenizer(Path(hf_dir))
+    capacity = (cfg.get("config_overrides") or {}).get("block_size")
+    for task, rows in trace_sample_sets(hf_tokenizer, args).items():
+        qa2 = task == "babilong_qa2_32k"
+        lengths, labeled = [], 0
+        for _, sample in rows:
+            prompt, ids, offsets = prompt_ids(sample, tokenizer, hf_tokenizer)
+            lengths.append(len(ids))
+            max_new = sample.get("generation", {}).get("max_gen_toks", args.max_new)
+            if capacity is not None and len(ids) + max_new > capacity:
+                raise SystemExit(f"{task} sample {sample['index']} would truncate at {capacity} tokens")
+            if qa2:
+                labeled += len(sample["evidence"]) == 2
+            else:
+                locate(prompt, offsets, sample["outputs"], asked_only=True)
+        if not lengths or (qa2 and not labeled):
+            raise SystemExit(f"{task}: no usable diagnostic samples")
+        print(f"{task}: {len(lengths)} prompts, {min(lengths)}–{max(lengths)} tokens"
+              + (f", {labeled}/{len(lengths)} with two supporting facts" if qa2 else ""), flush=True)
+    print(f"Preflight OK: checkpoint={args.checkpoint}, available output={output}", flush=True)
 
 
 def run_diagnostic(args, devices):
@@ -1094,6 +1294,9 @@ def run_diagnostic(args, devices):
     if hf_dir is None:
         raise SystemExit("no HF tokenizer found: pass --hf-tokenizer <dir with tokenizer.json>")
     hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir)
+    if args.check_only:
+        check_trace_inputs(args, cfg, hf_dir, hf_tokenizer)
+        return
     if devices is not None:
         trace_first_merges_parallel(args, cfg, hf_dir, hf_tokenizer, devices)
         return

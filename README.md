@@ -41,7 +41,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 精确池�
 - **K12 32K 首次合并诊断已完成。** 数字和 UUID 各筛 16 条，Dense 全部答对，各追踪 2 条零池 LogKV 错例。
   只有 `P=1024` 在两项任务里都达标。按 token 失真排序时，各有同层同 KV group 在两条错例上都保住至少
   三分之一的已合并答案 token，覆盖率至少是随机保留期望的 3 倍。数字有 3 个这样的层组，例如层 34、组 5
-  保住 `2/5` 和 `4/6`；UUID 有 5 个，例如层 7、组 3 两次都是 `2/2`。分母只计该层组已合并的答案 token。[诊断判定](unused/niah_surprisal.py#L782)
+  保住 `2/5` 和 `4/6`；UUID 有 5 个，例如层 7、组 3 两次都是 `2/2`。分母只计该层组已合并的答案 token。[诊断判定](unused/niah_surprisal.py#L895)
 - **K12 32K 端到端配对已完成。** 同一个 checkpoint、每项同样 32 条。三档常驻 KV 字节数与零池相差不到 0.1%。
   `P=1024` 合计救回 6 条、丢掉 2 条。失真排序相对随机入池的端到端收益仍待测。
 
@@ -197,8 +197,10 @@ bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
 ```
 
-32K 诊断由各卡独立筛样本，输出 `first_merge_32k_numbers.jsonl` 或 `first_merge_32k_uuid.jsonl`。
-32K 配对评测在同一 CPT checkpoint 上每任务用 32 条样本，结果按池容量写入 `evaluate/ulysses_copy_pool_k12_niah_32k/`。
+### K12 32K 精确池诊断
+
+**已完成。** 数字和 UUID 的首次合并诊断，以及三档池容量的端到端配对，结果见 [当前进度](#当前进度)。首次合并记录为
+`first_merge_32k_numbers.jsonl` 和 `first_merge_32k_uuid.jsonl`。端到端结果按池容量写入 `evaluate/ulysses_copy_pool_k12_niah_32k/`。
 
 ```bash
 bash niah_diag.sh niah_single_2
@@ -207,6 +209,41 @@ bash eval_copy_pool.sh 0
 bash eval_copy_pool.sh 256
 bash eval_copy_pool.sh 1024
 ```
+
+**待跑。** 下列四项已有代码入口，ModelArts 结果待收集。每行单独提交一个作业，可并行跑。它们复用旧 K12 CPT
+checkpoint，按 layer 展开，每张 GPU 独立筛样本。提交版本需包含评分代码、证据定位代码和 QA2 原始标注。
+[启动器](niah_diag.sh) · [诊断主程序](unused/niah_surprisal.py) · [Gi 评分](unused/niah_copy_gain.py) · [证据定位与优先级](unused/niah_evidence.py) · [QA2 标注](unused/babi_qa2_test.txt)
+
+```bash
+bash niah_diag.sh niah_single_2 gi
+bash niah_diag.sh niah_single_3 gi
+bash niah_diag.sh niah_multikey_1 oracle
+bash niah_diag.sh babilong_qa2_32k oracle
+```
+
+在 ModelArts 节点上可给任一命令追加 `--check`，用作业的离线环境读取样本和 tokenizer，检查 checkpoint 路径和
+同名结果。检查只用 CPU。QA2 使用 `BABILONG_DIR/data/qa2/32k.arrow` 或 `32k.json`，也支持已准备的 Hugging Face
+`RMT-team/babilong-1k-samples` 的 `32k/qa2` 缓存。重跑已有结果的作业可用 `NIAH_OUTPUT_TAG` 指定新后缀。
+
+四个作业都筛 Dense 答对、LogKV 答错的样本，并保存错例的完整 prompt。结果写入 K12 checkpoint 的 `evaluate/`。
+
+| 模式 | 默认每任务筛选与追踪上限 | 比较内容 | JSONL |
+| --- | --- | --- | --- |
+| 数字 `gi` | 筛 16 条，最多追踪 2 条 | 零池前向固定合并轨迹，模拟 `P=1024` 的 Gi 与 `per_token` 选槽 | `first_merge_32k_numbers_gi.jsonl` |
+| UUID `gi` | 筛 16 条，最多追踪 2 条 | 同一组候选比较两种评分保住的答案 token | `first_merge_32k_uuid_gi.jsonl` |
+| Multikey 1 `oracle` | 筛 32 条，最多重跑 8 条 | 固定 `P=1024`，优先保留被问到的 key 和 value 后重新生成 | `first_merge_32k_multikey_1_oracle.jsonl` |
+| BABILong QA2 `oracle` | 筛 32 条，最多重跑 8 条 | 固定 `P=1024`，优先保留两条支持事实后重新生成 | `first_merge_32k_babilong_qa2_oracle.jsonl` |
+
+`gi` 用固定 seed 重新筛样本。旧首次合并记录缺少完整 prompt，无法原样重放。从 `evaluate/` 目录读最后一行汇总。
+
+```bash
+tail -n 1 first_merge_32k_{numbers_gi,uuid_gi,multikey_1_oracle,babilong_qa2_oracle}.jsonl
+```
+
+- `gi` 看 `gi_only` 与 `per_token_only`，分别是改用 Gi 后多保住和丢掉的答案 token。汇总按层和 KV group
+  累计，逐错例记录可查具体位置。`insufficient_misses: true` 表示筛到的错例少于两条。
+- `oracle` 看 `rescued / oracle_replayed`，分母是实际重跑的错例数。对照是普通 `P=1024 per_token`，
+  `unmatched_evidence` 记录因证据无法唯一定位而未重跑的错例。[汇总代码](unused/niah_surprisal.py#L895)
 
 ### 重放与训练计时
 
