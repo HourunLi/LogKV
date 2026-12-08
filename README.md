@@ -121,7 +121,6 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 
 ### K12 零池 CPT 自带的评测
 
-正式 CPT 和流程 smoke 的训练均使用 `ulysses_size: 8`，自动评测使用 `ulysses_size: 1`。评测时每卡独立处理一条请求，64 卡最多并行评测 64 条。
 正式配置先跑完整主线和主线 NIAH，再跑 32K、64K、128K、256K、512K、1M 六档。每档模型窗口为目标长度加
 1,024 token，默认以 32K 为 YaRN 原始长度，32K 档使用原始 RoPE，其余五档的 YaRN factor 为 2、4、8、16、32。
 长文本包括 RULER、BABILong、LongBench v2、逐轮问、总 PPL、Books PPL 和 InfiniteBench。
@@ -137,8 +136,9 @@ Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本�
 
 ### 分块预填充与 LogKV 缓存
 
-K12 和 K24 评测使用 `eval_prefill_chunk: 32768`。每张卡按顺序读取一条请求的 prompt，每个 32K 块跑完所有层，
-再用各层已有的 KV 缓存处理下一块。最后一块按实际长度运行。各层内部按 2K 块完成因果 attention 和缓存更新。
+K12 和 K24 训练按层执行，每 8 卡组成一组处理一条 256K 序列。训练后的评测使用 `ulysses_size: 1` 和
+`eval_prefill_chunk: 32768`，每卡独立处理一条请求。每个 32K 块跑完所有层，再用各层已有的 KV 缓存处理下一块。
+最后一块按实际长度运行。各层内部按 2K 块完成因果 attention 和缓存更新。
 启动日志打印实际的外层块长。设置为 0 时，整段 prompt 在一次前向中按层执行。
 未设置该字段时，评测读取 `LOGKV_EVAL_PREFILL_CHUNK`，缺省值为 0。
 [评测入口](eval.py#L1738) · [单卡参考](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml)
@@ -152,6 +152,37 @@ K12 和 K24 评测使用 `eval_prefill_chunk: 32768`。每张卡按顺序读取�
 3. **共享顶层。** 同一 KV group 的簇共享顶层容量。最后一个私有层的溢出条目先写入空槽。顶层满时，在各簇的
    相邻条目对里选总质量最小的一对合并，腾一格放入新条目。刚到顶层的条目可以仍是 singleton。
    [Attach 路由](litgpt/log_kv_cache.py#L5324) · [阶梯和顶层](litgpt/log_kv_shared.py#L18)
+
+### 共享题干评分与 8 卡 A/B
+
+单卡 LogKV 选择题默认在分卡前合并题干相同的单 token 选项。一次前向用题干加一个真实候选维持原输入长度，从同一行
+logits 计算各选项的 log-prob 和 greedy 标志，再按原请求顺序返回。多 token 选项单独评分，`LOGKV_EVAL_SHARED_PREFILL=0`
+可恢复逐选项前向。CPU 上用 8 个进程验证了 16 道合成题，零池和副本池均把评分前向从 64 次降到 16 次，逐选项分数和
+greedy 标志一致。
+[评分实现](eval.py#L2006) · [计时口径](docs/evaluation-metrics.md)
+
+在 ModelArts 单机 8 卡作业的仓库根目录运行。脚本读取现有 K24 checkpoint，对同样 16 道 `longbench2_code` 题
+依次跑逐选项基线和共享前向，使用 256K 档配置。
+
+```bash
+bash eval_shared_prefill_ab.sh
+```
+
+两轮日志和逐选项结果写入 `shared_prefill_ab.*`。用 `Loglikelihood wall time` 比较评分耗时。
+在 `baseline_samples.json` 和 `shared_samples.json` 中按 `doc_id` 对齐，核对 `filtered_resps` 和由分数选出的答案。
+正式评测可直接沿用原启动命令。[K12 启动入口](#k12-零池-cpt-与单机-smoke) · [K24 启动入口](#精确池运行命令)
+
+### 1M 单卡显存与位置同步
+
+按 BF16、batch 1 和 32K 分块核算，K12 零池与 K24 副本池的 36 层常驻 LogKV 均约 5.8 GiB。正常 Flash Attention 路径下，
+prefill 和长文本 PPL 的张量峰值约 24–25 GiB，评测阶段可按 30 GiB 预算。若完整 checkpoint 含 BF16 权重和 AdamW
+两份 BF16 动量，GPU 加载阶段约 61.5 GiB。以 80 GiB 容量计，评测预算余约 50 GiB，加载阶段的张量余量约 18.5 GiB。
+这些是静态估算，目标卡的显存峰值和 A/B 耗时仍待实测。[评测加载代码](eval.py#L1435)
+
+外层 32K 块中，每层保留位置连续性校验，每 2K 写缓存仍回读位置。单条 256K / 1M 输入的 36 层 prefill 分别有
+288 / 1,152 次校验和 4,608 / 18,432 次写缓存回读。路由 overlap 的延迟写入分支要求单次前向至多 2K tokens，
+完整 32K 块仍会执行这两条路径。位置优化待目标 GPU 计时后再评估。
+[延迟写入条件](litgpt/model.py#L224) · [位置回读](litgpt/log_kv_cache.py#L6433)
 
 ### 精确副本池
 
@@ -175,15 +206,16 @@ K12 和 K24 评测使用 `eval_prefill_chunk: 32768`。每张卡按顺序读取�
 下列各行可提交为独立 ModelArts 作业。前五组使用同一份 K12 CPT 最终 checkpoint，写完后即可并行评测。
 两组迁移评测在推理时使用 K24 路由，结果标签为 `ulysses_zero_pool_k12_checkpoint_k24_cache_probe`。
 末两组是 K24 精确池训评，正式作业使用 64 卡训练 2,000 步，smoke 使用 16 卡训练 1 步并评测每任务 1 条。
-训练每 8 卡处理一条序列。评测每卡独立处理一条请求，覆盖 32K、64K、128K、256K、512K 和 1M 六档长文本套件。
+评测覆盖 32K、64K、128K、256K、512K 和 1M 六档长文本套件。
 512K 和 1M 的 PPL 与 Books PPL 需要至少 1,048,576 token 的文档。
 [长文本数据准备](docs/eval-512k-1m.md) · [评测指标](docs/evaluation-metrics.md)
 
 下一步优先比较同一 K12 checkpoint 的三组结果。逐任务、逐长度配对统计救回和丢掉的样本：
 `0 → 1024 per_token` 衡量开启精确池的净收益，两组 `1024` 的对比检验按失真选 token 是否优于随机选择。
+这三组 K12 长评测均为一卡一条。实际输入超过 32K tokens 时自动分块，每块最多 32,768 tokens。
 
 ```bash
-# K12 权重 + K12 缓存
+# K12 copy pool 长评测（32K–1M）
 bash eval_copy_pool_k12.sh 0 per_token
 bash eval_copy_pool_k12.sh 1024 per_token
 bash eval_copy_pool_k12.sh 1024 random
@@ -201,10 +233,14 @@ bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
 
 **已完成。** 数字和 UUID 的首次合并诊断，以及三档池容量的端到端配对，结果见 [当前进度](#当前进度)。首次合并记录为
 `first_merge_32k_numbers.jsonl` 和 `first_merge_32k_uuid.jsonl`。端到端结果按池容量写入 `evaluate/ulysses_copy_pool_k12_niah_32k/`。
+三组 `eval_copy_pool.sh` 命令均使用 32K 的外层块长。32K NIAH 的 prompt 通常用一次 prefill 处理完，再逐 token 生成。
 
 ```bash
+# 首次合并诊断
 bash niah_diag.sh niah_single_2
 bash niah_diag.sh niah_single_3
+
+# K12 copy pool 32K NIAH
 bash eval_copy_pool.sh 0
 bash eval_copy_pool.sh 256
 bash eval_copy_pool.sh 1024
