@@ -153,6 +153,25 @@ K12 和 K24 训练按层执行，每 8 卡组成一组处理一条 256K 序列�
    相邻条目对里选总质量最小的一对合并，腾一格放入新条目。刚到顶层的条目可以仍是 singleton。
    [Attach 路由](litgpt/log_kv_cache.py#L5324) · [阶梯和顶层](litgpt/log_kv_shared.py#L18)
 
+### 跳过空共享顶层与 8 卡 A/B
+
+K12 和 K24 的训练与评测默认在构造 attention 前缀时跳过尚未写入的共享顶层。每层首次写入共享顶层后恢复原有打包路径，
+缓存重置后重新跳过。CPU 小模型已对照训练 loss、梯度、缓存状态，以及评测逐选项 log-prob 和 greedy 标志。
+目标 GPU 上的端到端加速仍待实测。[前缀打包计划](litgpt/log_kv_cache.py#L6816)
+
+在 ModelArts 单机 8 卡作业的仓库根目录运行所需的一行。脚本依次跑基线和优化版，日志、训练指标和逐选项结果写入 `empty_tier_*`。
+
+```bash
+bash logkv_empty_tier_ab.sh train k12
+bash logkv_empty_tier_ab.sh train k24
+bash logkv_empty_tier_ab.sh eval k12
+bash logkv_empty_tier_ab.sh eval k24
+```
+
+训练每轮用 Ulysses 8 跑 3 个 256K 步，比较第 2、3 步的 `Time (slowest rank)`。评测每轮用同一 checkpoint 和同一批 16 道
+`longbench2_code` 题，保持一卡一条、32K 分块及共享题干评分，比较 `Loglikelihood wall time`。逐选项结果见
+`baseline_samples.json` 和 `skip_empty_samples.json`。[A/B 脚本](logkv_empty_tier_ab.sh)
+
 ### 共享题干评分与 8 卡 A/B
 
 单卡 LogKV 选择题默认在分卡前合并题干相同的单 token 选项。一次前向用题干加一个真实候选维持原输入长度，从同一行
