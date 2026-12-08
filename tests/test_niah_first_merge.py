@@ -180,10 +180,10 @@ def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path):
                    per_token=dict(correct=i in (11, 23, 29)), gi=dict(correct=i in (5, 19)))
               for i, h in enumerate(hashes)]
     for name, rows in (("oracle", oracle), ("paired", paired)):
-        budget = dict(kind="budget", checkpoint=str(tmp_path))
-        summary = dict(kind="summary", pool_tokens_per_group=1024)
+        budget = dict(kind="budget", checkpoint=str(tmp_path), copy_pool_seed=0)
+        summary = dict(kind="summary", pool_tokens_per_group=1024, prefill_chunk=0)
         path = tmp_path / f"first_merge_32k_multikey_1_{name}.jsonl"
-        path.write_text("\n".join(json.dumps(row) for row in [budget, *rows, summary]), encoding="utf-8")
+        path.write_text("\n".join(json.dumps(row) for row in [budget, *reversed(rows), summary]), encoding="utf-8")
 
     args = SimpleNamespace(out=tmp_path / "retention.jsonl", checkpoint=tmp_path, samples=32)
     selected = diag.select_multikey_replays(samples, args)
@@ -192,6 +192,125 @@ def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path):
     samples[29]["input"] += " changed"
     with pytest.raises(ValueError, match=hashes[29]):
         diag.select_multikey_replays(samples, args)
+    samples[29]["input"] = "Multikey prompt 29"
+    args.multikey_span = True
+    args.copy_seed = 0
+    selected = diag.select_multikey_replays(samples, args)
+    assert [row["paired_record"]["prompt_hash"] for _, row in selected] == hashes
+    assert [i for i, row in selected if row["replay_reason"] == "oracle_rescued_gi_wrong"] == [4, 17, 20, 22, 25]
+    samples[31]["input"] += " changed"
+    with pytest.raises(ValueError, match=hashes[31]):
+        diag.select_multikey_replays(samples, args)
+
+
+def test_span_evicts_all_members_and_keeps_groups_isolated():
+    from litgpt.log_kv_int8 import exact_prefix, read_exact_attention
+    from test_log_kv_copy_pool import make_model
+    from unused.niah_span import SpanPool
+
+    model = make_model("cpu", 3)
+    cache = model.transformer.h[0].attn.kv_cache
+    evidence = dict(key=dict(positions=[10]), value=dict(positions=[11, 12]))
+    pool = SpanPool(evidence)
+
+    def candidates(pos, scores):
+        positions = torch.tensor(pos)
+        kv = torch.full((len(pos), 128), 3.)
+        return [(positions, torch.full_like(positions, -1), torch.tensor(scores), kv, kv)]
+
+    cache._copy_candidates = {(0, 0): candidates([10, 11, 12], [9., 2., 1.]),
+                              (0, 1): candidates([11], [2.])}
+    pool.commit(cache)
+    report = pool.prefill_report(model, evidence)
+    assert report["admitted_by_size"] == {3: 1, 1: 1}
+    assert report["cells"][0]["key"]["multi_member_resident"] == dict(anchor=[10], neighbor=[])
+    assert report["cells"][0]["value"]["multi_member_resident"] == dict(anchor=[], neighbor=[11, 12])
+
+    cache._copy_candidates = {(0, 0): candidates([20, 21], [15., 1.])}
+    pool.commit(cache)
+    _, _, positions, valid = exact_prefix(cache, 3)
+    assert positions[0, 0, valid[0, 0]].tolist() == [20, 21]
+    assert positions[0, 1, valid[0, 1]].tolist() == [11]
+    keys, values, read_valid = read_exact_attention(cache, 3)
+    assert torch.equal(valid, read_valid)
+    assert not keys[0, 0, 2].any() and not values[0, 0, 2].any()
+    report = pool.prefill_report(model, evidence)
+    assert report["cells"][0]["value"]["multi_member_admitted"]["neighbor"] == [11, 12]
+    assert report["cells"][0]["value"]["multi_member_resident"]["neighbor"] == []
+
+    cache.reset_parameters()
+    new_pool = SpanPool(evidence)
+    new_pool.commit(cache)
+    assert new_pool.prefill_report(model, evidence)["resident_by_size"] == {2: 1}
+
+
+def test_span_width_uses_only_nominated_original_positions():
+    from unused.niah_span import form_spans
+
+    spans = list(form_spans([110, 105, -1, 101, 97, 96, 100], [1., 3., 20., 2., 5., 4., 9.], 0, {101}))
+    assert [span.positions for span in spans] == [(100, 97), (96,), (105,), (110,)]
+
+
+def test_span_records_prefill_then_decodes_with_live_policy():
+    from litgpt import log_kv_copy_pool
+    from test_log_kv_copy_pool import make_model
+    from unused.niah_span import generate_with_spans
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.transformer = make_model("cpu", 2).transformer
+
+        def forward(self, idx):
+            cache = self.transformer.h[0].attn.kv_cache
+            prefill = idx.size(-1) > 1
+            pos = torch.tensor([1, 2] if prefill else [6, 7])
+            kv = torch.ones((2, 128))
+            scores = torch.tensor([2., 1.] if prefill else [3., 1.])
+            cache._copy_candidates = {(0, 0): [(pos, torch.full_like(pos, -1), scores, kv, kv)]}
+            log_kv_copy_pool.commit_candidates(cache)
+            return cache.alpha_pos[cache.alpha_valid].tolist()
+
+    model = Model()
+    native_commit = log_kv_copy_pool.commit_candidates
+
+    def generate_until(requests):
+        assert len(requests) == 1
+        assert model(torch.zeros((1, 6), dtype=torch.long)) == [1, 2]
+        assert model(torch.zeros((1, 1), dtype=torch.long)) == [6, 7]
+        return ["42"]
+
+    lm = SimpleNamespace(model=model, generate_until=generate_until)
+    evidence = dict(key=dict(positions=[1]), value=dict(positions=[2]))
+    output, prefill = generate_with_spans(lm, object(), 6, evidence)
+    assert output == "42"
+    assert prefill["formed_by_size"] == {2: 1}
+    assert prefill["cells"][0]["value"]["multi_member_resident"]["neighbor"] == [2]
+    assert log_kv_copy_pool.commit_candidates is native_commit
+
+
+def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
+    budget = dict(persistent_cache_bytes=123, prefill_chunk=0, span_width=8)
+    rows = []
+    for i in range(32):
+        baseline_correct = i >= 12
+        span_correct = i in (0, 3, 5) or (baseline_correct and i != 20)
+        prefill = dict(cells=[], formed_by_size={2: 1}, admitted_by_size={2: 1}, resident_by_size={2: 1})
+        rows.append(dict(kind="sample", task="niah_multikey_1", ordinal=i, index=i, prompt_hash=str(i),
+                         target=["42"], oracle_output="42", replay_reason="oracle_rescued_gi_wrong" if i < 5 else None,
+                         per_token=dict(correct=baseline_correct, output="baseline", prefill_time_s=1.),
+                         gi=dict(correct=False, output="gi"),
+                         span=dict(correct=span_correct, output="span", prefill_time_s=1., prefill=prefill)))
+    args = SimpleNamespace(multikey_span=True, qa2_dense=False, samples=32, tasks="niah_multikey_1",
+                           out=tmp_path / "span.jsonl")
+    diag.write_generation_probe(args, [(budget, rows[:16]), (budget, rows[16:])])
+    summary = json.loads(args.out.read_text().splitlines()[-1])
+    assert (summary["per_token_correct"], summary["span_correct"]) == (20, 22)
+    assert (summary["rescued"], summary["lost"], summary["net"]) == (3, 1, 2)
+    assert summary["rescued_indices"] == [0, 3, 5] and summary["lost_indices"] == [20]
+    assert [case["index"] for case in summary["oracle_rescued_gi_wrong"]] == list(range(5))
+    assert summary["oracle_cases_span_correct"] == 2
+    assert summary["span_prefill"]["multi_member_resident_slots"] == 64
 
 
 def test_retention_observes_live_pool_admission_and_eviction():

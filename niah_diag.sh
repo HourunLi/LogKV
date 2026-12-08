@@ -4,7 +4,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 if [[ $# -lt 1 || $# -gt 3 || ( $# -eq 3 && ${3:-} != --check ) ]]; then
-    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|dense|dense-answer] [--check]." >&2
+    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|dense|dense-answer] [--check]." >&2
     exit 1
 fi
 TASK=$1
@@ -13,9 +13,9 @@ CHECK=${3:-}
 case "${TASK}:${MODE}" in
     niah_single_2:|niah_single_2:gi|niah_single_2:paired) TASK_NAME=numbers ;;
     niah_single_3:|niah_single_3:gi|niah_single_3:paired) TASK_NAME=uuid ;;
-    niah_multikey_1:oracle|niah_multikey_1:paired|niah_multikey_1:retention) TASK_NAME=multikey_1 ;;
+    niah_multikey_1:oracle|niah_multikey_1:paired|niah_multikey_1:retention|niah_multikey_1:span) TASK_NAME=multikey_1 ;;
     babilong_qa2_32k:oracle|babilong_qa2_32k:dense|babilong_qa2_32k:dense-answer) TASK_NAME=babilong_qa2 ;;
-    *) echo "Use gi for numbers or UUID, paired for numbers, UUID or multikey, oracle for multikey or QA2, retention for multikey, and dense or dense-answer for QA2." >&2
+    *) echo "Use gi for numbers or UUID, paired for numbers, UUID or multikey, oracle for multikey or QA2, retention or span for multikey, and dense or dense-answer for QA2." >&2
        exit 1 ;;
 esac
 
@@ -37,6 +37,9 @@ elif [[ ${MODE} == paired ]]; then
 elif [[ ${MODE} == retention ]]; then
     set -- --generate-copy-gain --multikey-retention --samples 32
     RESULT="${RESULT}_retention"
+elif [[ ${MODE} == span ]]; then
+    set -- --multikey-span --samples 32
+    RESULT="${RESULT}_span"
 elif [[ ${MODE} == dense ]]; then
     set -- --qa2-dense --samples "${NIAH_SAMPLES:-8}"
     RESULT="${RESULT}_dense"

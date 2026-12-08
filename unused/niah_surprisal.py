@@ -48,6 +48,7 @@ readout gain at P=1024. Each failure includes its prompt for future replay.
 Use `--generate-copy-gain` for paired generation with the actual P=1024 pool, or `--qa2-dense`
 to record QA2 responses before Dense screening. `--qa2-answer-cue` appends `Answer:` on a new line.
 Add `--multikey-retention` to the paired mode to replay the eight Multikey cases from the saved results.
+Use `--multikey-span --samples 32` to run joint retention on all saved Multikey prompts.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -951,7 +952,8 @@ def write_trace_record(out, record):
 
 
 def generation_probe(args):
-    return getattr(args, "generate_copy_gain", False) or getattr(args, "qa2_dense", False)
+    return (getattr(args, "generate_copy_gain", False) or getattr(args, "qa2_dense", False)
+            or getattr(args, "multikey_span", False))
 
 
 @contextmanager
@@ -999,18 +1001,25 @@ def multikey_evidence(prompt, ids, offsets, answers):
 
 def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
     retention = getattr(args, "multikey_retention", False)
+    span_mode = getattr(args, "multikey_span", False)
     if retention:
         from unused.niah_retention import record_retention
+    if span_mode:
+        from unused.niah_span import SPAN_WIDTH, generate_with_spans
 
     if not args.qa2_dense:
         if not lm.log_kv_shared_tier or lm.swa_window_size is not None:
-            raise ValueError("paired Gi requires shared-tier LogKV")
+            raise ValueError("copy-pool generation requires shared-tier LogKV")
         lm.eval_prefill_chunk = 0
         lm.log_kv_copy_pool_policy = "per_token"
         lm.log_kv_copy_pool_seed = args.copy_seed
     set_trace_cache_mode(lm, dense=args.qa2_dense, pool_tokens=0 if args.qa2_dense else GAIN_BUDGET)
     budget = dict(kind="budget", checkpoint=str(lm.checkpoint_dir),
                   prefill_chunk=lm._prefill_chunk(), **lm.cache_budget)
+    if span_mode:
+        if budget["prefill_chunk"] != 0 or budget["copy_pool_tokens_per_group"] != GAIN_BUDGET:
+            raise RuntimeError("span requires layer-wise prefill and the fixed 1024-slot quota")
+        budget.update(copy_pool_policy="span", span_width=SPAN_WIDTH)
     rows = []
     for task, shard in samples.items():
         for ordinal, sample in shard:
@@ -1020,7 +1029,7 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
             request = SimpleNamespace(args=(prompt, generation), task_name=task, doc_id=sample["index"])
             row = dict(kind="sample", task=task, index=sample["index"], ordinal=ordinal, target=answers,
                        prompt_hash=hashlib.sha256(prompt.encode()).hexdigest())
-            if retention:
+            if retention or span_mode:
                 _, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
                 previous = sample["paired_record"]
                 if row["prompt_hash"] != previous["prompt_hash"]:
@@ -1030,13 +1039,21 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
             policies = ("gi", "per_token") if ordinal % 2 else ("per_token", "gi")
             if args.qa2_dense:
                 policies = ("dense",)
+            elif span_mode:
+                policies = ("span",)
+                row.update(per_token=previous["per_token"], gi=previous["gi"])
+                if len(ids) != previous["prompt_tokens"]:
+                    raise RuntimeError(f"Multikey sample {sample['index']} token count changed")
             for policy in policies:
                 with ExitStack() as stack:
                     if policy == "gi":
                         stack.enter_context(use_gain_priorities(lm))
                     if retention:
                         cells = stack.enter_context(record_retention(lm.model, len(ids), row["evidence"]))
-                    output, = lm.generate_until([request])
+                    if policy == "span":
+                        output, prefill = generate_with_spans(lm, request, len(ids), row["evidence"])
+                    else:
+                        output, = lm.generate_until([request])
                 metrics = lm.gen_metrics.pop()
                 if metrics["truncated_prompt_tokens"]:
                     raise RuntimeError(f"{task} sample {sample['index']} was truncated")
@@ -1046,6 +1063,10 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                 if retention:
                     row[policy].update(retention=cells, previous_output=previous[policy]["output"],
                                        matches_previous=output == previous[policy]["output"])
+                if policy == "span":
+                    row[policy]["prefill"] = prefill
+                    if "baseline_cells" in sample:
+                        row["prefill_delta"] = compare_prefill_evidence(sample["baseline_cells"], prefill["cells"])
                 row["prompt_tokens"] = metrics["prompt_len"]
             if args.qa2_dense:
                 row.update(prompt_tail=prompt[-450:], max_gen_toks=generation["max_gen_toks"],
@@ -1061,20 +1082,27 @@ def write_generation_probe(args, reports):
     if any(other != budget for other, _ in reports):
         raise RuntimeError("generation workers disagree on checkpoint or cache budget")
     rows = sorted((row for _, samples in reports for row in samples), key=lambda row: (row["task"], row["ordinal"]))
+    span_mode = getattr(args, "multikey_span", False)
     if args.qa2_dense:
         summary = dict(samples=len(rows), dense_correct=sum(row["dense"]["correct"] for row in rows),
                        cases=[{key: row[key] for key in ("index", "target", "prompt_tokens", "max_gen_toks", "dense",
                                                         "prompt_tail", "evidence")} for row in rows])
     else:
+        policy = "span" if span_mode else "gi"
         per_token = sum(row["per_token"]["correct"] for row in rows)
-        gi = sum(row["gi"]["correct"] for row in rows)
-        rescued = [row["index"] for row in rows if row["gi"]["correct"] and not row["per_token"]["correct"]]
-        lost = [row["index"] for row in rows if row["per_token"]["correct"] and not row["gi"]["correct"]]
+        correct = sum(row[policy]["correct"] for row in rows)
+        rescued = [row["index"] for row in rows if row[policy]["correct"] and not row["per_token"]["correct"]]
+        lost = [row["index"] for row in rows if row["per_token"]["correct"] and not row[policy]["correct"]]
         summary = dict(samples=len(rows), pool_tokens_per_group=GAIN_BUDGET, per_token_correct=per_token,
-                       gi_correct=gi, rescued=len(rescued), lost=len(lost), net=gi - per_token,
+                       rescued=len(rescued), lost=len(lost), net=correct - per_token,
                        rescued_indices=rescued, lost_indices=lost,
-                       prefill_seconds={policy: sum(row[policy]["prefill_time_s"] for row in rows)
-                                        for policy in ("per_token", "gi")})
+                       prefill_seconds={name: sum(row[name]["prefill_time_s"] for row in rows)
+                                        for name in ("per_token", policy)})
+        summary[f"{policy}_correct"] = correct
+    if span_mode:
+        if len(rows) != args.samples or len({row["prompt_hash"] for row in rows}) != args.samples:
+            raise RuntimeError("span generation did not return one result per Multikey prompt")
+        summary.update(summarize_span_results(rows), span_width=budget["span_width"])
     summary.update(kind="summary", task=args.tasks, persistent_cache_bytes=budget["persistent_cache_bytes"],
                    prefill_chunk=budget["prefill_chunk"])
     if getattr(args, "multikey_retention", False):
@@ -1091,23 +1119,84 @@ def write_generation_probe(args, reports):
     print(json.dumps(summary), flush=True)
 
 
+def compare_prefill_evidence(previous, current):
+    old_cells = {(cell["layer"], cell["group"]): cell for cell in previous}
+    if old_cells.keys() != {(cell["layer"], cell["group"]) for cell in current}:
+        raise ValueError("span and per_token prefill layer/group layouts differ")
+    changes = []
+    for cell in current:
+        lane = cell["layer"], cell["group"]
+        row = dict(layer=lane[0], group=lane[1])
+        for role in ("key", "value"):
+            old, new = set(old_cells[lane][role]["exact"]), set(cell[role]["exact"])
+            if new != old:
+                row[role] = dict(gained=sorted(new - old), lost=sorted(old - new))
+        if len(row) > 2:
+            changes.append(row)
+    return changes
+
+
+def summarize_span_results(rows):
+    from collections import Counter
+
+    histograms = {key: Counter() for key in ("formed_by_size", "admitted_by_size", "resident_by_size")}
+    cases = []
+    for row in rows:
+        prefill = row["span"]["prefill"]
+        for key, counts in histograms.items():
+            counts.update(prefill[key])
+        if row["replay_reason"] != "oracle_rescued_gi_wrong":
+            continue
+        case = {name: row[name] for name in ("index", "prompt_hash", "target", "oracle_output")}
+        case.update({name: {key: row[name][key] for key in ("output", "correct")}
+                     for name in ("per_token", "gi", "span")})
+        for role in ("key", "value"):
+            state = [cell[role] for cell in prefill["cells"]]
+            case[role] = {
+                stage: {kind: sum(len(cell[stage][kind]) for cell in state) for kind in ("anchor", "neighbor")}
+                for stage in ("multi_member_formed", "multi_member_admitted", "multi_member_resident")
+            }
+            if "prefill_delta" in row:
+                for side in ("gained", "lost"):
+                    case[role][f"exact_{side}"] = sum(len(cell[role][side])
+                                                      for cell in row["prefill_delta"] if role in cell)
+        cases.append(case)
+    if len(cases) != 5:
+        raise RuntimeError(f"expected five oracle rescues missed by Gi, got {len(cases)}")
+    mechanism = {}
+    for key, histogram in histograms.items():
+        mechanism[key] = dict(sorted(histogram.items()))
+    for stage in ("admitted", "resident"):
+        histogram = histograms[f"{stage}_by_size"]
+        mechanism[f"multi_member_{stage}_spans"] = sum(n for size, n in histogram.items() if size > 1)
+        mechanism[f"multi_member_{stage}_slots"] = sum(size * n for size, n in histogram.items() if size > 1)
+    return dict(span_prefill=mechanism, oracle_rescued_gi_wrong=cases,
+                oracle_cases_span_correct=sum(case["span"]["correct"] for case in cases))
+
+
 def select_multikey_replays(samples, args):
-    def read(run, kind):
-        path = Path(args.out).parent / f"first_merge_32k_multikey_1_{run}.jsonl"
+    def result_path(run):
+        return Path(args.out).parent / f"first_merge_32k_multikey_1_{run}.jsonl"
+
+    def read(run, kind, *, layer_wise=False):
+        path = result_path(run)
         with path.open(encoding="utf-8") as source:
             rows = [json.loads(line) for line in source if line.strip()]
         if not rows or rows[-1]["kind"] != "summary" or rows[-1].get("pool_tokens_per_group") != GAIN_BUDGET:
             raise ValueError(f"expected a completed P={GAIN_BUDGET} diagnostic in {path}")
         if Path(rows[0]["checkpoint"]).resolve() != Path(args.checkpoint).resolve():
             raise ValueError(f"checkpoint differs from the diagnostic in {path}")
+        if layer_wise and (rows[-1].get("prefill_chunk") != 0 or rows[0].get("copy_pool_seed") != args.copy_seed):
+            raise ValueError(f"expected layer-wise prefill and the same copy seed in {path}")
         records = [row for row in rows if row["kind"] == kind]
         keyed = {row["prompt_hash"]: row for row in records}
         if len(keyed) != len(records):
             raise ValueError(f"duplicate prompt_hash in {path}")
         return keyed
 
+    span_mode = getattr(args, "multikey_span", False)
     oracle = {h: row for h, row in read("oracle", "failure").items() if row["rescued"] is True}
-    paired = read("paired", "sample")
+    paired = read("paired", "sample", layer_wise=span_mode)
     if len(paired) != args.samples or not oracle.keys() <= paired.keys():
         raise ValueError("saved Multikey results disagree on sample count or oracle prompt hashes")
     still_wrong = {h for h in oracle if not paired[h]["gi"]["correct"]}
@@ -1116,17 +1205,30 @@ def select_multikey_replays(samples, args):
         raise ValueError(f"expected 5 distinct oracle rescues missed by Gi and 3 Gi regressions, "
                          f"got {len(still_wrong)} and {len(lost)} with {len(still_wrong & lost)} overlaps")
 
+    historical = {}
+    if span_mode and result_path("retention").exists():
+        historical = read("retention", "sample", layer_wise=True)
     selected = []
-    remaining = still_wrong | lost
+    remaining = set(paired) if span_mode else still_wrong | lost
     for ordinal, sample in enumerate(samples):
         fingerprint = hashlib.sha256(sample_prompt(sample).encode()).hexdigest()
         if fingerprint in remaining:
             previous = paired[fingerprint]
             if sample["outputs"] != previous["target"]:
                 raise ValueError(f"gold answer changed for Multikey prompt {fingerprint}")
-            reason = "oracle_rescued_gi_wrong" if fingerprint in still_wrong else "gi_lost"
-            selected.append((ordinal, dict(sample, paired_record=previous, replay_reason=reason,
-                                           oracle_output=oracle.get(fingerprint, {}).get("oracle_output"))))
+            reason = None
+            if fingerprint in still_wrong:
+                reason = "oracle_rescued_gi_wrong"
+            elif fingerprint in lost:
+                reason = "gi_lost"
+            replay = dict(sample, paired_record=previous, replay_reason=reason,
+                          oracle_output=oracle.get(fingerprint, {}).get("oracle_output"))
+            if fingerprint in historical:
+                baseline = historical[fingerprint]["per_token"]
+                if baseline["output"] != previous["per_token"]["output"]:
+                    raise ValueError(f"per_token retention replay changed output for {fingerprint}")
+                replay["baseline_cells"] = baseline["retention"]
+            selected.append((ordinal, replay))
             remaining.remove(fingerprint)
     if remaining:
         raise ValueError(f"could not reproduce Multikey prompts by hash: {sorted(remaining)}")
@@ -1147,7 +1249,7 @@ def trace_sample_sets(hf_tokenizer, args):
     state = random.getstate()
     try:
         random.seed(COPY_SEED)
-        if getattr(args, "multikey_retention", False):
+        if getattr(args, "multikey_retention", False) or getattr(args, "multikey_span", False):
             samples = niah_samples(args.tasks, hf_tokenizer, args.length, args.samples)
             return {args.tasks: select_multikey_replays(samples, args)}
         return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
@@ -1183,7 +1285,8 @@ def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
         torch.cuda.set_device(device)
         lm = tr.build_lm(cfg, args.checkpoint, f"cuda:{device}")
         if generation_probe(args):
-            tokenizer = AutoTokenizer.from_pretrained(hf_dir) if getattr(args, "multikey_retention", False) else None
+            needs_offsets = getattr(args, "multikey_retention", False) or getattr(args, "multikey_span", False)
+            tokenizer = AutoTokenizer.from_pretrained(hf_dir) if needs_offsets else None
             conn.send(generate_probe_samples(lm, args, samples, tokenizer))
             return
         tokenizer = AutoTokenizer.from_pretrained(hf_dir)
@@ -1403,6 +1506,8 @@ def main():
                       help="replay Dense-correct P=1024 misses with annotated evidence given copy priority")
     mode.add_argument("--generate-copy-gain", action="store_true",
                       help="run paired generation with per_token and Gi at P=1024")
+    mode.add_argument("--multikey-span", action="store_true",
+                      help="run span generation at P=1024 against the saved 32 Multikey results")
     mode.add_argument("--qa2-dense", action="store_true", help="record unfiltered Dense generations on QA2")
     p.add_argument("--qa2-answer-cue", action="store_true", help="append an Answer: cue to each QA2 Dense prompt")
     p.add_argument("--multikey-retention", action="store_true", help="replay the eight Multikey cases and trace their copies")
@@ -1431,6 +1536,9 @@ def main():
         p.error("--qa2-answer-cue requires --qa2-dense")
     if args.multikey_retention and (not args.generate_copy_gain or args.tasks != "niah_multikey_1"):
         p.error("--multikey-retention requires --generate-copy-gain on niah_multikey_1")
+    if args.multikey_span and (not args.trace_first_merge or args.tasks != "niah_multikey_1"
+                              or args.length != 32768 or args.samples != 32 or args.copy_seed != COPY_SEED):
+        p.error("--multikey-span requires --trace-first-merge on niah_multikey_1 at 32K with 32 samples and seed 0")
     if args.check_only and (not args.trace_first_merge or args.devices is not None):
         p.error("--check-only requires --trace-first-merge and a single process without --devices")
     devices = None
@@ -1484,6 +1592,8 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
         from unused import niah_copy_gain  # noqa: F401
     if args.oracle_evidence:
         from unused import niah_evidence  # noqa: F401
+    if getattr(args, "multikey_span", False):
+        from unused import niah_span  # noqa: F401
     output = Path(args.out)
     if output.exists() or output.is_symlink():
         raise SystemExit(f"output already exists: {output}; set NIAH_OUTPUT_TAG for a new run")
@@ -1500,7 +1610,7 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
                 raise SystemExit(f"{task} sample {sample['index']} would truncate at {capacity} tokens")
             if qa2:
                 labeled += len(sample["evidence"]) == 2
-            elif getattr(args, "multikey_retention", False):
+            elif getattr(args, "multikey_retention", False) or getattr(args, "multikey_span", False):
                 multikey_evidence(prompt, ids, offsets, sample["outputs"])
             else:
                 locate(prompt, offsets, sample["outputs"], asked_only=True)
