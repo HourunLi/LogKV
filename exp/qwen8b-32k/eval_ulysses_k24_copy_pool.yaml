@@ -5,7 +5,6 @@ eval_main: false
 benchmark: none
 niah_benchmark: none
 eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
-eval_prefill_chunk: 0
 log_kv_copy_pool_tokens: 1024
 log_kv_copy_pool_policy: per_token
 log_kv_copy_pool_seed: 0

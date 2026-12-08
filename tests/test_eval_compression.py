@@ -34,7 +34,8 @@ def wrapper_class():
     tree = ast.parse(source.read_text())
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "LogKVLM")
-    names = {"_score_tokens", "generate_until", "loglikelihood_rolling", "_reset_eval_cache", "_warn_truncation",
+    names = {"_score_tokens", "_score_continuations", "loglikelihood", "_loglikelihood_shared",
+             "generate_until", "loglikelihood_rolling", "_reset_eval_cache", "_warn_truncation",
              "_prefill_chunk", "_forward", "_forward_chunks", "_generate_chunked", "_score_dense_256k", "_set_eval_cache",
              "_cache_storage_bytes", "_report_cache_budget", "_group_peak_memory", "_request_shard", "_gather_requests"}
     cls.bases, cls.decorator_list = [], []
@@ -46,6 +47,7 @@ def wrapper_class():
         _global_rank=lambda: 0, _world_size=lambda: 1, _local_rank=lambda: 0,
         _rank_label=lambda: "CPU",
         _request_sample_id=lambda req, **kwargs: kwargs["global_request_index"],
+        LOG_KV_DIAG=SimpleNamespace(enabled=False),
     )
     helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in {
         "_synchronize_inference_device", "_reset_inference_peak_memory", "_inference_peak_memory",
@@ -87,6 +89,55 @@ def assert_cache_reset(lm):
         else:
             assert cache.token_count == cache.recent_count == 0
             assert block.attn._log_kv_pending is None
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("context_length", [0, 8, 34])
+def test_shared_prefill_matches_each_choice_and_gathers_in_request_order(wrapper_class, monkeypatch, context_length):
+    lm = make_lm(wrapper_class, "logkv")
+    lm.eval_prefill_chunk = 8
+    context_ids = [i % 31 + 1 for i in range(context_length)]
+    first_context = " ".join(map(str, context_ids))
+    kept_ids = context_ids[-31:] or [lm.tokenizer.bos_id]
+    row = lm._forward(torch.tensor(kept_ids + [2]), 0, len(kept_ids) - 1)[0, 0]
+    best = int(row.argmax())
+    alternatives = [(best + i) % row.numel() for i in range(1, 4)]
+    rows = [
+        (first_context, str(alternatives[0])),
+        ("10 11", "13"),
+        (first_context, str(best)),
+        ("19", "20"),
+        (first_context, str(alternatives[1])),
+        ("10 11", "14"),
+        (first_context, "9 10"),
+        (first_context, str(alternatives[2])),
+    ]
+    requests = [SimpleNamespace(args=row) for row in rows]
+    lm._reset_eval_cache()
+    monkeypatch.setenv("LOGKV_EVAL_SHARED_PREFILL", "0")
+    baseline = lm.loglikelihood(requests)
+    assert baseline[2][1] and not baseline[0][1]
+    assert len(lm.ppl_metrics) == len(requests)
+
+    monkeypatch.delenv("LOGKV_EVAL_SHARED_PREFILL")
+    local_indices = ({0, 2, 4, 7}, {1, 5}, {3}, {6}, set())
+    for rank, indices in enumerate(local_indices):
+        lm._request_shard = lambda: (rank, len(local_indices))
+        lm.ppl_metrics.clear()
+
+        def gather(local, tag):
+            assert tag == "loglikelihood"
+            assert {i for i, _ in local} == indices
+            remote = [(i, expected) for i, expected in enumerate(baseline) if i not in indices]
+            return list(reversed(local)) + remote
+
+        lm.all_gather_results = gather
+        actual = lm.loglikelihood(requests)
+        assert [score for score, _ in actual] == pytest.approx([score for score, _ in baseline], abs=1e-6)
+        assert [greedy for _, greedy in actual] == [greedy for _, greedy in baseline]
+        counts = sorted(record["scored_continuations"] for record in lm.ppl_metrics)
+        assert counts == ([4], [2], [1], [1], [])[rank]
+        assert_cache_reset(lm)
 
 
 @torch.no_grad()

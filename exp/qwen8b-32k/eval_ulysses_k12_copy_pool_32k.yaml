@@ -4,7 +4,6 @@ benchmark: none
 niah_benchmark: [niah_single_2, niah_single_3]
 eval_lengths: []
 eval_max_seq_lengths: [32768]
-eval_prefill_chunk: 0
 log_kv_copy_pool_tokens: 256
 log_kv_copy_pool_policy: per_token
 log_kv_copy_pool_seed: 0

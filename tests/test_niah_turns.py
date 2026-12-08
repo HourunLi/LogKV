@@ -33,8 +33,9 @@ def wrapper_class():
     tree = ast.parse((ROOT / "eval.py").read_text())
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "LogKVLM")
-    names = {"_generate_turns", "generate_until", "_reset_eval_cache", "_warn_truncation", "_prefill_chunk", "_forward", "_forward_chunks",
-             "_generate_chunked"}
+    names = {"_generate_turns", "generate_until", "_reset_eval_cache", "_warn_truncation", "_prefill_chunk",
+             "_forward", "_forward_chunks", "_generate_chunked", "_request_shard", "_gather_requests",
+             "_group_peak_memory"}
     cls.bases, cls.decorator_list = [], []
     cls.body = [node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = dict(os=__import__("os"), torch=torch, time=time, litgpt_generate=generate,

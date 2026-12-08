@@ -63,6 +63,9 @@ cgroup 主机内存最大值，采样从 Fabric 启动后覆盖到最后一步�
 推理计时排除分词、cache 初始化/重置、压缩率统计、评分后处理和文件写入。汇总采用
 `Σtokens / Σ阶段秒数`，是汇集各卡请求的**单设备有效吞吐**，不代表集群并行吞吐；
 汇总中的秒数也是各请求耗时之和。按 prompt 长度分桶使用相同口径。
+单卡 LogKV 选择题评分默认在同题干的单 token 选项间共享前向。`LOGKV_EVAL_SHARED_PREFILL=0` 恢复逐选项前向。
+评分记录的 `scored_continuations` 表示本次前向评分的选项数，耗时和输入 token 只记一次。
+日志中的 `Loglikelihood wall time` 包含分词、评分和跨卡结果汇总，可用于相同输入的 A/B 对照。
 显存峰值包含驻留权重、cache 和临时张量，不等于 KV 大小；它是 PyTorch allocator
 口径，不含 CUDA context 等外部分配，CPU 运行记为 null。
 

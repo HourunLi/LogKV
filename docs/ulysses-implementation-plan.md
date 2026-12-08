@@ -84,7 +84,7 @@ Beta layouts use the same pinned, non-blocking upload as the rest of the ladder 
 
 For the throughput sweep, leave diagnostics disabled and run B with the reuse-attention preset at size 8 and its `_u4` and `_u2` variants. The presets use global batches 1, 2 and 4, so each group runs one microstep per optimizer step. Compare step-2 global throughput, peak memory and replay append time per call. The warm steps select different ranges of the same manifest as global batch changes.
 
-The formal training and evaluation presets use matching K and B′ and separate checkpoint paths. For example, K=12 training and the single-device and grouped evaluation paths use these commands.
+The formal training and evaluation presets use matching K and B′. The K12 training preset uses eight GPUs per sequence. Both evaluation commands assign one request per GPU and write to their configured result directories.
 
 ```bash
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k12.yaml

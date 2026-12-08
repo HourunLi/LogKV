@@ -68,12 +68,12 @@ def test_k24_copy_pool_train_and_post_train_eval_use_the_same_recipe(train_file,
     assert train["context_length"] == 262144 and train["max_steps"] == steps and train["save_ckpt"]
     assert train["ulysses_selection_size"] == train["global_batch_size"] * train["max_steps"]
     assert train["save_path"] == evaluation["save_path"]
+    assert train["ulysses_size"] == 8 and evaluation["ulysses_size"] == 1
     for config in (train, evaluation):
-        assert config["ulysses_size"] == 8
         assert config["log_kv_cluster_k_max"] == 24 and config["log_kv_B_prime"] == 370
         assert config["log_kv_copy_pool_tokens"] == 1024 and config["log_kv_copy_pool_policy"] == "per_token"
         assert config["log_kv_copy_pool_seed"] == 0
-    assert evaluation["eval_prefill_chunk"] == 0 and evaluation["log_kv_budget_mode"] == "direct_int8"
+    assert evaluation["eval_prefill_chunk"] == 32768 and evaluation["log_kv_budget_mode"] == "direct_int8"
     assert evaluation["eval_main"] is False
     assert evaluation["benchmark"] == evaluation["niah_benchmark"] == "none"
     assert evaluation["eval_lengths"] == ["32k", "64k", "128k", "256k", "512k", "1m"]
@@ -106,7 +106,7 @@ def test_matched_k12_long_eval_launch(tmp_path, pool, policy):
     assert cache == f"{checkpoint}/evaluate/{barrier}/eval_results_cache_job.json"
     assert basename == f"eval_results_p{pool}_{policy}.json"
     assert (cfg["log_kv_copy_pool_tokens"], cfg["log_kv_copy_pool_policy"], cfg["log_kv_copy_pool_seed"]) == (pool, policy, 0)
-    assert (cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"], cfg["ulysses_size"], cfg["eval_prefill_chunk"]) == (12, 740, 8, 0)
+    assert (cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"], cfg["ulysses_size"], cfg["eval_prefill_chunk"]) == (12, 740, 1, 32768)
     assert cfg["eval_main"] is False and cfg["benchmark"] == cfg["niah_benchmark"] == "none"
     assert cfg["eval_lengths"] == ["32k", "64k", "128k", "256k", "512k", "1m"]
     assert cfg["eval_suites"] == ["ruler", "babilong", "ppl", "books", "turns", "longbench2", "infinitebench"]

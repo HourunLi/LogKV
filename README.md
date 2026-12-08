@@ -121,7 +121,7 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 
 ### K12 零池 CPT 自带的评测
 
-正式 CPT 和流程 smoke 的自动评测均使用 `ulysses_size: 8`。64 卡作业最多同时评测 8 条独立请求，流程 smoke 一次评测 1 条。
+正式 CPT 和流程 smoke 的训练均使用 `ulysses_size: 8`，自动评测使用 `ulysses_size: 1`。评测时每卡独立处理一条请求，64 卡最多并行评测 64 条。
 正式配置先跑完整主线和主线 NIAH，再跑 32K、64K、128K、256K、512K、1M 六档。每档模型窗口为目标长度加
 1,024 token，默认以 32K 为 YaRN 原始长度，32K 档使用原始 RoPE，其余五档的 YaRN factor 为 2、4、8、16、32。
 长文本包括 RULER、BABILong、LongBench v2、逐轮问、总 PPL、Books PPL 和 InfiniteBench。
@@ -135,12 +135,12 @@ Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本�
 从结果 JSON 的 `inference_metrics.generate_until[0].context_len` 核对模型实际处理的上下文 token 数。
 [Smoke 评测配置](exp/qwen8b-32k/eval_ulysses_k12_smoke.yaml)
 
-### 逐层评测与 LogKV 缓存
+### 分块预填充与 LogKV 缓存
 
-Ulysses 评测默认 `eval_prefill_chunk: 0`，整段 prompt 一次前向，启动日志打印实际值。各层内部仍按
-2K 块依次完成因果 attention 和缓存更新。每 8 卡服务一条序列，prefill 每层两次 all-to-all，单 token decode
-每层一次 all-gather。`ulysses_size: 1` 的参考配置由各卡独立处理请求。复现旧的分块 prefill 时可在评测
-YAML 显式设正数，缺省时才读取 `LOGKV_EVAL_PREFILL_CHUNK`。
+K12 和 K24 评测使用 `eval_prefill_chunk: 32768`。每张卡按顺序读取一条请求的 prompt，每个 32K 块跑完所有层，
+再用各层已有的 KV 缓存处理下一块。最后一块按实际长度运行。各层内部按 2K 块完成因果 attention 和缓存更新。
+启动日志打印实际的外层块长。设置为 0 时，整段 prompt 在一次前向中按层执行。
+未设置该字段时，评测读取 `LOGKV_EVAL_PREFILL_CHUNK`，缺省值为 0。
 [评测入口](eval.py#L1738) · [单卡参考](exp/qwen8b-32k/eval_ulysses_k12_reference.yaml)
 
 每层、每条序列、每个 KV group 都独立维护三部分历史。
@@ -175,7 +175,7 @@ YAML 显式设正数，缺省时才读取 `LOGKV_EVAL_PREFILL_CHUNK`。
 下列各行可提交为独立 ModelArts 作业。前五组使用同一份 K12 CPT 最终 checkpoint，写完后即可并行评测。
 两组迁移评测在推理时使用 K24 路由，结果标签为 `ulysses_zero_pool_k12_checkpoint_k24_cache_probe`。
 末两组是 K24 精确池训评，正式作业使用 64 卡训练 2,000 步，smoke 使用 16 卡训练 1 步并评测每任务 1 条。
-这些作业每 8 卡处理一条序列，评测只跑 32K、64K、128K、256K、512K 和 1M 六档完整长文本套件。
+训练每 8 卡处理一条序列。评测每卡独立处理一条请求，覆盖 32K、64K、128K、256K、512K 和 1M 六档长文本套件。
 512K 和 1M 的 PPL 与 Books PPL 需要至少 1,048,576 token 的文档。
 [长文本数据准备](docs/eval-512k-1m.md) · [评测指标](docs/evaluation-metrics.md)
 

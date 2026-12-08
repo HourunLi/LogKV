@@ -1845,6 +1845,14 @@ class LogKVLM(LM):
         the continuation is left-truncated to its last ``max_len - 1`` tokens —
         scoring is then partial but the forward stays in bounds.
         """
+        return self._score_continuations(ctx_enc, [cont_enc], request_type=request_type)[0]
+
+    def _score_continuations(
+        self, ctx_enc: list[int], continuations: list[list[int]], *, request_type: str = "loglikelihood"
+    ) -> list[tuple[float, bool]]:
+        """Score one continuation, or share the prediction row across single-token choices."""
+        # A real candidate keeps the original forward length and chunk boundaries.
+        cont_enc = continuations[0]
         # 🌟 安全阀：如果 题干 + 选项 > max_seq_length，必须切掉题干最前面的部分
         max_len = self.model.max_seq_length
         if len(ctx_enc) + len(cont_enc) > max_len:
@@ -1894,6 +1902,7 @@ class LogKVLM(LM):
             "rank": _global_rank(), "request_type": request_type,
             "total_seq_len": seq_len, "context_len": ctx_len,
             "cont_len": len(cont_enc),
+            "scored_continuations": len(continuations),
             "forward_time_s": forward_time,
             "forward_time_ms": forward_time * 1000,
             "forward_tokens_per_sec": seq_len / forward_time if forward_time > 0 else None,
@@ -1901,7 +1910,15 @@ class LogKVLM(LM):
         })
 
         if getattr(self, "_dense_256k_eval", False) or getattr(self, "ulysses", None) is not None:
-            return score, is_greedy
+            return [(score, is_greedy)]
+
+        if len(continuations) > 1:
+            token_ids = [choice[0] for choice in continuations]
+            targets = torch.tensor(token_ids, dtype=torch.long, device=self._device)
+            row = logits[0, 0].float()
+            scores = row.log_softmax(dim=-1).index_select(0, targets).tolist()
+            greedy_token = row.argmax().item()
+            return [(score, token == greedy_token) for score, token in zip(scores, token_ids)]
 
         # ``logits`` starts at position ctx_len-1 (lm_head_start); its first
         # len(cont_enc) rows are the positions [ctx_len-1, seq_len-2] that
@@ -1909,7 +1926,7 @@ class LogKVLM(LM):
         cont_logits = logits[0, : len(cont_enc)]
         cont_targets = torch.tensor(cont_enc, dtype=torch.long, device=self._device)
 
-        return _score_continuation_logits(cont_logits, cont_targets)
+        return [_score_continuation_logits(cont_logits, cont_targets)]
 
     def _score_grouped(self, tokens, ctx_len):
         ulysses = self.ulysses
@@ -1961,24 +1978,70 @@ class LogKVLM(LM):
         return total_logprob, is_greedy, forward_time
 
     def loglikelihood(self, requests):
+        start = time.perf_counter()
         dp_rank, dp_size = self._request_shard()
+        share_prefill = (
+            os.environ.get("LOGKV_EVAL_SHARED_PREFILL", "1") == "1"
+            and getattr(self, "ulysses", None) is None
+            and not self.log_kv_dense_mode and self.swa_window_size is None
+            and not LOG_KV_DIAG.enabled
+        )
+        if share_prefill:
+            results = self._loglikelihood_shared(requests, dp_rank, dp_size)
+        else:
+            local = []
+            for req in _eval_progress(requests[dp_rank::dp_size], "loglikelihood"):
+                context, continuation = req.args[:2]
+                ctx_enc = self.tokenizer.encode(context).tolist()
+                cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
+                local.append(self._score_tokens(ctx_enc, cont_enc))
+            torch.cuda.empty_cache()
+            results = self._gather_requests(local, tag="loglikelihood")
 
-        local_requests = requests[dp_rank::dp_size]
-        results = []
+        if _is_main():
+            print(f"Loglikelihood wall time: {time.perf_counter() - start:.3f}s "
+                  f"({len(requests)} requests, shared prefill={int(share_prefill)})", flush=True)
+        return results
 
-        for req in _eval_progress(local_requests, "loglikelihood"):
-            context, continuation = req.args[0], req.args[1]
+    def _loglikelihood_shared(self, requests, dp_rank, dp_size):
+        # Find shared contexts without encoding prompts on every rank.
+        contexts = {}
+        for index, req in enumerate(requests):
+            contexts.setdefault(req.args[0], []).append(index)
 
-            ctx_enc = self.tokenizer.encode(context).tolist()
-            # Llama 3 等 use_bos=True：若对 continuation 再 encode 一次会多一个 BOS，拼接后破坏
-            # loglikelihood 对齐；Qwen 通常无 BOS，bos=False 与默认行为一致。
-            cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
+        # Start with individual jobs in request order. Merge only single-token choices.
+        work = {index: [index] for index in range(len(requests))}
+        continuation_tokens = {}
+        for indices in contexts.values():
+            if len(indices) < 2:
+                continue
+            single_indices = []
+            for index in indices:
+                continuation = requests[index].args[1]
+                if continuation not in continuation_tokens:
+                    continuation_tokens[continuation] = self.tokenizer.encode(continuation, bos=False).tolist()
+                if len(continuation_tokens[continuation]) == 1:
+                    single_indices.append(index)
+            if len(single_indices) > 1:
+                work[single_indices[0]] = single_indices
+                for index in single_indices[1:]:
+                    del work[index]
 
-            results.append(self._score_tokens(ctx_enc, cont_enc))
+        local = []
+        for indices in _eval_progress(list(work.values())[dp_rank::dp_size], "loglikelihood"):
+            ctx_enc = self.tokenizer.encode(requests[indices[0]].args[0]).tolist()
+            choices = []
+            for index in indices:
+                continuation = requests[index].args[1]
+                cont_enc = continuation_tokens.get(continuation)
+                if cont_enc is None:
+                    cont_enc = self.tokenizer.encode(continuation, bos=False).tolist()
+                choices.append(cont_enc)
+            local.extend(zip(indices, self._score_continuations(ctx_enc, choices)))
 
-        # 清理 CUDA 缓存，避免 all_gather 时 OOM
         torch.cuda.empty_cache()
-        return self._gather_requests(results, tag="loglikelihood")
+        indexed = self.all_gather_results(local, tag="loglikelihood")
+        return [result for _, result in sorted(indexed)]
 
     # ==========================================
     # 🌟 核心 2：自回归生成任务 (LongBench)
