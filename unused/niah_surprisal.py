@@ -47,6 +47,7 @@ With `--compare-copy-gain`, rank the same committed first losses by residual and
 readout gain at P=1024. Each failure includes its prompt for future replay.
 Use `--generate-copy-gain` for paired generation with the actual P=1024 pool, or `--qa2-dense`
 to record QA2 responses before Dense screening. `--qa2-answer-cue` appends `Answer:` on a new line.
+Add `--multikey-retention` to the paired mode to replay the eight Multikey cases from the saved results.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -65,7 +66,7 @@ import random
 import re
 import sys
 import time
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -984,7 +985,23 @@ def use_gain_priorities(lm):
         yield
 
 
-def generate_probe_samples(lm, args, samples):
+def multikey_evidence(prompt, ids, offsets, answers):
+    needles, _ = locate(prompt, offsets, answers, asked_only=True)
+    if len(needles) != 1 or any(not needles[0][role] for role in ("key", "value")):
+        raise RuntimeError("expected one unambiguous asked Multikey binding")
+    evidence = {}
+    for role in ("key", "value"):
+        positions = needles[0][role]
+        evidence[role] = dict(positions=positions, token_ids=[ids[pos] for pos in positions],
+                              text=prompt[offsets[positions[0]][0]:offsets[positions[-1]][1]])
+    return evidence
+
+
+def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
+    retention = getattr(args, "multikey_retention", False)
+    if retention:
+        from unused.niah_retention import record_retention
+
     if not args.qa2_dense:
         if not lm.log_kv_shared_tier or lm.swa_window_size is not None:
             raise ValueError("paired Gi requires shared-tier LogKV")
@@ -1003,11 +1020,22 @@ def generate_probe_samples(lm, args, samples):
             request = SimpleNamespace(args=(prompt, generation), task_name=task, doc_id=sample["index"])
             row = dict(kind="sample", task=task, index=sample["index"], ordinal=ordinal, target=answers,
                        prompt_hash=hashlib.sha256(prompt.encode()).hexdigest())
+            if retention:
+                _, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
+                previous = sample["paired_record"]
+                if row["prompt_hash"] != previous["prompt_hash"]:
+                    raise RuntimeError(f"Multikey sample {sample['index']} changed before replay")
+                row.update(replay_reason=sample["replay_reason"], oracle_output=sample["oracle_output"],
+                           evidence=multikey_evidence(prompt, ids, offsets, answers))
             policies = ("gi", "per_token") if ordinal % 2 else ("per_token", "gi")
             if args.qa2_dense:
                 policies = ("dense",)
             for policy in policies:
-                with use_gain_priorities(lm) if policy == "gi" else nullcontext():
+                with ExitStack() as stack:
+                    if policy == "gi":
+                        stack.enter_context(use_gain_priorities(lm))
+                    if retention:
+                        cells = stack.enter_context(record_retention(lm.model, len(ids), row["evidence"]))
                     output, = lm.generate_until([request])
                 metrics = lm.gen_metrics.pop()
                 if metrics["truncated_prompt_tokens"]:
@@ -1015,6 +1043,9 @@ def generate_probe_samples(lm, args, samples):
                 row[policy] = dict(output=output, correct=not missing_answers(task, answers, output),
                                    prefill_time_s=metrics["prefill_time_s"],
                                    generated_tokens=metrics["generated_tokens"])
+                if retention:
+                    row[policy].update(retention=cells, previous_output=previous[policy]["output"],
+                                       matches_previous=output == previous[policy]["output"])
                 row["prompt_tokens"] = metrics["prompt_len"]
             if args.qa2_dense:
                 row.update(prompt_tail=prompt[-450:], max_gen_toks=generation["max_gen_toks"],
@@ -1046,12 +1077,60 @@ def write_generation_probe(args, reports):
                                         for policy in ("per_token", "gi")})
     summary.update(kind="summary", task=args.tasks, persistent_cache_bytes=budget["persistent_cache_bytes"],
                    prefill_chunk=budget["prefill_chunk"])
+    if getattr(args, "multikey_retention", False):
+        from unused.niah_retention import summarize_retention
+
+        summary["cases"] = [dict(index=row["index"], prompt_hash=row["prompt_hash"], reason=row["replay_reason"],
+                                 **{policy: summarize_retention(row, policy) for policy in ("per_token", "gi")})
+                            for row in rows]
     with open(args.out, "x") as out:
         write_trace_record(out, budget)
         for row in rows:
             write_trace_record(out, row)
         write_trace_record(out, summary)
     print(json.dumps(summary), flush=True)
+
+
+def select_multikey_replays(samples, args):
+    def read(run, kind):
+        path = Path(args.out).parent / f"first_merge_32k_multikey_1_{run}.jsonl"
+        with path.open(encoding="utf-8") as source:
+            rows = [json.loads(line) for line in source if line.strip()]
+        if not rows or rows[-1]["kind"] != "summary" or rows[-1].get("pool_tokens_per_group") != GAIN_BUDGET:
+            raise ValueError(f"expected a completed P={GAIN_BUDGET} diagnostic in {path}")
+        if Path(rows[0]["checkpoint"]).resolve() != Path(args.checkpoint).resolve():
+            raise ValueError(f"checkpoint differs from the diagnostic in {path}")
+        records = [row for row in rows if row["kind"] == kind]
+        keyed = {row["prompt_hash"]: row for row in records}
+        if len(keyed) != len(records):
+            raise ValueError(f"duplicate prompt_hash in {path}")
+        return keyed
+
+    oracle = {h: row for h, row in read("oracle", "failure").items() if row["rescued"] is True}
+    paired = read("paired", "sample")
+    if len(paired) != args.samples or not oracle.keys() <= paired.keys():
+        raise ValueError("saved Multikey results disagree on sample count or oracle prompt hashes")
+    still_wrong = {h for h in oracle if not paired[h]["gi"]["correct"]}
+    lost = {h for h, row in paired.items() if row["per_token"]["correct"] and not row["gi"]["correct"]}
+    if len(still_wrong) != 5 or len(lost) != 3 or still_wrong & lost:
+        raise ValueError(f"expected 5 distinct oracle rescues missed by Gi and 3 Gi regressions, "
+                         f"got {len(still_wrong)} and {len(lost)} with {len(still_wrong & lost)} overlaps")
+
+    selected = []
+    remaining = still_wrong | lost
+    for ordinal, sample in enumerate(samples):
+        fingerprint = hashlib.sha256(sample_prompt(sample).encode()).hexdigest()
+        if fingerprint in remaining:
+            previous = paired[fingerprint]
+            if sample["outputs"] != previous["target"]:
+                raise ValueError(f"gold answer changed for Multikey prompt {fingerprint}")
+            reason = "oracle_rescued_gi_wrong" if fingerprint in still_wrong else "gi_lost"
+            selected.append((ordinal, dict(sample, paired_record=previous, replay_reason=reason,
+                                           oracle_output=oracle.get(fingerprint, {}).get("oracle_output"))))
+            remaining.remove(fingerprint)
+    if remaining:
+        raise ValueError(f"could not reproduce Multikey prompts by hash: {sorted(remaining)}")
+    return selected
 
 
 def trace_sample_sets(hf_tokenizer, args):
@@ -1068,6 +1147,9 @@ def trace_sample_sets(hf_tokenizer, args):
     state = random.getstate()
     try:
         random.seed(COPY_SEED)
+        if getattr(args, "multikey_retention", False):
+            samples = niah_samples(args.tasks, hf_tokenizer, args.length, args.samples)
+            return {args.tasks: select_multikey_replays(samples, args)}
         return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
     finally:
         random.setstate(state)
@@ -1101,7 +1183,8 @@ def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
         torch.cuda.set_device(device)
         lm = tr.build_lm(cfg, args.checkpoint, f"cuda:{device}")
         if generation_probe(args):
-            conn.send(generate_probe_samples(lm, args, samples))
+            tokenizer = AutoTokenizer.from_pretrained(hf_dir) if getattr(args, "multikey_retention", False) else None
+            conn.send(generate_probe_samples(lm, args, samples, tokenizer))
             return
         tokenizer = AutoTokenizer.from_pretrained(hf_dir)
         stats = trace_stats(samples)
@@ -1322,6 +1405,7 @@ def main():
                       help="run paired generation with per_token and Gi at P=1024")
     mode.add_argument("--qa2-dense", action="store_true", help="record unfiltered Dense generations on QA2")
     p.add_argument("--qa2-answer-cue", action="store_true", help="append an Answer: cue to each QA2 Dense prompt")
+    p.add_argument("--multikey-retention", action="store_true", help="replay the eight Multikey cases and trace their copies")
     p.add_argument("--check-only", action="store_true",
                    help="load the diagnostic samples and tokenizer without loading weights or writing results")
     p.add_argument("--failures", type=int, default=2, help="maximum traced failures per task")
@@ -1345,6 +1429,8 @@ def main():
         p.error("--qa2-dense requires --trace-first-merge at 32K on babilong_qa2_32k")
     if args.qa2_answer_cue and not args.qa2_dense:
         p.error("--qa2-answer-cue requires --qa2-dense")
+    if args.multikey_retention and (not args.generate_copy_gain or args.tasks != "niah_multikey_1"):
+        p.error("--multikey-retention requires --generate-copy-gain on niah_multikey_1")
     if args.check_only and (not args.trace_first_merge or args.devices is not None):
         p.error("--check-only requires --trace-first-merge and a single process without --devices")
     devices = None
@@ -1414,6 +1500,8 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
                 raise SystemExit(f"{task} sample {sample['index']} would truncate at {capacity} tokens")
             if qa2:
                 labeled += len(sample["evidence"]) == 2
+            elif getattr(args, "multikey_retention", False):
+                multikey_evidence(prompt, ids, offsets, sample["outputs"])
             else:
                 locate(prompt, offsets, sample["outputs"], asked_only=True)
         if not lengths or (qa2 and not labeled and not args.qa2_dense):
@@ -1442,7 +1530,7 @@ def run_diagnostic(args, devices):
     lm = tr.build_lm(cfg, args.checkpoint, args.device)
     if generation_probe(args):
         samples = trace_sample_sets(hf_tokenizer, args)
-        write_generation_probe(args, [generate_probe_samples(lm, args, samples)])
+        write_generation_probe(args, [generate_probe_samples(lm, args, samples, hf_tokenizer)])
         return
     if args.trace_first_merge:
         trace_first_merges(lm, hf_tokenizer, args)

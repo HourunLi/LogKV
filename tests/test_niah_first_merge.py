@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import timedelta
 from types import SimpleNamespace
@@ -168,6 +169,63 @@ def test_qa2_answer_cue_changes_only_the_prompt_suffix(monkeypatch):
     answer = list(diag.trace_sample_sets(None, args)[args.tasks])
     assert baseline == list(enumerate(samples(8)))
     assert answer == [(i, dict(row, input=row["input"] + "\nAnswer:")) for i, row in baseline]
+
+
+def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path):
+    samples = [dict(index=i, input=f"Multikey prompt {i}", gen_prefix="Answer:", outputs=[str(i)]) for i in range(32)]
+    hashes = [hashlib.sha256(diag.sample_prompt(sample).encode()).hexdigest() for sample in samples]
+    oracle = [dict(kind="failure", index=i, prompt_hash=hashes[i], rescued=True, oracle_output=str(i))
+              for i in (4, 5, 17, 19, 20, 22, 25)]
+    paired = [dict(kind="sample", index=i, prompt_hash=h, target=[str(i)],
+                   per_token=dict(correct=i in (11, 23, 29)), gi=dict(correct=i in (5, 19)))
+              for i, h in enumerate(hashes)]
+    for name, rows in (("oracle", oracle), ("paired", paired)):
+        budget = dict(kind="budget", checkpoint=str(tmp_path))
+        summary = dict(kind="summary", pool_tokens_per_group=1024)
+        path = tmp_path / f"first_merge_32k_multikey_1_{name}.jsonl"
+        path.write_text("\n".join(json.dumps(row) for row in [budget, *rows, summary]), encoding="utf-8")
+
+    args = SimpleNamespace(out=tmp_path / "retention.jsonl", checkpoint=tmp_path, samples=32)
+    selected = diag.select_multikey_replays(samples, args)
+    assert [i for i, _ in selected] == [4, 11, 17, 20, 22, 23, 25, 29]
+    assert [i for i, row in selected if row["replay_reason"] == "gi_lost"] == [11, 23, 29]
+    samples[29]["input"] += " changed"
+    with pytest.raises(ValueError, match=hashes[29]):
+        diag.select_multikey_replays(samples, args)
+
+
+def test_retention_observes_live_pool_admission_and_eviction():
+    from litgpt import log_kv_copy_pool
+    from test_log_kv_copy_pool import make_model
+    from unused.niah_retention import record_retention
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.transformer = make_model("cpu", 2).transformer
+
+        def forward(self, idx):
+            cache = self.transformer.h[0].attn.kv_cache
+            cache.level_w[0, 0, 0, 0, 0] = 1
+            cache.level_p_lo[0, 0, 0, 0, 0] = 5
+            for positions, scores in (([1, 2, 3], [4., 2., 1.]), ([4], [8.])):
+                pos = torch.tensor(positions)
+                kv = torch.ones((len(pos), 128))
+                cache._copy_candidates = {(0, 0): [(pos, torch.full_like(pos, -1), torch.tensor(scores), kv, kv)]}
+                log_kv_copy_pool.commit_candidates(cache)
+            cache._copy_candidates = None
+            return idx
+
+    model = Model()
+    evidence = dict(key=dict(positions=[1, 2]), value=dict(positions=[3, 4, 5]))
+    with record_retention(model, 6, evidence) as cells:
+        model(torch.zeros((1, 6), dtype=torch.long))
+    first, other = cells
+    assert first["key"] == dict(exact=[1], recent=[], singleton=[], pool=[1], nominated=[1, 2],
+                                never_admitted=[], evicted=[2])
+    assert first["value"] == dict(exact=[4, 5], recent=[], singleton=[5], pool=[4], nominated=[3, 4],
+                                  never_admitted=[3], evicted=[])
+    assert not other["key"]["nominated"]
 
 
 def test_evidence_oracle_replays_real_copy_admission_at_fixed_capacity():
