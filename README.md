@@ -38,6 +38,16 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 精确池�
 
 ### 当前进度
 
+按 2026-12-08 最近一次确认的 ModelArts 作业状态记录。
+
+| 状态 | 作业 |
+| --- | --- |
+| 已完成 | 64 卡 K12 零池 CPT、16 卡 K24 训评 smoke，以及数字、UUID、Gi、Multikey oracle 与留存重放、QA2 Dense 等 [32K 对照](#k12-32k-精确池诊断) |
+| 最后确认在跑 | 64 卡 K24 `P=1024 per_token` 正式 CPT，完成后接续长评 |
+| 已开始，结果待回收 | 复用 K12 最终权重的五组 64K–1M 长评，包括三组 K12 主对照和两组 K24 迁移对照。[运行命令](#精确池运行命令) |
+| 待跑 | K24 8 卡[空共享顶层 A/B](#跳过空共享顶层与-8-卡-ab)和 [Multikey `span` 诊断](#multikey-span-诊断) |
+| 后续验证 | K12 8 卡空共享顶层 A/B 和 [K24 共享题干 A/B](#共享题干评分与-8-卡-ab) |
+
 - **K12 32K 首次合并诊断已完成。** 数字和 UUID 各筛 16 条，Dense 全部答对，各追踪 2 条零池 LogKV 错例。
   只有 `P=1024` 在两项任务里都达标。按 token 失真排序时，各有同层同 KV group 在两条错例上都保住至少
   三分之一的已合并答案 token，覆盖率至少是随机保留期望的 3 倍。数字有 3 个这样的层组，例如层 34、组 5
@@ -49,10 +59,6 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 精确池�
 | --- | ---: | ---: | ---: | --- |
 | 数字 | 26/32 | 27/32 | 28/32 | 救回 3 条，丢掉 1 条 |
 | UUID | 28/32 | 29/32 | 30/32 | 救回 3 条，丢掉 1 条 |
-
-截至 2026-12-07 的作业记录，64 卡 K12 CPT 已启动，64 卡 K24 精确池 CPT 已提交。
-16 卡 K24 smoke 和五组冻结 K12 权重的长文本对照已备好启动入口。配置和交接已在本地检查，
-ModelArts 上的训练后评测、1M 显存与长文本质量结果仍待确认。[运行命令](#精确池运行命令)
 
 ### Layer-major training at 256K
 
@@ -127,7 +133,7 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。主线使用完整样本，长文本每任务默认上限 100 条。
 结果写入 `evaluate/ulysses_zero_pool_k12/`。 [正式评测配置](exp/qwen8b-32k/eval_ulysses_k12.yaml)
 
-精确池实验的 K12 零池基线单独提交，与两个 `P=1024` 对照使用相同的六档长文本套件。[精确池运行命令](#精确池运行命令)
+当前精确池对照复用已完成的 K12 权重，零池与 `P=1024` 各组都使用相同的 64K–1M 五档长评。[精确池运行命令](#精确池运行命令)
 
 Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本各评 1 条 `niah_turns`，验证长上下文预填充和
 在同一份 KV 缓存上逐轮生成。结果写入 `evaluate/ulysses_zero_pool_k12_smoke_long/long<L>/`。
@@ -159,18 +165,20 @@ K12 和 K24 的训练与评测默认在构造 attention 前缀时跳过尚未写
 缓存重置后重新跳过。CPU 小模型已对照训练 loss、梯度、缓存状态，以及评测逐选项 log-prob 和 greedy 标志。
 目标 GPU 上的端到端加速仍待实测。[前缀打包计划](litgpt/log_kv_cache.py#L6816)
 
-在 ModelArts 单机 8 卡作业的仓库根目录运行所需的一行。脚本依次跑基线和优化版，日志、训练指标和逐选项结果写入 `empty_tier_*`。
+在 ModelArts 单机 8 卡作业的仓库根目录运行所需的一行。先做 K24，等 K24 正式 checkpoint 写完再跑评测 A/B。
+脚本依次跑基线和优化版，日志、训练指标和逐选项结果写入 `empty_tier_*`。
 
 ```bash
-bash logkv_empty_tier_ab.sh train k12
 bash logkv_empty_tier_ab.sh train k24
-bash logkv_empty_tier_ab.sh eval k12
 bash logkv_empty_tier_ab.sh eval k24
+bash logkv_empty_tier_ab.sh train k12
+bash logkv_empty_tier_ab.sh eval k12
 ```
 
-训练每轮用 Ulysses 8 跑 3 个 256K 步，比较第 2、3 步的 `Time (slowest rank)`。评测每轮用同一 checkpoint 和同一批 16 道
+训练每轮用 Ulysses 8 跑 3 个 256K 步，比较第 2、3 步的 `Time (slowest rank)` 之和。评测每轮用同一 checkpoint 和同一批 16 道
 `longbench2_code` 题，保持一卡一条、32K 分块及共享题干评分，比较 `Loglikelihood wall time`。逐选项结果见
-`baseline_samples.json` 和 `skip_empty_samples.json`。[A/B 脚本](logkv_empty_tier_ab.sh)
+`baseline_samples.json` 和 `skip_empty_samples.json`，按 `doc_id` 核对 log-prob 和 greedy。加速比用基线耗时除以优化版耗时。
+[A/B 脚本](logkv_empty_tier_ab.sh)
 
 ### 共享题干评分与 8 卡 A/B
 
@@ -222,28 +230,32 @@ prefill 和长文本 PPL 的张量峰值约 24–25 GiB，评测阶段可按 30 
 
 ### 精确池运行命令
 
-下列各行可提交为独立 ModelArts 作业。前五组使用同一份 K12 CPT 最终 checkpoint，写完后即可并行评测。
-两组迁移评测在推理时使用 K24 路由，结果标签为 `ulysses_zero_pool_k12_checkpoint_k24_cache_probe`。
-末两组是 K24 精确池训评，正式作业使用 64 卡训练 2,000 步，smoke 使用 16 卡训练 1 步并评测每任务 1 条。
-评测覆盖 32K、64K、128K、256K、512K 和 1M 六档长文本套件。
-512K 和 1M 的 PPL 与 Books PPL 需要至少 1,048,576 token 的文档。
+**五组长评已开始。** 每条命令对应一个独立 ModelArts 作业，复用同一个 K12 CPT 最终 checkpoint，跑 64K、128K、256K、512K、1M
+各档支持的全部长文本任务。五组均为一卡一条，实际输入超过 32K tokens 时自动分块。两组迁移评测在推理时使用 K24 路由。
 [长文本数据准备](docs/eval-512k-1m.md) · [评测指标](docs/evaluation-metrics.md)
 
-下一步优先比较同一 K12 checkpoint 的三组结果。逐任务、逐长度配对统计救回和丢掉的样本：
-`0 → 1024 per_token` 衡量开启精确池的净收益，两组 `1024` 的对比检验按失真选 token 是否优于随机选择。
-这三组 K12 长评测均为一卡一条。实际输入超过 32K tokens 时自动分块，每块最多 32,768 tokens。
+```bash
+# K12 路由，P=0 / P=1024 per_token / P=1024 random
+EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 \
+  bash eval.sh exp/qwen8b-32k/eval_ulysses_copy_pool_k12_p0_per_token.yaml
+EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 \
+  bash eval.sh exp/qwen8b-32k/eval_ulysses_copy_pool_k12_p1024_per_token.yaml
+EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 \
+  bash eval.sh exp/qwen8b-32k/eval_ulysses_copy_pool_k12_p1024_random.yaml
+
+# K12 权重 + K24 路由，P=0 / P=1024 per_token
+EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 DIAG_ARGS='--log_kv_copy_pool_tokens 0' \
+  bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_cache_probe.yaml
+EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 DIAG_ARGS='--log_kv_copy_pool_tokens 1024' \
+  bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_cache_probe.yaml
+```
+
+回收结果时按任务、长度和样本配对，优先看 `niah_multikey_1/2/3` 的救回和丢失，核对 1M 的单卡峰值显存和实际输入长度。
+`P=0 → 1024 per_token` 衡量精确池收益，`1024 per_token → 1024 random` 对照失真排序与随机准入。
+
+K24 精确池训评另用以下入口。16 卡 smoke 已结束，配置为训练 1 步并评每任务 1 条。64 卡正式作业最后确认在跑，配置为训练 2,000 步后接续长评。
 
 ```bash
-# K12 copy pool 长评测（32K–1M）
-bash eval_copy_pool_k12.sh 0 per_token
-bash eval_copy_pool_k12.sh 1024 per_token
-bash eval_copy_pool_k12.sh 1024 random
-
-# K12 权重 + K24 缓存迁移评测
-bash eval_copy_pool_k24_long.sh 0
-bash eval_copy_pool_k24_long.sh 1024
-
-# K24 训评 smoke 和正式作业
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
 ```
@@ -265,40 +277,55 @@ bash eval_copy_pool.sh 256
 bash eval_copy_pool.sh 1024
 ```
 
-**待跑。** 下列四项已有代码入口，ModelArts 结果待收集。每行单独提交一个作业，可并行跑。它们复用旧 K12 CPT
-checkpoint，按 layer 展开，每张 GPU 独立筛样本。提交版本需包含评分代码、证据定位代码和 QA2 原始标注。
+**已完成。** 数字和 UUID 的 Gi 对照、Multikey 的 Gi 生成配对、oracle 和留存重放，以及 QA2 Dense 与 `Answer:` 对照已有结果。
+Multikey oracle 救回 7/8 条筛出的错例。QA2 加 `Answer:` 前后均为 0/8，QA2 机制诊断暂缓。
 [启动器](niah_diag.sh) · [诊断主程序](unused/niah_surprisal.py) · [Gi 评分](unused/niah_copy_gain.py) · [证据定位与优先级](unused/niah_evidence.py) · [QA2 标注](unused/babi_qa2_test.txt)
 
 ```bash
 bash niah_diag.sh niah_single_2 gi
 bash niah_diag.sh niah_single_3 gi
+bash niah_diag.sh niah_multikey_1 paired
 bash niah_diag.sh niah_multikey_1 oracle
-bash niah_diag.sh babilong_qa2_32k oracle
+bash niah_diag.sh niah_multikey_1 retention
+bash niah_diag.sh babilong_qa2_32k dense
+bash niah_diag.sh babilong_qa2_32k dense-answer
 ```
 
 在 ModelArts 节点上可给任一命令追加 `--check`，用作业的离线环境读取样本和 tokenizer，检查 checkpoint 路径和
 同名结果。检查只用 CPU。QA2 使用 `BABILONG_DIR/data/qa2/32k.arrow` 或 `32k.json`，也支持已准备的 Hugging Face
 `RMT-team/babilong-1k-samples` 的 `32k/qa2` 缓存。重跑已有结果的作业可用 `NIAH_OUTPUT_TAG` 指定新后缀。
 
-四个作业都筛 Dense 答对、LogKV 答错的样本，并保存错例的完整 prompt。结果写入 K12 checkpoint 的 `evaluate/`。
+Gi 首次合并与 oracle 筛 Dense 答对、LogKV 答错的样本。结果写入 K12 checkpoint 的 `evaluate/`。
 
 | 模式 | 默认每任务筛选与追踪上限 | 比较内容 | JSONL |
 | --- | --- | --- | --- |
 | 数字 `gi` | 筛 16 条，最多追踪 2 条 | 零池前向固定合并轨迹，模拟 `P=1024` 的 Gi 与 `per_token` 选槽 | `first_merge_32k_numbers_gi.jsonl` |
 | UUID `gi` | 筛 16 条，最多追踪 2 条 | 同一组候选比较两种评分保住的答案 token | `first_merge_32k_uuid_gi.jsonl` |
 | Multikey 1 `oracle` | 筛 32 条，最多重跑 8 条 | 固定 `P=1024`，优先保留被问到的 key 和 value 后重新生成 | `first_merge_32k_multikey_1_oracle.jsonl` |
-| BABILong QA2 `oracle` | 筛 32 条，最多重跑 8 条 | 固定 `P=1024`，优先保留两条支持事实后重新生成 | `first_merge_32k_babilong_qa2_oracle.jsonl` |
 
 `gi` 用固定 seed 重新筛样本。旧首次合并记录缺少完整 prompt，无法原样重放。从 `evaluate/` 目录读最后一行汇总。
 
 ```bash
-tail -n 1 first_merge_32k_{numbers_gi,uuid_gi,multikey_1_oracle,babilong_qa2_oracle}.jsonl
+tail -n 1 first_merge_32k_{numbers_gi,uuid_gi,multikey_1_oracle}.jsonl
 ```
 
 - `gi` 看 `gi_only` 与 `per_token_only`，分别是改用 Gi 后多保住和丢掉的答案 token。汇总按层和 KV group
   累计，逐错例记录可查具体位置。`insufficient_misses: true` 表示筛到的错例少于两条。
 - `oracle` 看 `rescued / oracle_replayed`，分母是实际重跑的错例数。对照是普通 `P=1024 per_token`，
   `unmatched_evidence` 记录因证据无法唯一定位而未重跑的错例。[汇总代码](unused/niah_surprisal.py#L895)
+
+#### Multikey `span` 诊断
+
+**待跑。** 复用 K12 checkpoint 和已有的 Multikey 配对、oracle JSONL。在原来 32 条 32K 样本上固定 `P=1024`，检查片段联合入池、整段淘汰效果。
+先做 CPU 检查，再运行生成。作业在同一次 prefill 记录 key/value 留存，随后用该缓存继续生成。
+
+```bash
+bash niah_diag.sh niah_multikey_1 span --check
+bash niah_diag.sh niah_multikey_1 span
+```
+
+从 `evaluate/first_merge_32k_multikey_1_span.jsonl` 的最后一行读取相对 `per_token` 基线 `20/32` 的救回、丢失和净增，
+再核对 oracle 救回但 Gi 仍错的 `#4、#17、#20、#22、#25` 的生成与 prefill 留存。[片段实现](unused/niah_span.py)
 
 ### 重放与训练计时
 
