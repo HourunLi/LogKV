@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -208,3 +209,25 @@ def test_layer_major_prefill_admits_at_beta_and_keeps_future_tokens_causal():
     tokens[:, 49:] = (tokens[:, 49:] + 1) % 32
     changed = model(tokens, input_pos=torch.arange(72))
     torch.testing.assert_close(scores[:, :49], changed[:, :49], atol=1e-6, rtol=1e-6)
+
+
+@torch.no_grad()
+def test_gi_diagnostic_changes_live_copy_admission():
+    from unused.niah_surprisal import use_gain_priorities
+
+    torch.manual_seed(3)
+    model = make_model("cpu", 2)
+    cache = model.transformer.h[0].attn.kv_cache
+    tokens = torch.randint(32, (1, 72))
+    positions = torch.arange(72)
+    baseline = model(tokens, input_pos=positions)
+    baseline_copies = cache.alpha_pos.clone()
+    model.reset_log_kv_cache()
+    with use_gain_priorities(SimpleNamespace(model=model)):
+        gi = model(tokens, input_pos=positions)
+    assert cache.alpha_valid.all()
+    assert torch.isfinite(cache.copy_pool_scores).all()
+    assert not torch.equal(cache.alpha_pos, baseline_copies)
+    assert not torch.equal(gi, baseline)
+    model.reset_log_kv_cache()
+    torch.testing.assert_close(model(tokens, input_pos=positions), baseline)

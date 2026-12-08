@@ -4,18 +4,18 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 if [[ $# -lt 1 || $# -gt 3 || ( $# -eq 3 && ${3:-} != --check ) ]]; then
-    echo "Usage: bash niah_diag.sh {niah_single_2|niah_single_3} [gi] or {niah_multikey_1|babilong_qa2_32k} oracle. Add --check after gi or oracle for a local preflight." >&2
+    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|dense] [--check]." >&2
     exit 1
 fi
 TASK=$1
 MODE=${2:-}
 CHECK=${3:-}
 case "${TASK}:${MODE}" in
-    niah_single_2:|niah_single_2:gi) TASK_NAME=numbers ;;
-    niah_single_3:|niah_single_3:gi) TASK_NAME=uuid ;;
-    niah_multikey_1:oracle) TASK_NAME=multikey_1 ;;
-    babilong_qa2_32k:oracle) TASK_NAME=babilong_qa2 ;;
-    *) echo "Task must be niah_single_2 or niah_single_3 with optional gi, or niah_multikey_1 or babilong_qa2_32k with oracle." >&2
+    niah_single_2:|niah_single_2:gi|niah_single_2:paired) TASK_NAME=numbers ;;
+    niah_single_3:|niah_single_3:gi|niah_single_3:paired) TASK_NAME=uuid ;;
+    niah_multikey_1:oracle|niah_multikey_1:paired) TASK_NAME=multikey_1 ;;
+    babilong_qa2_32k:oracle|babilong_qa2_32k:dense) TASK_NAME=babilong_qa2 ;;
+    *) echo "Use gi for numbers or UUID, paired for numbers, UUID or multikey, oracle for multikey or QA2, and dense for QA2." >&2
        exit 1 ;;
 esac
 
@@ -29,6 +29,14 @@ elif [[ ${MODE} == oracle ]]; then
     set -- --oracle-evidence --samples "${NIAH_SAMPLES:-32}"
     RESULT="${RESULT}_oracle"
     NIAH_FAILURES=${NIAH_FAILURES:-8}
+elif [[ ${MODE} == paired ]]; then
+    SAMPLES=16
+    if [[ ${TASK_NAME} == multikey_1 ]]; then SAMPLES=32; fi
+    set -- --generate-copy-gain --samples "${NIAH_SAMPLES:-${SAMPLES}}"
+    RESULT="${RESULT}_paired"
+elif [[ ${MODE} == dense ]]; then
+    set -- --qa2-dense --samples "${NIAH_SAMPLES:-8}"
+    RESULT="${RESULT}_dense"
 elif [[ -n ${NIAH_SAMPLES:-} ]]; then
     set -- --samples "${NIAH_SAMPLES}"
 fi

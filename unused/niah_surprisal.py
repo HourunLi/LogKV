@@ -45,6 +45,8 @@ Use `--devices 0,1,2,3,4,5,6,7` to split the sample set among independent GPU wo
 parent selects up to `--failures` distinct misses per task after screening and writes one JSONL file.
 With `--compare-copy-gain`, rank the same committed first losses by residual and by marginal
 readout gain at P=1024. Each failure includes its prompt for future replay.
+Use `--generate-copy-gain` for paired generation with the actual P=1024 pool, or `--qa2-dense`
+to record QA2 responses before Dense screening.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -63,7 +65,7 @@ import random
 import re
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -363,10 +365,14 @@ def niah_samples(task, hf_tokenizer, length, count):
                             TOKENIZER=hf_tokenizer, **settings)
 
 
+def sample_prompt(sample):
+    prefix = sample.get("gen_prefix") or ""
+    return sample["input"] + (" " + prefix if prefix else "")
+
+
 def prompt_ids(sample, tokenizer, hf_tokenizer):
     """The eval tokenizer's ids of lm-eval's plain-text context and HF character offsets for them."""
-    prefix = sample.get("gen_prefix") or ""
-    prompt = sample["input"] + (" " + prefix if prefix else "")
+    prompt = sample_prompt(sample)
     ids = tokenizer.encode(prompt).tolist()
     encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
     shift = len(ids) - len(encoded["input_ids"])
@@ -943,13 +949,118 @@ def write_trace_record(out, record):
     out.flush()
 
 
+def generation_probe(args):
+    return getattr(args, "generate_copy_gain", False) or getattr(args, "qa2_dense", False)
+
+
+@contextmanager
+def use_gain_priorities(lm):
+    from litgpt import log_kv_copy_pool
+
+    tracer = FirstMergeTrace((), lm.model.max_seq_length, compare_gain=True)
+    commit = log_kv_copy_pool.commit_candidates
+
+    def commit_with_gain(cache):
+        layer = tracer.layers[cache]
+        for (_, group), chunks in cache._copy_candidates.items():
+            positions = torch.cat([chunk[0] for chunk in chunks]).cpu().numpy()
+            valid = positions >= 0
+            if not valid.any():
+                continue
+            gains = tracer.gains[layer, group][positions[valid]]
+            if not np.isfinite(gains).all():
+                raise RuntimeError(f"missing Gi for a copy candidate at layer {layer}, group {group}")
+            scores = np.zeros(len(positions), dtype=np.float32)
+            scores[valid] = gains
+            priorities = torch.as_tensor(scores, device=chunks[0][2].device)
+            for chunk, values in zip(chunks, priorities.split([chunk[0].numel() for chunk in chunks])):
+                chunk[2].copy_(values)
+        commit(cache)
+
+    # shortcut: reuse the synchronized merge observer for correctness, measure throughput after a fused implementation.
+    with ExitStack() as stack:
+        tracer.install(lm.model, stack)
+        stack.enter_context(patch.object(log_kv_copy_pool, "commit_candidates", commit_with_gain))
+        yield
+
+
+def generate_probe_samples(lm, args, samples):
+    if not args.qa2_dense:
+        if not lm.log_kv_shared_tier or lm.swa_window_size is not None:
+            raise ValueError("paired Gi requires shared-tier LogKV")
+        lm.eval_prefill_chunk = 0
+        lm.log_kv_copy_pool_policy = "per_token"
+        lm.log_kv_copy_pool_seed = args.copy_seed
+    set_trace_cache_mode(lm, dense=args.qa2_dense, pool_tokens=0 if args.qa2_dense else GAIN_BUDGET)
+    budget = dict(kind="budget", checkpoint=str(lm.checkpoint_dir),
+                  prefill_chunk=lm._prefill_chunk(), **lm.cache_budget)
+    rows = []
+    for task, shard in samples.items():
+        for ordinal, sample in shard:
+            prompt = sample_prompt(sample)
+            generation = sample.get("generation", dict(max_gen_toks=args.max_new, do_sample=False))
+            answers = sample["outputs"]
+            request = SimpleNamespace(args=(prompt, generation), task_name=task, doc_id=sample["index"])
+            row = dict(kind="sample", task=task, index=sample["index"], ordinal=ordinal, target=answers,
+                       prompt_hash=hashlib.sha256(prompt.encode()).hexdigest())
+            policies = ("gi", "per_token") if ordinal % 2 else ("per_token", "gi")
+            if args.qa2_dense:
+                policies = ("dense",)
+            for policy in policies:
+                with use_gain_priorities(lm) if policy == "gi" else nullcontext():
+                    output, = lm.generate_until([request])
+                metrics = lm.gen_metrics.pop()
+                if metrics["truncated_prompt_tokens"]:
+                    raise RuntimeError(f"{task} sample {sample['index']} was truncated")
+                row[policy] = dict(output=output, correct=not missing_answers(task, answers, output),
+                                   prefill_time_s=metrics["prefill_time_s"],
+                                   generated_tokens=metrics["generated_tokens"])
+                row["prompt_tokens"] = metrics["prompt_len"]
+            if args.qa2_dense:
+                row.update(prompt_tail=prompt[-450:], max_gen_toks=generation["max_gen_toks"],
+                           evidence=[span["text"] for span in sample["evidence"]])
+            rows.append(row)
+    return budget, rows
+
+
+def write_generation_probe(args, reports):
+    if not reports:
+        raise RuntimeError("diagnostic has no samples to generate")
+    budget = reports[0][0]
+    if any(other != budget for other, _ in reports):
+        raise RuntimeError("generation workers disagree on checkpoint or cache budget")
+    rows = sorted((row for _, samples in reports for row in samples), key=lambda row: (row["task"], row["ordinal"]))
+    if args.qa2_dense:
+        summary = dict(samples=len(rows), dense_correct=sum(row["dense"]["correct"] for row in rows),
+                       cases=[{key: row[key] for key in ("index", "target", "prompt_tokens", "max_gen_toks", "dense",
+                                                        "prompt_tail", "evidence")} for row in rows])
+    else:
+        per_token = sum(row["per_token"]["correct"] for row in rows)
+        gi = sum(row["gi"]["correct"] for row in rows)
+        rescued = [row["index"] for row in rows if row["gi"]["correct"] and not row["per_token"]["correct"]]
+        lost = [row["index"] for row in rows if row["per_token"]["correct"] and not row["gi"]["correct"]]
+        summary = dict(samples=len(rows), pool_tokens_per_group=GAIN_BUDGET, per_token_correct=per_token,
+                       gi_correct=gi, rescued=len(rescued), lost=len(lost), net=gi - per_token,
+                       rescued_indices=rescued, lost_indices=lost,
+                       prefill_seconds={policy: sum(row[policy]["prefill_time_s"] for row in rows)
+                                        for policy in ("per_token", "gi")})
+    summary.update(kind="summary", task=args.tasks, persistent_cache_bytes=budget["persistent_cache_bytes"],
+                   prefill_chunk=budget["prefill_chunk"])
+    with open(args.out, "x") as out:
+        write_trace_record(out, budget)
+        for row in rows:
+            write_trace_record(out, row)
+        write_trace_record(out, summary)
+    print(json.dumps(summary), flush=True)
+
+
 def trace_sample_sets(hf_tokenizer, args):
-    if getattr(args, "oracle_evidence", False) and args.tasks == "babilong_qa2_32k":
+    if args.tasks == "babilong_qa2_32k" and (getattr(args, "oracle_evidence", False) or getattr(args, "qa2_dense", False)):
         from unused.niah_evidence import qa2_samples
 
         return {args.tasks: enumerate(qa2_samples(args.samples))}
     # Pin the upstream RULER RNG for the paired diagnostics.
-    if not (getattr(args, "compare_copy_gain", False) or getattr(args, "oracle_evidence", False)):
+    if not (getattr(args, "compare_copy_gain", False) or getattr(args, "oracle_evidence", False) or generation_probe(args)):
         return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
     state = random.getstate()
     try:
@@ -986,6 +1097,9 @@ def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
     with conn, patch.dict(os.environ, {"RANK": "0", "WORLD_SIZE": "1", "LOCAL_RANK": str(device)}):
         torch.cuda.set_device(device)
         lm = tr.build_lm(cfg, args.checkpoint, f"cuda:{device}")
+        if generation_probe(args):
+            conn.send(generate_probe_samples(lm, args, samples))
+            return
         tokenizer = AutoTokenizer.from_pretrained(hf_dir)
         stats = trace_stats(samples)
         budget = first_merge_budget(lm, args)
@@ -1081,6 +1195,17 @@ def trace_first_merges_parallel(args, cfg, hf_dir, tokenizer, devices):
             with child:
                 worker.start()
             workers.append((device, worker, parent))
+        if generation_probe(args):
+            local_reports = [read_trace_worker(conn, device) for device, _, conn in workers]
+            for device, worker, _ in workers:
+                worker.join()
+                if worker.exitcode:
+                    raise RuntimeError(f"diagnostic worker on cuda:{device} exited with status {worker.exitcode}")
+            reports = gather_trace_reports(local_reports, rank, len(topology))
+            if rank == 0:
+                write_generation_probe(args, [report for node in reports for report in node])
+            complete = True
+            return
         local_reports = [(device, *read_trace_worker(conn, device)) for device, _, conn in workers]
         reports = gather_trace_reports(local_reports, rank, len(topology))
         selected = None
@@ -1190,6 +1315,9 @@ def main():
                       help="compare per_token and Gi on screened misses at P=1024")
     mode.add_argument("--oracle-evidence", action="store_true",
                       help="replay Dense-correct P=1024 misses with annotated evidence given copy priority")
+    mode.add_argument("--generate-copy-gain", action="store_true",
+                      help="run paired generation with per_token and Gi at P=1024")
+    mode.add_argument("--qa2-dense", action="store_true", help="record unfiltered Dense generations on QA2")
     p.add_argument("--check-only", action="store_true",
                    help="load the diagnostic samples and tokenizer without loading weights or writing results")
     p.add_argument("--failures", type=int, default=2, help="maximum traced failures per task")
@@ -1206,6 +1334,11 @@ def main():
     if args.oracle_evidence and (not args.trace_first_merge or args.length != 32768
                                  or args.tasks not in ("niah_multikey_1", "babilong_qa2_32k")):
         p.error("--oracle-evidence requires --trace-first-merge at 32K on niah_multikey_1 or babilong_qa2_32k")
+    if args.generate_copy_gain and (not args.trace_first_merge or args.length != 32768
+                                  or args.tasks not in ("niah_single_2", "niah_single_3", "niah_multikey_1")):
+        p.error("--generate-copy-gain requires --trace-first-merge at 32K on numbers, UUID or multikey")
+    if args.qa2_dense and (not args.trace_first_merge or args.length != 32768 or args.tasks != "babilong_qa2_32k"):
+        p.error("--qa2-dense requires --trace-first-merge at 32K on babilong_qa2_32k")
     if args.check_only and (not args.trace_first_merge or args.devices is not None):
         p.error("--check-only requires --trace-first-merge and a single process without --devices")
     devices = None
@@ -1255,7 +1388,7 @@ def main():
 def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
     from litgpt import Tokenizer
 
-    if args.compare_copy_gain:
+    if args.compare_copy_gain or args.generate_copy_gain:
         from unused import niah_copy_gain  # noqa: F401
     if args.oracle_evidence:
         from unused import niah_evidence  # noqa: F401
@@ -1277,7 +1410,7 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
                 labeled += len(sample["evidence"]) == 2
             else:
                 locate(prompt, offsets, sample["outputs"], asked_only=True)
-        if not lengths or (qa2 and not labeled):
+        if not lengths or (qa2 and not labeled and not args.qa2_dense):
             raise SystemExit(f"{task}: no usable diagnostic samples")
         print(f"{task}: {len(lengths)} prompts, {min(lengths)}–{max(lengths)} tokens"
               + (f", {labeled}/{len(lengths)} with two supporting facts" if qa2 else ""), flush=True)
@@ -1301,6 +1434,10 @@ def run_diagnostic(args, devices):
         trace_first_merges_parallel(args, cfg, hf_dir, hf_tokenizer, devices)
         return
     lm = tr.build_lm(cfg, args.checkpoint, args.device)
+    if generation_probe(args):
+        samples = trace_sample_sets(hf_tokenizer, args)
+        write_generation_probe(args, [generate_probe_samples(lm, args, samples)])
+        return
     if args.trace_first_merge:
         trace_first_merges(lm, hf_tokenizer, args)
         return
