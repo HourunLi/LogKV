@@ -75,6 +75,7 @@ def test_copy_pool_is_read_once_and_keeps_summary_mass(device):
     cache.level_w[:, :, 0, -1, 0] = 2
     cache.level_v[:, :, 0, -1, 0] = 2
     cache.level_v_scale[:, :, 0, -1, 0] = 1
+    cache._shared_tier_started = True  # This fixture seeds the shared tier directly.
     k = torch.zeros((1, 128), device=device)
     k[0, 0] = 1
     v = torch.full_like(k, 8)

@@ -201,7 +201,7 @@ def test_shared_beta_mass_constraint_variance_and_replay(device):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
-def test_batched_tier_matches_ordered_reference_and_replay():
+def test_batched_tier_matches_ordered_reference_and_replay(monkeypatch):
     from litgpt.log_kv_cache import LogStructuredKVCache
     from litgpt.log_kv_shared import _tier
     from litgpt.log_kv_updates_triton import shared_tier_batch
@@ -216,7 +216,9 @@ def test_batched_tier_matches_ordered_reference_and_replay():
                                     beta_adaptive_merge=True, gamma_level0_reinsert=True, gamma_level_slack=0,
                                     storage_bits=8, budget_mode="direct", shared_tier=True)
 
+    monkeypatch.setenv("LOGKV_SKIP_EMPTY_SHARED_TIER", "1")
     ref, batched, replay = cache(), cache(), cache()
+    assert batched._semantic_attention_plan()[0].size(-1) == 0
     jobs = []
     # Fill both groups, then force mass/age ties and insert out of age order.
     for clusters, sizes, ages in [
@@ -239,6 +241,7 @@ def test_batched_tier_matches_ordered_reference_and_replay():
         torch.testing.assert_close(steps, expected)
     shared_tier_batch(replay, [(*job[:4], True) for job in jobs])
     for candidate in (batched, replay):
+        assert candidate._semantic_attention_plan()[0].size(-1) == candidate.K_max * candidate.B
         torch.testing.assert_close(candidate.tier_cluster, ref.tier_cluster)
         for x, y in zip(candidate._semantic_flat_level_fields(), ref._semantic_flat_level_fields()):
             if x is not None:

@@ -139,6 +139,46 @@ def test_zero_pool_checkpoint_attention_reuse_matches_loss_and_gradients():
     assert before["attn_bwd_n"] == after["attn_bwd_n"] > 0
 
 
+@pytest.mark.parametrize("copy_pool_tokens", [0, 2])
+def test_skip_empty_shared_tier_matches_checkpoint_training(monkeypatch, copy_pool_tokens):
+    torch.manual_seed(54)
+    initial = small_model()
+    inputs = torch.randint(41, (1, 512))
+    targets = torch.randint(41, inputs.shape)
+    results = []
+    for skip in (False, True):
+        if skip:
+            monkeypatch.delenv("LOGKV_SKIP_EMPTY_SHARED_TIER")
+        else:
+            monkeypatch.setenv("LOGKV_SKIP_EMPTY_SHARED_TIER", "0")
+        model = deepcopy(initial)
+        options = dict(ZERO_POOL)
+        if copy_pool_tokens:
+            options.update(B_prime=16, copy_pool_tokens=copy_pool_tokens)
+        model.enable_log_kv_training(1, train_block=8, second_order_scale=0., **options)
+        cache = model.transformer.h[0].attn.kv_cache
+        empty_width = 0 if skip else cache.K_max * cache.B
+        assert cache._semantic_attention_plan()[0].size(-1) == empty_width
+        apply_activation_checkpointing(model, check_fn=lambda module: isinstance(module, Block))
+        enable_logkv_checkpoint_replay(model, Block, reuse_attention_output=True)
+        loss = model(inputs, targets=targets)
+        assert cache.tier_cluster.ge(0).any() and cache._shared_tier_started
+        before = {name: tensor.clone() for name, tensor in cache.named_buffers() if not name.startswith("op_log")}
+        loss.backward()
+        assert cache._shared_tier_started
+        for name, tensor in before.items():
+            torch.testing.assert_close(getattr(cache, name), tensor, rtol=0, atol=0)
+        results.append((loss.detach(), tuple(p.grad for p in model.parameters()), before,
+                        cache._semantic_attention_plan()))
+        cache.reset_parameters()
+        assert cache._semantic_attention_plan()[0].size(-1) == empty_width
+
+    baseline, optimized = results
+    torch.testing.assert_close(optimized[0], baseline[0], rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(optimized[1], baseline[1], rtol=1e-5, atol=1e-7)
+    torch.testing.assert_close(optimized[2:], baseline[2:], rtol=0, atol=0)
+
+
 def two_ranks(rank, rendezvous, reuse_attention_output, copy_pool_tokens):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2)

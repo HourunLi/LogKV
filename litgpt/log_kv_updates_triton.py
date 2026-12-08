@@ -791,6 +791,8 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False, trace_gain=False):
             trace_distortion, capture, score_fields,
             num_warps=8, enable_fp_fusion=False,
         )
+    if len(steps):
+        cache._shared_tier_started = True
     diagnostics = logkv_cache_diagnostics(cache)
     if diagnostics is not None:
         phase = "replay" if replay else "route"

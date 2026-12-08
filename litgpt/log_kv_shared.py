@@ -83,6 +83,8 @@ def _tier(cache, lane, rows, plans, replay, *, observe_merge=None):
             store_rows(cache, fields, torch.tensor([z], device=device), _take(rows, slice(i, i+1)))
             cache.tier_cluster[b, g, slot] = c
         start = i + 1
+    if len(rows[0]):
+        cache._shared_tier_started = True
 
 
 def append_shared(cache, lanes, counts, block, replay_data=None):

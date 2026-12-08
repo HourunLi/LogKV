@@ -1080,6 +1080,8 @@ class LogStructuredKVCache(nn.Module):
                 raise ValueError("compressed ladder budget is too small for alpha_exact_tokens; increase B or reduce exact capacity")
         self.B_prime = B
         if self.shared_tier:
+            self._skip_empty_shared_tier = os.environ.get("LOGKV_SKIP_EMPTY_SHARED_TIER", "1") == "1"
+            self._shared_tier_started = False
             self.register_buffer("tier_cluster", torch.full((batch_size, n_groups, self.K_max * B), -1,
                                                            dtype=torch.int16, device=device), persistent=False)
         self.recent_capacity = self.recent_size * 2 if self.semantic_clusters else self.recent_size
@@ -6820,9 +6822,10 @@ class LogStructuredKVCache(nn.Module):
         """
         # Whole-array form of the per-lane (cluster, top level first) loop.
         counts = np.asarray(self._semantic_counts, dtype=np.int64)[..., ::-1]
-        if self.shared_tier:
+        if self.shared_tier and (self._shared_tier_started or not self._skip_empty_shared_tier):
             counts = counts.copy()
-            counts[..., 0] = self.B  # All top-tier physical rows are visible candidates; w=0 masks unused rows.
+            # After the first insertion, keep the original physical layout and mask unused rows by weight.
+            counts[..., 0] = self.B
         counts = counts.reshape(-1, self.K_max * self.L_alloc)
         levels = np.arange(self.L_alloc - 1, -1, -1, dtype=np.int64)
         starts = ((np.arange(self.K_max, dtype=np.int64)[:, None] * self.L_alloc + levels) * self.B_prime).reshape(-1)
@@ -7206,6 +7209,7 @@ class LogStructuredKVCache(nn.Module):
         if self.level_imp is not None:
             self.level_imp.zero_()
         if self.shared_tier:
+            self._shared_tier_started = False
             self.tier_cluster.fill_(-1)
         if self.allocate_second_order:
             self.level_sigma_u.zero_()

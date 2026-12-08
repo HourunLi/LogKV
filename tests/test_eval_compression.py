@@ -140,6 +140,41 @@ def test_shared_prefill_matches_each_choice_and_gathers_in_request_order(wrapper
         assert_cache_reset(lm)
 
 
+@pytest.mark.parametrize("copy_pool_tokens", [0, 2])
+def test_skip_empty_shared_tier_matches_choice_scores(wrapper_class, monkeypatch, copy_pool_tokens):
+    from test_log_kv_copy_pool import make_model
+
+    monkeypatch.setenv("LOGKV_EVAL_SHARED_PREFILL", "1")
+    context = " ".join(str(i % 32) for i in range(94))
+    requests = [SimpleNamespace(args=(context, str(i))) for i in range(32)]
+    results = []
+    for skip in (0, 1):
+        monkeypatch.setenv("LOGKV_SKIP_EMPTY_SHARED_TIER", str(skip))
+        lm = make_lm(wrapper_class, "logkv", block_size=96)
+        lm.model = make_model("cpu", copy_pool_tokens)
+        lm.eval_prefill_chunk = 32
+        cache = lm.model.transformer.h[0].attn.kv_cache
+        states = []
+
+        def snapshot(_model, _args, _output):
+            states.append({name: tensor.clone() for name, tensor in cache.named_buffers()})
+
+        with lm.model.register_forward_hook(snapshot):
+            scores, greedy = zip(*lm.loglikelihood(requests))
+        assert len(states) == 3
+        assert states[-1]["tier_cluster"].ge(0).any()
+        assert sum(greedy) == 1
+        assert lm.ppl_metrics[0]["scored_continuations"] == len(requests)
+        assert_cache_reset(lm)
+        assert not cache._shared_tier_started
+        results.append((scores, greedy, states))
+
+    baseline, optimized = results
+    assert optimized[0] == pytest.approx(baseline[0], abs=2e-6, rel=0)
+    assert optimized[1] == baseline[1]
+    torch.testing.assert_close(optimized[2], baseline[2], rtol=0, atol=0)
+
+
 @torch.no_grad()
 @pytest.mark.parametrize("backend", ["dense", "logkv"])
 def test_cache_compression_uses_allocated_bytes_and_full_window(wrapper_class, backend):
