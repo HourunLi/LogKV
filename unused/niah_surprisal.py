@@ -46,7 +46,7 @@ parent selects up to `--failures` distinct misses per task after screening and w
 With `--compare-copy-gain`, rank the same committed first losses by residual and by marginal
 readout gain at P=1024. Each failure includes its prompt for future replay.
 Use `--generate-copy-gain` for paired generation with the actual P=1024 pool, or `--qa2-dense`
-to record QA2 responses before Dense screening.
+to record QA2 responses before Dense screening. `--qa2-answer-cue` appends `Answer:` on a new line.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -1058,7 +1058,10 @@ def trace_sample_sets(hf_tokenizer, args):
     if args.tasks == "babilong_qa2_32k" and (getattr(args, "oracle_evidence", False) or getattr(args, "qa2_dense", False)):
         from unused.niah_evidence import qa2_samples
 
-        return {args.tasks: enumerate(qa2_samples(args.samples))}
+        samples = qa2_samples(args.samples)
+        if getattr(args, "qa2_answer_cue", False):
+            samples = [dict(sample, input=sample["input"] + "\nAnswer:") for sample in samples]
+        return {args.tasks: enumerate(samples)}
     # Pin the upstream RULER RNG for the paired diagnostics.
     if not (getattr(args, "compare_copy_gain", False) or getattr(args, "oracle_evidence", False) or generation_probe(args)):
         return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
@@ -1318,6 +1321,7 @@ def main():
     mode.add_argument("--generate-copy-gain", action="store_true",
                       help="run paired generation with per_token and Gi at P=1024")
     mode.add_argument("--qa2-dense", action="store_true", help="record unfiltered Dense generations on QA2")
+    p.add_argument("--qa2-answer-cue", action="store_true", help="append an Answer: cue to each QA2 Dense prompt")
     p.add_argument("--check-only", action="store_true",
                    help="load the diagnostic samples and tokenizer without loading weights or writing results")
     p.add_argument("--failures", type=int, default=2, help="maximum traced failures per task")
@@ -1339,6 +1343,8 @@ def main():
         p.error("--generate-copy-gain requires --trace-first-merge at 32K on numbers, UUID or multikey")
     if args.qa2_dense and (not args.trace_first_merge or args.length != 32768 or args.tasks != "babilong_qa2_32k"):
         p.error("--qa2-dense requires --trace-first-merge at 32K on babilong_qa2_32k")
+    if args.qa2_answer_cue and not args.qa2_dense:
+        p.error("--qa2-answer-cue requires --qa2-dense")
     if args.check_only and (not args.trace_first_merge or args.devices is not None):
         p.error("--check-only requires --trace-first-merge and a single process without --devices")
     devices = None

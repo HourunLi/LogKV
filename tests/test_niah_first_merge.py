@@ -154,6 +154,22 @@ def test_qa2_uses_annotated_occurrences_inside_the_current_document():
     assert pickup["start"] == prompt.rfind("Mary got the milk.")
 
 
+def test_qa2_answer_cue_changes_only_the_prompt_suffix(monkeypatch):
+    from unused import niah_evidence
+
+    def samples(count):
+        return [dict(index=i, input="Where is the milk?", outputs=["office"],
+                     generation={"max_gen_toks": 16, "do_sample": False}) for i in range(count)]
+
+    monkeypatch.setattr(niah_evidence, "qa2_samples", samples)
+    args = SimpleNamespace(tasks="babilong_qa2_32k", qa2_dense=True, qa2_answer_cue=False, samples=8)
+    baseline = list(diag.trace_sample_sets(None, args)[args.tasks])
+    args.qa2_answer_cue = True
+    answer = list(diag.trace_sample_sets(None, args)[args.tasks])
+    assert baseline == list(enumerate(samples(8)))
+    assert answer == [(i, dict(row, input=row["input"] + "\nAnswer:")) for i, row in baseline]
+
+
 def test_evidence_oracle_replays_real_copy_admission_at_fixed_capacity():
     from litgpt import log_kv_copy_pool
     from test_log_kv_copy_pool import make_model
