@@ -352,15 +352,17 @@ def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
     assert summary["span_prefill"]["multi_member_resident_slots"] == 64
 
 
-@pytest.mark.parametrize("recenter", [False, True], ids=["alpha-sweep", "re-center"])
-def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monkeypatch, recenter):
+@pytest.mark.parametrize("name", ["alpha-sweep", "re-center", "smoke", "full"])
+def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monkeypatch, name):
     from contextlib import contextmanager
 
-    from unused import niah_recenter
+    from unused import niah_pool_replay, niah_recenter
 
+    recenter = name != "alpha-sweep"
+    pool_replay = name if name in ("smoke", "full") else None
     task = "niah_multikey_1"
     args = SimpleNamespace(multikey_alpha_sweep=not recenter, multikey_recenter=recenter,
-                           qa2_dense=False, samples=32, tasks=task,
+                           copy_pool_replay=pool_replay, qa2_dense=False, samples=32, tasks=task,
                            length=32768, max_new=128, copy_seed=0, checkpoint=tmp_path,
                            out=tmp_path / "first_merge_32k_multikey_1_alpha_sweep.jsonl")
     prompts = [dict(index=i, input=f"prompt {i}", outputs=["42"]) for i in range(args.samples)]
@@ -373,12 +375,13 @@ def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monk
     original.write_text("\n".join(map(json.dumps, records)))
     monkeypatch.setattr(diag, "niah_samples", lambda *_: list(reversed(prompts)))
     selected = diag.trace_sample_sets(None, args)
-    assert [ordinal for ordinal, _ in selected[task]] == list(range(32))
-    assert [sample["input"] for _, sample in selected[task]] == [s["input"] for s in prompts]
+    count = 1 if name == "smoke" else 32
+    assert [ordinal for ordinal, _ in selected[task]] == list(range(count))
+    assert [sample["input"] for _, sample in selected[task]] == [s["input"] for s in prompts[:count]]
 
     cache = SimpleNamespace(K_max=12, real_int8=True, copy_pool_tokens=1024, copy_pool_logit_bias=0.0)
     model = SimpleNamespace(transformer=SimpleNamespace(h=[SimpleNamespace(attn=SimpleNamespace(kv_cache=cache))]))
-    lm = SimpleNamespace(model=model, log_kv_shared_tier=True, swa_window_size=None, checkpoint_dir=tmp_path,
+    lm = SimpleNamespace(model=model, tokenizer=None, log_kv_shared_tier=True, swa_window_size=None, checkpoint_dir=tmp_path,
                          _prefill_chunk=lambda: 0, cache_budget=dict(persistent_cache_bytes=123), gen_metrics=[])
 
     def set_cache_mode(lm, *, dense, pool_tokens):
@@ -397,6 +400,18 @@ def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monk
         yield dict(prefill_reads=2, decode_reads=3) if enabled else {}
         active = None
 
+    observed = []
+    evidence = {"key": {"positions": [0]}, "value": {"positions": [1]}}
+
+    @contextmanager
+    def track_pool(model_arg, ids, evidence_arg, fingerprint):
+        assert model_arg is model and active is False and len(ids) == 5 and evidence_arg == evidence
+        observed.append(fingerprint)
+        cells = [dict(layer=0, group=0, key=dict(recent=[], singleton=[], pool=[0]),
+                      value=dict(recent=[], singleton=[], pool=[]))]
+        positions = {(0, 0, policy): kept for policy, kept in (("A", {0}), ("B", {1}), ("C", {0, 1}))}
+        yield dict(stats={"flushes": 1, "checked_layer_groups": 1}, **niah_pool_replay.retention(cells, evidence, positions))
+
     def generate_until(requests):
         request, = requests
         alpha = math.exp(cache.copy_pool_logit_bias)
@@ -411,16 +426,31 @@ def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monk
 
     monkeypatch.setattr(diag, "set_trace_cache_mode", set_cache_mode)
     monkeypatch.setattr(niah_recenter, "recenter_probe", track)
+    monkeypatch.setattr(diag, "prompt_ids", lambda sample, *_: (sample["input"], range(5), None))
+    monkeypatch.setattr(diag, "multikey_evidence", lambda *args: evidence)
+    monkeypatch.setattr(niah_pool_replay, "pool_replay_probe", track_pool)
     lm.generate_until = generate_until
     diag.write_generation_probe(args, [diag.generate_probe_samples(lm, args, selected)])
-    assert calls == [(i, policy) for i in range(32)
-                     for policy in (tuple(reversed(correct)) if recenter and i % 2 else correct)]
+    assert calls == ([(0, False)] if name == "smoke" else
+                     [(i, policy) for i in range(32)
+                      for policy in (tuple(reversed(correct)) if recenter and i % 2 else correct)])
     assert cache.copy_pool_logit_bias == 0.0
     budget, *rows, summary = map(json.loads, args.out.read_text().splitlines())
     assert budget["copy_alphas"] == ([1.] if recenter else list(correct))
     assert budget["reference_jsonl"] == str(original)
-    assert [row["prompt_hash"] for row in rows] == [r["prompt_hash"] for r in records[1:-1]]
-    if recenter:
+    hashes = [r["prompt_hash"] for r in records[1:count + 1]]
+    assert [row["prompt_hash"] for row in rows] == hashes
+    assert observed == (hashes if pool_replay else [])
+    if pool_replay:
+        summary_replay = summary["pool_replay"]
+        assert summary_replay["checked_layer_groups"] == count
+        assert summary_replay["exact"]["C"] == {"key": count, "value": count, "key_and_value": count}
+        assert summary_replay["paired"]["A->B"]["key"] == dict(gained=0, lost=count, net=-count)
+        assert summary_replay["paired"]["A->B"]["value"] == dict(gained=count, lost=0, net=count)
+        assert [row["prompt_hash"] for row in summary_replay["changed_prompts"]] == hashes
+    if name == "smoke":
+        assert summary["prompt_hash"] == hashes[0] and "recenter" not in rows[0]
+    elif recenter:
         assert summary["correct"] == {"per_token": 2, "recenter": 3}
         assert (summary["rescued_indices"], summary["lost_indices"], summary["net"]) == ([0, 3], [1], 1)
         assert summary["cache_events"]["prefill_reads"] == 64 and summary["cache_events"]["decode_reads"] == 96

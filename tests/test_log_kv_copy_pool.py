@@ -339,6 +339,54 @@ def test_recenter_reads_live_beta_copies_in_actual_prefill_and_decode():
     assert not cache._copy_recenter_compare and cache.semantic_pack_backend == "auto"
 
 
+@torch.no_grad()
+def test_pool_replay_matches_native_prefill_commits():
+    from unused.niah_pool_replay import pool_replay_probe
+    from unused.niah_recenter import recenter_probe
+
+    torch.manual_seed(3)
+    model = make_model("cpu", 2)
+    cache = model.transformer.h[0].attn.kv_cache
+    tokens = torch.randint(32, (1, 73))
+    evidence = {"key": {"positions": [2]}, "value": {"positions": [3]}}
+    with recenter_probe(model, [cache], 72, enabled=False):
+        baseline = model(tokens[:, :72], input_pos=torch.arange(72))
+    model.reset_log_kv_cache()
+    with recenter_probe(model, [cache], 72, enabled=False):
+        with pool_replay_probe(model, tokens[0, :72].tolist(), evidence, "fixture") as report:
+            prefill = model(tokens[:, :72], input_pos=torch.arange(72))
+            model(tokens[:, 72:], input_pos=torch.tensor([72]))
+    assert torch.equal(baseline, prefill)
+    assert report["stats"]["flushes"] == 8
+    assert report["stats"]["checked_layer_groups"] == 16
+    assert report["stats"]["candidates"] > 0
+    assert report["layer_groups"] == 2
+
+
+def test_pool_replay_refresh_is_causal_and_cannot_restore_evicted_copies():
+    import numpy as np
+
+    from unused.niah_pool_replay import replay
+
+    ids = [10, 11, 12, 13, 10, 11]
+
+    def flush(time, candidates, scores, native):
+        return time, [(np.array(candidates), np.array(scores, dtype=np.float32), np.array(native))]
+
+    initial = flush(2, [1], [1.00002], [1])
+    before_repeat = flush(5, [3], [1.0], [1])
+    seen_repeat = flush(6, [3], [1.0], [1])
+    after_eviction = flush(6, [], [], [1])
+    early, stats = replay({0: [initial, before_repeat, after_eviction]}, ids, 1, 0, prompt_hash="fixture")
+    assert early == {(0, 0, "A"): {1}, (0, 0, "B"): {3}, (0, 0, "C"): {3}}
+    assert stats["refreshed_copies"] == 0
+    late, stats = replay({0: [initial, seen_repeat]}, ids, 1, 0, prompt_hash="fixture")
+    assert late == {(0, 0, "A"): {1}, (0, 0, "B"): {3}, (0, 0, "C"): {1}}
+    assert stats["refreshed_copies"] == stats["b_c_different_pool_checks"] == 1
+    with pytest.raises(RuntimeError, match="A replay differs"):
+        replay({0: [initial, flush(6, [3], [1.0], [3])]}, ids, 1, 0, prompt_hash="fixture")
+
+
 @pytest.mark.parametrize("policy,kept", [("per_token", 2), ("one_per_pair", 1), ("random", 2)])
 def test_pool_policies_on_a_tied_pair(policy, kept):
     cache = make_model("cpu", 2).transformer.h[0].attn.kv_cache

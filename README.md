@@ -358,6 +358,19 @@ bash niah_diag.sh niah_multikey_1 span-mean
 `first_merge_32k_multikey_1_recenter.jsonl`，最后一行报告配对正确数、救回、回退、净变化，以及
 prefill/decode 校正次数和副本迁移、淘汰次数。可追加 `--check` 检查输入和 prompt 配对。
 
+在 ModelArts 上先验证原 Multikey 第一条的每次 prefill flush，再跑原 32 条的 re-center 配对和副本池回放。
+
+```bash
+bash niah_diag.sh niah_multikey_1 pool-replay-smoke && bash niah_diag.sh niah_multikey_1 pool-replay
+```
+
+回放复用 re-center 的普通 `per_token` 分支记录候选位置和 K/V 失真分数。A 逐层组核对原生提交后的副本集合，
+B 加入以 16384 个 token 为时间常数的指数衰减，C 再用已读的相同 token 二元组刷新仍在池中的副本。
+两阶段分别在 checkpoint 的 `evaluate/` 目录写入 `first_merge_32k_multikey_1_pool_replay_smoke.jsonl` 和
+`first_merge_32k_multikey_1_pool_replay.jsonl`，同时向主节点日志打印最后一行汇总。
+`pool_replay` 字段报告 A/B/C 的完整 key、value 和联合留存层组数、配对增减及变动样本的 `prompt_hash`。
+采集会增加普通基线的 prefill 耗时，延迟比较使用独立的 re-center 运行。
+
 复用 K12 CPT checkpoint，分别以 K12 和 K24 路由做 `P=1024 span` 对照。两组都用 32K 外层 prefill，跑 32K、64K、
 128K、256K、512K、1M 的全部已注册长文本任务。各组使用独立的输出目录和同步标签，按作业分配自动选卡。
 
