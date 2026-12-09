@@ -171,7 +171,12 @@ def test_qa2_answer_cue_changes_only_the_prompt_suffix(monkeypatch):
     assert answer == [(i, dict(row, input=row["input"] + "\nAnswer:")) for i, row in baseline]
 
 
-def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path):
+@pytest.mark.parametrize("relocated", [False, True])
+def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path, relocated):
+    checkpoint = tmp_path / "current-mount" / "k12"
+    recorded = tmp_path / "training-mount" / "k12" if relocated else checkpoint
+    results = checkpoint / "evaluate"
+    results.mkdir(parents=True)
     samples = [dict(index=i, input=f"Multikey prompt {i}", gen_prefix="Answer:", outputs=[str(i)]) for i in range(32)]
     hashes = [hashlib.sha256(diag.sample_prompt(sample).encode()).hexdigest() for sample in samples]
     oracle = [dict(kind="failure", index=i, prompt_hash=hashes[i], rescued=True, oracle_output=str(i))
@@ -180,12 +185,19 @@ def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path):
                    per_token=dict(correct=i in (11, 23, 29)), gi=dict(correct=i in (5, 19)))
               for i, h in enumerate(hashes)]
     for name, rows in (("oracle", oracle), ("paired", paired)):
-        budget = dict(kind="budget", checkpoint=str(tmp_path), copy_pool_seed=0)
+        budget = dict(kind="budget", checkpoint=str(recorded), copy_pool_seed=0)
         summary = dict(kind="summary", pool_tokens_per_group=1024, prefill_chunk=0)
-        path = tmp_path / f"first_merge_32k_multikey_1_{name}.jsonl"
+        path = results / f"first_merge_32k_multikey_1_{name}.jsonl"
         path.write_text("\n".join(json.dumps(row) for row in [budget, *reversed(rows), summary]), encoding="utf-8")
 
-    args = SimpleNamespace(out=tmp_path / "retention.jsonl", checkpoint=tmp_path, samples=32)
+    args = SimpleNamespace(out=results / "retention.jsonl", checkpoint=checkpoint, samples=32)
+    if relocated:
+        with pytest.raises(ValueError, match=r"training-mount/k12.*--checkpoint-alias"):
+            diag.select_multikey_replays(samples, args)
+        args.checkpoint_alias = tmp_path / "different-mount" / "k12"
+        with pytest.raises(ValueError, match="checkpoint differs"):
+            diag.select_multikey_replays(samples, args)
+        args.checkpoint_alias = recorded
     selected = diag.select_multikey_replays(samples, args)
     assert [i for i, _ in selected] == [4, 11, 17, 20, 22, 23, 25, 29]
     assert [i for i, row in selected if row["replay_reason"] == "gi_lost"] == [11, 23, 29]

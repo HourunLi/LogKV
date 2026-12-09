@@ -332,6 +332,14 @@ bash niah_diag.sh niah_multikey_1 span --checkpoint "/path/to/k12-checkpoint" --
 bash niah_diag.sh niah_multikey_1 span --checkpoint "/path/to/k12-checkpoint"
 ```
 
+同一份 checkpoint 在另一环境以不同路径挂载时，用 `--checkpoint-alias` 传入历史 JSONL 记录的路径。
+权重和 `evaluate/` 结果仍使用 `--checkpoint` 指定的目录。`--check` 通过后，保留两个路径参数运行诊断。
+
+```bash
+bash niah_diag.sh niah_multikey_1 span --checkpoint "/current/mount/k12-checkpoint" \
+  --checkpoint-alias "/recorded/mount/k12-checkpoint" --check
+```
+
 从 `evaluate/first_merge_32k_multikey_1_span.jsonl` 的最后一行读取相对 `per_token` 基线 `20/32` 的救回、丢失和净增，
 再核对 oracle 救回但 Gi 仍错的 `#4、#17、#20、#22、#25` 的生成与 prefill 留存。[片段实现](unused/niah_span.py)
 

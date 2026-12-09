@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|dense|dense-answer] [--checkpoint DIR] [--check]." >&2
+    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|dense|dense-answer] [--checkpoint DIR] [--checkpoint-alias DIR] [--check]." >&2
     exit 1
 }
 
@@ -11,6 +11,7 @@ TASK=$1
 shift
 MODE=
 CHECK=
+CHECKPOINT_ALIAS=
 if [[ $# -gt 0 && $1 != --* ]]; then
     MODE=$1
     shift
@@ -22,15 +23,19 @@ while [[ $# -gt 0 ]]; do
             CHECK=--check
             shift
             ;;
-        --checkpoint)
+        --checkpoint|--checkpoint-alias)
             if [[ $# -lt 2 || -z $2 || $2 == --* ]]; then
-                echo "ERROR: --checkpoint requires a directory path." >&2
+                echo "ERROR: $1 requires a directory path." >&2
                 exit 1
             fi
-            NIAH_CHECKPOINT=$2
-            # Relative CLI paths are relative to the caller, before entering the repo.
-            if [[ ${NIAH_CHECKPOINT} != /* ]]; then
-                NIAH_CHECKPOINT="${PWD}/${NIAH_CHECKPOINT}"
+            if [[ $1 == --checkpoint-alias ]]; then
+                CHECKPOINT_ALIAS=$2
+            else
+                NIAH_CHECKPOINT=$2
+                # Relative CLI paths are relative to the caller, before entering the repo.
+                if [[ ${NIAH_CHECKPOINT} != /* ]]; then
+                    NIAH_CHECKPOINT="${PWD}/${NIAH_CHECKPOINT}"
+                fi
             fi
             shift 2
             ;;
@@ -87,6 +92,9 @@ NIAH_ARGS=(
     --trace-first-merge --tasks "${TASK}" --length 32768
     "$@" --failures "${NIAH_FAILURES:-2}" --out "${NIAH_OUT}"
 )
+if [[ -n ${CHECKPOINT_ALIAS} ]]; then
+    NIAH_ARGS+=(--checkpoint-alias "${CHECKPOINT_ALIAS}")
+fi
 if [[ ${CHECK} == --check ]]; then
     unset NIAH_EXPECTED_NODES NIAH_EXPECTED_NODE_RANK
     exec env RANK=0 WORLD_SIZE=1 LOCAL_RANK=0 bash diag.sh "${NIAH_ARGS[@]}" --device cpu --check-only

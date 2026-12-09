@@ -134,6 +134,7 @@ def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, 
     (["invalid"], {}, "Use gi for numbers"),
     (["niah_multikey_1", "span", "--checkpoint"], {}, "--checkpoint requires a directory path"),
     (["niah_multikey_1", "span", "--checkpoint", "--check"], {}, "--checkpoint requires a directory path"),
+    (["niah_multikey_1", "span", "--checkpoint-alias", "--check"], {}, "--checkpoint-alias requires a directory path"),
     (["niah_single_2"], {"MA_NUM_HOSTS": "2", "MASTER_ADDR": "host0"}, "Invalid ModelArts node rank <unset>"),
     (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "0", "MA_VJ_NAME": "job"}, "require a master address"),
     (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "2"}, "Invalid ModelArts node rank"),
@@ -150,9 +151,9 @@ def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error
 
 
 @pytest.mark.parametrize("options,check_only,relative", [
-    (["--checkpoint", "custom weights", "--check"], True, True),
+    (["--checkpoint", "custom weights", "--checkpoint-alias", "/training/old weights", "--check"], True, True),
     (["--check", "--checkpoint", "custom weights"], True, True),
-    (["--checkpoint", "/mnt/custom weights"], False, False),
+    (["--checkpoint", "/mnt/custom weights", "--checkpoint-alias", "/training/old weights"], False, False),
     ([], False, False),
 ])
 def test_niah_span_uses_checkpoint_path_for_weights_and_outputs(tmp_path, options, check_only, relative):
@@ -171,6 +172,10 @@ def test_niah_span_uses_checkpoint_path_for_weights_and_outputs(tmp_path, option
     if relative:
         checkpoint = str(caller / checkpoint)
     assert args[args.index("--checkpoint") + 1] == checkpoint
+    if "--checkpoint-alias" in options:
+        assert args[args.index("--checkpoint-alias") + 1] == "/training/old weights"
+    else:
+        assert "--checkpoint-alias" not in args
     assert args[args.index("--out") + 1] == f"{checkpoint}/evaluate/first_merge_32k_multikey_1_span.jsonl"
     assert "--multikey-span" in args
     assert ("--check-only" in args) == check_only

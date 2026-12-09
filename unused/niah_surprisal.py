@@ -1175,6 +1175,10 @@ def summarize_span_results(rows):
 
 
 def select_multikey_replays(samples, args):
+    checkpoint_paths = {Path(args.checkpoint).expanduser().resolve()}
+    if alias := getattr(args, "checkpoint_alias", None):
+        checkpoint_paths.add(Path(alias).expanduser().resolve())
+
     def result_path(run):
         return Path(args.out).parent / f"first_merge_32k_multikey_1_{run}.jsonl"
 
@@ -1184,8 +1188,11 @@ def select_multikey_replays(samples, args):
             rows = [json.loads(line) for line in source if line.strip()]
         if not rows or rows[-1]["kind"] != "summary" or rows[-1].get("pool_tokens_per_group") != GAIN_BUDGET:
             raise ValueError(f"expected a completed P={GAIN_BUDGET} diagnostic in {path}")
-        if Path(rows[0]["checkpoint"]).resolve() != Path(args.checkpoint).resolve():
-            raise ValueError(f"checkpoint differs from the diagnostic in {path}")
+        recorded_checkpoint = rows[0]["checkpoint"]
+        if Path(recorded_checkpoint).expanduser().resolve() not in checkpoint_paths:
+            raise ValueError(f"checkpoint differs from the diagnostic in {path}: "
+                             f"recorded {recorded_checkpoint!r}, using {args.checkpoint!r}. "
+                             "For the same checkpoint under another mount, pass the recorded path as --checkpoint-alias.")
         if layer_wise and (rows[-1].get("prefill_chunk") != 0 or rows[0].get("copy_pool_seed") != args.copy_seed):
             raise ValueError(f"expected layer-wise prefill and the same copy seed in {path}")
         records = [row for row in rows if row["kind"] == kind]
@@ -1485,6 +1492,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=None, help="experiment YAML, as for eval.sh")
     p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*)")
+    p.add_argument("--checkpoint-alias",
+                   help="path of the same checkpoint recorded in historical Multikey JSONL on another mount")
     p.add_argument("--hf-tokenizer", default=None,
                    help="HF tokenizer dir (default: the one eval.sh would use, else the checkpoint's own)")
     p.add_argument("--tasks", default=None)
