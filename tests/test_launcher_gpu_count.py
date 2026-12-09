@@ -156,13 +156,14 @@ def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error
     (["--checkpoint", "/mnt/custom weights", "--checkpoint-alias", "/training/old weights"], False, False),
     ([], False, False),
 ])
-def test_niah_span_uses_checkpoint_path_for_weights_and_outputs(tmp_path, options, check_only, relative):
+@pytest.mark.parametrize("mode,sample_count", [("span", "32"), ("span-mean", "64")])
+def test_niah_span_uses_checkpoint_path_for_weights_and_outputs(tmp_path, options, check_only, relative, mode, sample_count):
     shutil.copyfile(ROOT / "niah_diag.sh", tmp_path / "niah_diag.sh")
     shutil.copyfile(ROOT / "modelarts_nodes.sh", tmp_path / "modelarts_nodes.sh")
     (tmp_path / "diag.sh").write_text('printf "received\\n"\nprintf "%s\\n" "$@"\n')
     caller = tmp_path.parent.resolve()
     env = dict(PATH=os.environ["PATH"], MA_NUM_HOSTS="1", NIAH_CHECKPOINT="/env/default weights")
-    result = subprocess.run(["bash", str(tmp_path / "niah_diag.sh"), "niah_multikey_1", "span", *options],
+    result = subprocess.run(["bash", str(tmp_path / "niah_diag.sh"), "niah_multikey_1", mode, *options],
                             cwd=caller, env=env, text=True, capture_output=True, check=True)
     args = result.stdout.split("received\n", 1)[1].splitlines()
     if options:
@@ -176,8 +177,10 @@ def test_niah_span_uses_checkpoint_path_for_weights_and_outputs(tmp_path, option
         assert args[args.index("--checkpoint-alias") + 1] == "/training/old weights"
     else:
         assert "--checkpoint-alias" not in args
-    assert args[args.index("--out") + 1] == f"{checkpoint}/evaluate/first_merge_32k_multikey_1_span.jsonl"
-    assert "--multikey-span" in args
+    suffix = mode.replace("-", "_")
+    assert args[args.index("--out") + 1] == f"{checkpoint}/evaluate/first_merge_32k_multikey_1_{suffix}.jsonl"
+    assert f"--multikey-{mode}" in args
+    assert args[args.index("--samples") + 1] == sample_count
     assert ("--check-only" in args) == check_only
     assert ("--torchrun" in args) != check_only
 

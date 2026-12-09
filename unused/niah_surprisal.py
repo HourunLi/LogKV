@@ -50,6 +50,7 @@ to record QA2 responses before Dense screening. `--qa2-answer-cue` appends `Answ
 Add `--multikey-retention` to the paired mode to replay the eight Multikey cases from the saved results.
 Use `--multikey-span --samples 32` to run joint retention on all saved Multikey prompts.
 Use `--multikey-span-paired --samples 64` to run both policies on disjoint Multikey prompts.
+Use `--multikey-span-mean --samples 64` to replay those prompts with mean span priorities.
 
     LOGKV_EVAL_PREFILL_CHUNK=0 bash diag.sh unused/niah_surprisal.py \\
         --config exp/qwen8b-32k/eval_ulysses_k12_reference.yaml \\
@@ -380,6 +381,8 @@ def prompt_ids(sample, tokenizer, hf_tokenizer):
     """The eval tokenizer's ids of lm-eval's plain-text context and HF character offsets for them."""
     prompt = sample_prompt(sample)
     ids = tokenizer.encode(prompt).tolist()
+    if len(ids) != sample.get("expected_prompt_tokens", len(ids)):
+        raise ValueError(f"token count changed for Multikey sample {sample['index']}")
     encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
     shift = len(ids) - len(encoded["input_ids"])
     if shift < 0 or ids[shift:] != list(encoded["input_ids"]):
@@ -956,7 +959,8 @@ def write_trace_record(out, record):
 
 
 def span_probe(args):
-    return getattr(args, "multikey_span", False) or getattr(args, "multikey_span_paired", False)
+    return (getattr(args, "multikey_span", False) or getattr(args, "multikey_span_paired", False)
+            or getattr(args, "multikey_span_mean", False))
 
 
 def generation_probe(args):
@@ -1014,7 +1018,9 @@ def multikey_evidence(prompt, ids, offsets, sample):
 def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
     retention = getattr(args, "multikey_retention", False)
     span_paired = getattr(args, "multikey_span_paired", False)
+    span_mean = getattr(args, "multikey_span_mean", False)
     span_mode = span_probe(args)
+    span_policy = "span_mean" if span_mean else "span"
     if retention:
         from unused.niah_retention import record_retention
     if span_paired:
@@ -1039,7 +1045,7 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
             budget.pop("copy_pool_policy", None)
             budget["copy_pool_policies"] = ["per_token", "span"]
         else:
-            budget["copy_pool_policy"] = "span"
+            budget["copy_pool_policy"] = span_policy
     rows = []
     for task, shard in samples.items():
         for ordinal, sample in shard:
@@ -1052,9 +1058,9 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
             if retention or span_mode:
                 _, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
                 row["evidence"] = multikey_evidence(prompt, ids, offsets, sample)
-            if span_paired:
+            if span_paired or span_mean:
                 if row["prompt_hash"] != sample["prompt_hash"]:
-                    raise RuntimeError(f"Multikey sample {sample['index']} changed after the overlap check")
+                    raise RuntimeError(f"Multikey sample {sample['index']} changed after prompt selection")
                 if len(ids) + generation.get("max_gen_toks", args.max_new) > lm.model.max_seq_length:
                     raise RuntimeError(f"Multikey sample {sample['index']} would be truncated")
             elif retention or span_mode:
@@ -1067,6 +1073,9 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                 policies = ("dense",)
             elif span_paired:
                 policies = ("span", "per_token") if ordinal % 2 else ("per_token", "span")
+            elif span_mean:
+                policies = (span_policy,)
+                row.update(sample["reference_policies"])
             elif span_mode:
                 policies = ("span",)
                 row.update(per_token=previous["per_token"], gi=previous["gi"])
@@ -1082,8 +1091,9 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                         cells = []
                         stack.enter_context(observe_prefill(
                             lm.model, len(ids), lambda: cells.extend(snapshot_evidence(lm.model, row["evidence"]))))
-                    if policy == "span":
-                        output, prefill = generate_with_spans(lm, request, len(ids), row["evidence"])
+                    if policy == span_policy:
+                        output, prefill = generate_with_spans(lm, request, len(ids), row["evidence"],
+                                                              mean_distortion=span_mean)
                     else:
                         output, = lm.generate_until([request])
                 metrics = lm.gen_metrics.pop()
@@ -1097,7 +1107,7 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                                        matches_previous=output == previous[policy]["output"])
                 if span_paired and policy == "per_token":
                     row[policy]["prefill"] = dict(cells=cells)
-                if policy == "span":
+                if policy == span_policy:
                     row[policy]["prefill"] = prefill
                     if "baseline_cells" in sample:
                         row["prefill_delta"] = compare_prefill_evidence(sample["baseline_cells"], prefill["cells"])
@@ -1112,6 +1122,38 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
     return budget, rows
 
 
+def paired_generation_changes(rows, baseline, policy):
+    rescued = [row["index"] for row in rows if not row[baseline]["correct"] and row[policy]["correct"]]
+    lost = [row["index"] for row in rows if row[baseline]["correct"] and not row[policy]["correct"]]
+    return dict(rescued=len(rescued), lost=len(lost), net=len(rescued) - len(lost),
+                rescued_indices=rescued, lost_indices=lost)
+
+
+def summarize_span_mean(rows, args):
+    kept, recovered, new_regressions = [], [], []
+    original_rescues = original_regressions = 0
+    for row in rows:
+        per_token, span, mean = (row[policy]["correct"] for policy in ("per_token", "span", "span_mean"))
+        if not per_token and span:
+            original_rescues += 1
+            if mean:
+                kept.append(row["index"])
+        elif per_token and not span:
+            original_regressions += 1
+            if mean:
+                recovered.append(row["index"])
+        elif per_token and not mean:
+            new_regressions.append(row["index"])
+    return dict(
+        reference_jsonl=str(multikey_result_path(args, "span_paired")),
+        span_correct=sum(row["span"]["correct"] for row in rows),
+        vs_span=paired_generation_changes(rows, "span", "span_mean"),
+        original_rescues_retained=dict(count=len(kept), total=original_rescues, indices=kept),
+        original_regressions_recovered=dict(count=len(recovered), total=original_regressions, indices=recovered),
+        new_regressions=dict(count=len(new_regressions), indices=new_regressions),
+    )
+
+
 def write_generation_probe(args, reports):
     if not reports:
         raise RuntimeError("diagnostic has no samples to generate")
@@ -1120,19 +1162,17 @@ def write_generation_probe(args, reports):
         raise RuntimeError("generation workers disagree on checkpoint or cache budget")
     rows = sorted((row for _, samples in reports for row in samples), key=lambda row: (row["task"], row["ordinal"]))
     span_mode = span_probe(args)
+    span_mean = getattr(args, "multikey_span_mean", False)
     if args.qa2_dense:
         summary = dict(samples=len(rows), dense_correct=sum(row["dense"]["correct"] for row in rows),
                        cases=[{key: row[key] for key in ("index", "target", "prompt_tokens", "max_gen_toks", "dense",
                                                         "prompt_tail", "evidence")} for row in rows])
     else:
-        policy = "span" if span_mode else "gi"
+        policy = "span_mean" if span_mean else "span" if span_mode else "gi"
         per_token = sum(row["per_token"]["correct"] for row in rows)
         correct = sum(row[policy]["correct"] for row in rows)
-        rescued = [row["index"] for row in rows if row[policy]["correct"] and not row["per_token"]["correct"]]
-        lost = [row["index"] for row in rows if row["per_token"]["correct"] and not row[policy]["correct"]]
         summary = dict(samples=len(rows), pool_tokens_per_group=GAIN_BUDGET, per_token_correct=per_token,
-                       rescued=len(rescued), lost=len(lost), net=correct - per_token,
-                       rescued_indices=rescued, lost_indices=lost,
+                       **paired_generation_changes(rows, "per_token", policy),
                        prefill_seconds={name: sum(row[name]["prefill_time_s"] for row in rows)
                                         for name in ("per_token", policy)})
         summary[f"{policy}_correct"] = correct
@@ -1140,7 +1180,9 @@ def write_generation_probe(args, reports):
         if len(rows) != args.samples or len({row["prompt_hash"] for row in rows}) != args.samples:
             raise RuntimeError("span generation did not return one result per Multikey prompt")
         summary["span_width"] = budget["span_width"]
-        if getattr(args, "multikey_span_paired", False):
+        if span_mean:
+            summary.update(summarize_span_mean(rows, args))
+        elif getattr(args, "multikey_span_paired", False):
             summary.update(sample_seed=SPAN_PAIRED_SAMPLE_SEED, reference_samples=SPAN_REFERENCE_COUNT,
                            reference_jsonl=str(multikey_result_path(args, "paired")), prompt_hash_overlap=0)
         else:
@@ -1236,6 +1278,12 @@ def read_multikey_results(args, run, kind, *, layer_wise=False):
                          "For the same checkpoint under another mount, pass the recorded path as --checkpoint-alias.")
     if layer_wise and (rows[-1].get("prefill_chunk") != 0 or rows[0].get("copy_pool_seed") != args.copy_seed):
         raise ValueError(f"expected layer-wise prefill and the same copy seed in {path}")
+    if run == "span_paired":
+        from unused.niah_span import SPAN_WIDTH
+
+        if (rows[-1].get("sample_seed") != SPAN_PAIRED_SAMPLE_SEED or rows[0].get("span_width") != SPAN_WIDTH
+                or rows[0].get("copy_pool_policies") != ["per_token", "span"]):
+            raise ValueError(f"expected the original span-paired settings in {path}")
     records = [row for row in rows if row["kind"] == kind]
     keyed = {row["prompt_hash"]: row for row in records}
     if len(keyed) != len(records):
@@ -1307,6 +1355,34 @@ def independent_multikey_samples(hf_tokenizer, args):
     return enumerate(selected)
 
 
+def replay_multikey_span_pairs(hf_tokenizer, args):
+    reference = read_multikey_results(args, "span_paired", "sample", layer_wise=True)
+    if len(reference) != args.samples:
+        raise ValueError(f"expected {args.samples} original span-paired prompts, found {len(reference)}")
+    remaining = set(reference)
+    selected = []
+    candidates = niah_samples(args.tasks, hf_tokenizer, args.length, args.samples + SPAN_REFERENCE_COUNT)
+    for sample in candidates:
+        fingerprint = hashlib.sha256(sample_prompt(sample).encode()).hexdigest()
+        if fingerprint not in remaining:
+            continue
+        previous = reference[fingerprint]
+        if sample["outputs"] != previous["target"]:
+            raise ValueError(f"gold answer changed for Multikey prompt {fingerprint}")
+        policies = {name: {key: previous[name][key] for key in ("output", "correct", "prefill_time_s")}
+                    for name in ("per_token", "span")}
+        selected.append((previous["ordinal"], dict(sample, index=previous["index"], prompt_hash=fingerprint,
+                                                  expected_prompt_tokens=previous["prompt_tokens"],
+                                                  reference_policies=policies)))
+        remaining.remove(fingerprint)
+    if remaining:
+        raise ValueError(f"could not reproduce {len(remaining)} span-paired prompts by hash "
+                         f"(first unmatched: {min(remaining)})")
+    print(f"Multikey span mean: matched {len(selected)} prompts by hash in "
+          f"{multikey_result_path(args, 'span_paired')}", flush=True)
+    return sorted(selected, key=lambda item: item[0])
+
+
 def trace_sample_sets(hf_tokenizer, args):
     if args.tasks == "babilong_qa2_32k" and (getattr(args, "oracle_evidence", False) or getattr(args, "qa2_dense", False)):
         from unused.niah_evidence import qa2_samples
@@ -1320,6 +1396,9 @@ def trace_sample_sets(hf_tokenizer, args):
         return {task: enumerate(niah_samples(task, hf_tokenizer, args.length, args.samples)) for task in args.tasks.split(",")}
     state = random.getstate()
     try:
+        if getattr(args, "multikey_span_mean", False):
+            random.seed(SPAN_PAIRED_SAMPLE_SEED)
+            return {args.tasks: replay_multikey_span_pairs(hf_tokenizer, args)}
         if getattr(args, "multikey_span_paired", False):
             random.seed(SPAN_PAIRED_SAMPLE_SEED)
             return {args.tasks: independent_multikey_samples(hf_tokenizer, args)}
@@ -1587,6 +1666,8 @@ def main():
                       help="run span generation at P=1024 against the saved 32 Multikey results")
     mode.add_argument("--multikey-span-paired", action="store_true",
                       help="pair per_token and span at P=1024 on 64 new Multikey prompts")
+    mode.add_argument("--multikey-span-mean", action="store_true",
+                      help="run mean-priority spans against the saved 64 Multikey span pairs")
     mode.add_argument("--qa2-dense", action="store_true", help="record unfiltered Dense generations on QA2")
     p.add_argument("--qa2-answer-cue", action="store_true", help="append an Answer: cue to each QA2 Dense prompt")
     p.add_argument("--multikey-retention", action="store_true", help="replay the eight Multikey cases and trace their copies")
@@ -1616,7 +1697,12 @@ def main():
     if args.multikey_retention and (not args.generate_copy_gain or args.tasks != "niah_multikey_1"):
         p.error("--multikey-retention requires --generate-copy-gain on niah_multikey_1")
     if span_probe(args):
-        mode_name, count = ("--multikey-span-paired", 64) if args.multikey_span_paired else ("--multikey-span", 32)
+        if args.multikey_span_mean:
+            mode_name, count = "--multikey-span-mean", 64
+        elif args.multikey_span_paired:
+            mode_name, count = "--multikey-span-paired", 64
+        else:
+            mode_name, count = "--multikey-span", 32
         if (not args.trace_first_merge or args.tasks != "niah_multikey_1" or args.length != 32768
                 or args.samples != count or args.copy_seed != COPY_SEED):
             p.error(f"{mode_name} requires --trace-first-merge on niah_multikey_1 at 32K with {count} samples and copy seed 0")

@@ -236,7 +236,8 @@ def test_multikey_evidence_finds_a_multiword_key_and_ignores_distractors():
         diag.multikey_evidence(prompt, ids, offsets, dict(sample, outputs=["9999999"]))
 
 
-def test_span_evicts_all_members_and_keeps_groups_isolated():
+@pytest.mark.parametrize("mean_distortion,incoming_scores", [(False, [15., 1.]), (True, [7., 3.])])
+def test_span_evicts_all_members_and_keeps_groups_isolated(mean_distortion, incoming_scores):
     from litgpt.log_kv_int8 import exact_prefix, read_exact_attention
     from test_log_kv_copy_pool import make_model
     from unused.niah_span import SpanPool
@@ -244,7 +245,7 @@ def test_span_evicts_all_members_and_keeps_groups_isolated():
     model = make_model("cpu", 3)
     cache = model.transformer.h[0].attn.kv_cache
     evidence = dict(key=dict(positions=[10]), value=dict(positions=[11, 12]))
-    pool = SpanPool(evidence)
+    pool = SpanPool(evidence, mean_distortion=mean_distortion)
 
     def candidates(pos, scores):
         positions = torch.tensor(pos)
@@ -259,7 +260,7 @@ def test_span_evicts_all_members_and_keeps_groups_isolated():
     assert report["cells"][0]["key"]["multi_member_resident"] == dict(anchor=[10], neighbor=[])
     assert report["cells"][0]["value"]["multi_member_resident"] == dict(anchor=[], neighbor=[11, 12])
 
-    cache._copy_candidates = {(0, 0): candidates([20, 21], [15., 1.])}
+    cache._copy_candidates = {(0, 0): candidates([20, 21], incoming_scores)}
     pool.commit(cache)
     _, _, positions, valid = exact_prefix(cache, 3)
     assert positions[0, 0, valid[0, 0]].tolist() == [20, 21]
@@ -280,8 +281,12 @@ def test_span_evicts_all_members_and_keeps_groups_isolated():
 def test_span_width_uses_only_nominated_original_positions():
     from unused.niah_span import form_spans
 
-    spans = list(form_spans([110, 105, -1, 101, 97, 96, 100], [1., 3., 20., 2., 5., 4., 9.], 0, {101}))
+    args = ([110, 105, -1, 101, 97, 96, 100], [1., 3., 20., 2., 5., 4., 9.], 0, {101})
+    spans = list(form_spans(*args))
+    mean_spans = list(form_spans(*args, mean_distortion=True))
     assert [span.positions for span in spans] == [(100, 97), (96,), (105,), (110,)]
+    assert [span.positions for span in mean_spans] == [span.positions for span in spans]
+    assert mean_spans[0].priority == (7., spans[0].priority[1])
 
 
 def test_span_records_prefill_then_decodes_with_live_policy():
@@ -397,7 +402,7 @@ def test_independent_span_pairs_runs_and_writes_both_prefill_snapshots(tmp_path,
     lm = SimpleNamespace(model=Model(), tokenizer=None, log_kv_shared_tier=True, swa_window_size=None,
                          checkpoint_dir=tmp_path, gen_metrics=[], _prefill_chunk=lambda: 0,
                          cache_budget=dict(copy_pool_policy="per_token", copy_pool_tokens_per_group=1024,
-                                           persistent_cache_bytes=123))
+                                           copy_pool_seed=0, persistent_cache_bytes=123))
     calls = []
 
     def generate(policy, request):
@@ -405,11 +410,15 @@ def test_independent_span_pairs_runs_and_writes_both_prefill_snapshots(tmp_path,
         calls.append((i, policy))
         lm.model(torch.zeros((1, 3), dtype=torch.long))
         lm.gen_metrics.append(dict(truncated_prompt_tokens=0, prompt_len=3, prefill_time_s=1., generated_tokens=1))
+        if policy == "span_mean":
+            return "42" if i in (0, 1) or i >= 4 else "wrong"
         return "42" if (i == 0 and policy == "span") or (i >= 1 and policy == "per_token") or i >= 3 else "wrong"
 
     lm.generate_until = lambda requests: [generate("per_token", requests[0])]
-    monkeypatch.setattr(niah_span, "generate_with_spans",
-                        lambda lm, request, *_: (generate("span", request), dict(cells=span_cells)))
+    def generate_span(lm, request, *_, mean_distortion):
+        return generate("span_mean" if mean_distortion else "span", request), dict(cells=span_cells)
+
+    monkeypatch.setattr(niah_span, "generate_with_spans", generate_span)
 
     def set_cache_mode(lm, *, dense, pool_tokens):
         assert not dense and pool_tokens == 1024
@@ -419,7 +428,8 @@ def test_independent_span_pairs_runs_and_writes_both_prefill_snapshots(tmp_path,
     monkeypatch.setattr(diag, "set_trace_cache_mode", set_cache_mode)
     task = "niah_multikey_1"
     args = SimpleNamespace(multikey_span_paired=True, samples=64, tasks=task, qa2_dense=False, copy_seed=0,
-                           max_new=128, out=tmp_path / "span_paired.jsonl")
+                           max_new=128, length=32768, checkpoint=tmp_path,
+                           out=tmp_path / "first_merge_32k_multikey_1_span_paired.jsonl")
     samples = []
     for i in range(args.samples):
         prompt = f"sample {i}"
@@ -439,6 +449,35 @@ def test_independent_span_pairs_runs_and_writes_both_prefill_snapshots(tmp_path,
     assert rows[1]["span"]["prefill"]["cells"] == span_cells
     assert rows[1]["prefill_delta"] == [dict(layer=0, group=0, key=dict(gained=[], lost=[0]),
                                              value=dict(gained=[2], lost=[]))]
+
+    paired_path = args.out
+    args.out = tmp_path / "first_merge_32k_multikey_1_span_mean.jsonl"
+    args.multikey_span_paired = False
+    args.multikey_span_mean = True
+
+    def rebuild(task_name, tokenizer, length, count):
+        assert (task_name, length, count) == (task, 32768, 96)
+        assert random.random() == random.Random(1).random()
+        return [dict(sample, index=100 + i) for i, sample in reversed(samples)]
+
+    monkeypatch.setattr(diag, "niah_samples", lambda *a: rebuild(*a)[1:])
+    with pytest.raises(ValueError, match="could not reproduce 1 span-paired prompts by hash"):
+        diag.trace_sample_sets(None, args)
+    monkeypatch.setattr(diag, "niah_samples", rebuild)
+    replay = diag.trace_sample_sets(None, args)
+    calls.clear()
+    diag.write_generation_probe(args, [diag.generate_probe_samples(lm, args, replay)])
+    assert calls == [(i, "span_mean") for i in range(64)]
+    mean_budget, *mean_rows, mean_summary = map(json.loads, args.out.read_text().splitlines())
+    assert mean_budget["copy_pool_policy"] == "span_mean"
+    assert [row["prompt_hash"] for row in mean_rows] == [row["prompt_hash"] for row in rows]
+    assert mean_summary["reference_jsonl"] == str(paired_path)
+    assert (mean_summary["per_token_correct"], mean_summary["span_correct"], mean_summary["span_mean_correct"]) == (63, 62, 62)
+    assert (mean_summary["rescued"], mean_summary["lost"], mean_summary["net"]) == (1, 2, -1)
+    assert mean_summary["vs_span"] == dict(rescued=1, lost=1, net=0, rescued_indices=[1], lost_indices=[3])
+    assert mean_summary["original_rescues_retained"] == dict(count=1, total=1, indices=[0])
+    assert mean_summary["original_regressions_recovered"] == dict(count=1, total=2, indices=[1])
+    assert mean_summary["new_regressions"] == dict(count=1, indices=[3])
 
 
 def test_retention_observes_live_pool_admission_and_eviction():

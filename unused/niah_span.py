@@ -18,7 +18,7 @@ class Span(NamedTuple):
     rows: tuple[int, ...]  # Candidate indices before admission, pool slots afterwards.
 
 
-def form_spans(positions, scores, seed, resident_positions):
+def form_spans(positions, scores, seed, resident_positions, *, mean_distortion=False):
     priorities = [(score, log_kv_copy_pool.copy_token_priority(pos, seed)) for pos, score in zip(positions, scores)]
     eligible = (i for i, pos in enumerate(positions) if pos >= 0 and pos not in resident_positions)
     ranked = sorted(eligible, key=priorities.__getitem__, reverse=True)
@@ -33,13 +33,17 @@ def form_spans(positions, scores, seed, resident_positions):
         start = anchor - 3
         members = (anchor, *(pos for pos in range(start, start + SPAN_WIDTH) if pos in available))
         rows = (row, *(available.pop(pos) for pos in members[1:]))
-        yield Span(members, priorities[row], rows)
+        priority = priorities[row]
+        if mean_distortion:
+            priority = (sum(scores[member] for member in rows) / len(rows), priority[1])
+        yield Span(members, priority, rows)
 
 
 class SpanPool:
     """Own span membership for one request. The existing cache owns the K/V slots."""
 
-    def __init__(self, evidence):
+    def __init__(self, evidence, *, mean_distortion=False):
+        self.mean_distortion = mean_distortion
         self.targets = {pos for span in evidence.values() for pos in span["positions"]}
         self.residents = {}
         self.formed_targets = {}
@@ -55,7 +59,8 @@ class SpanPool:
             old_positions = {pos for span in old_spans for pos in span.positions}
             positions = torch.cat([chunk[0] for chunk in chunks])
             scores = torch.cat([chunk[2] for chunk in chunks])
-            incoming = list(form_spans(positions.tolist(), scores.tolist(), cache.copy_pool_seed, old_positions))
+            incoming = list(form_spans(positions.tolist(), scores.tolist(), cache.copy_pool_seed, old_positions,
+                                       mean_distortion=self.mean_distortion))
             if not incoming:
                 continue
             ranked = [(span, False) for span in old_spans] + [(span, True) for span in incoming]
@@ -127,8 +132,8 @@ class SpanPool:
                     resident_by_size=dict(resident_sizes))
 
 
-def generate_with_spans(lm, request, prompt_length, evidence):
-    pool = SpanPool(evidence)
+def generate_with_spans(lm, request, prompt_length, evidence, *, mean_distortion=False):
+    pool = SpanPool(evidence, mean_distortion=mean_distortion)
     prefill = {}
 
     def capture():
