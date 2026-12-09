@@ -9,7 +9,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_ac
 from litgpt.config import Config
 from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
 from litgpt.log_kv_cache import log_kv_chunk_attention
-from litgpt.log_kv_copy_pool import commit_candidates
+from litgpt.log_kv_copy_pool import commit_candidates, gather_candidate_kv
 from litgpt.log_kv_int8 import copy_pool_ladder_width, read_exact_attention
 from litgpt.log_kv_pack import pack_mid_kv
 from litgpt.log_kv_shared import _tier
@@ -160,6 +160,27 @@ def test_pool_policies_on_a_tied_pair(policy, kept):
     cache._copy_candidates = {(0, 0): [(positions, positions.flip(0), torch.ones(2), kv, kv)]}
     commit_candidates(cache)
     assert int(cache.alpha_valid.sum()) == kept
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+def test_gather_selected_beta_and_shared_tier_candidates(device):
+    positions = torch.arange(3, device=device)
+    beta_rows = torch.tensor([3, 0, 2], device=device)
+    beta_keys = torch.arange(8, dtype=torch.bfloat16, device=device).view(4, 2)
+    tier_keys = torch.arange(10, 16, dtype=torch.float32, device=device).view(3, 2)
+    chunks = [(positions, positions, positions, beta_keys, -beta_keys, beta_rows),
+              (positions, positions, positions, tier_keys, -tier_keys)]
+    eager_keys = torch.cat((beta_keys[beta_rows], tier_keys))
+
+    for ranked in ([5, -1, 1, 3, 0], [1, -1, 0], [-1, -2]):
+        rows = torch.tensor(ranked, device=device)
+        expected = rows[rows >= 0]
+        selected, keys, values = gather_candidate_kv(chunks, rows)
+        torch.testing.assert_close(selected, expected, atol=0, rtol=0)
+        if expected.numel():
+            torch.testing.assert_close(keys, eager_keys[expected], atol=0, rtol=0)
+            torch.testing.assert_close(values, -eager_keys[expected], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(

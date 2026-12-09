@@ -1,5 +1,7 @@
 """Candidate distortion and selection for fixed per-group LogKV copy slots."""
 
+from itertools import accumulate
+
 import torch
 
 
@@ -59,7 +61,7 @@ def collect_beta(cache, block, parents, layout, cuts, lanes, lengths):
         rows = indices[section].reshape(-1)
         cache._copy_candidates.setdefault((batch, group), []).append(
             (pos[section].reshape(-1), partner[section].reshape(-1), scores[section].reshape(-1),
-             block[0][rows], block[1][rows]))
+             block[0], block[1], rows))
         begin += n
 
 
@@ -80,10 +82,39 @@ def copy_token_priority(positions, seed):
     return x ^ (x >> 16)
 
 
+def _read_candidate_kv(chunk, rows):
+    keys, values = chunk[3:5]
+    if len(chunk) == 6:
+        rows = chunk[5][rows]
+    return keys[rows], values[rows]
+
+
+def gather_candidate_kv(chunks, rows):
+    """Read selected rows in admission order, omitting negative indices."""
+    if len(chunks) == 1:
+        selected = rows[rows >= 0]
+        keys, values = _read_candidate_kv(chunks[0], selected)
+        return selected, keys, values
+
+    from litgpt.log_kv_cache import _upload
+
+    offsets = list(accumulate((chunk[0].numel() for chunk in chunks), initial=0))
+    grouped, order = rows.sort()
+    # Read the split points once, including the count of rejected rows.
+    stops = torch.searchsorted(grouped, _upload(offsets, rows.device)).tolist()
+    begin, end = stops[0], stops[-1]
+    if begin == end:
+        return rows[:0], None, None
+    keys, values = zip(*(_read_candidate_kv(chunk, grouped[lo:hi] - offset)
+                         for chunk, offset, lo, hi in zip(chunks, offsets, stops, stops[1:])))
+    restore = order[begin:end].argsort()
+    return grouped[begin:end][restore], torch.cat(keys)[restore], torch.cat(values)[restore]
+
+
 def commit_candidates(cache):
     quota = cache.copy_pool_tokens
     for (batch, group), chunks in cache._copy_candidates.items():
-        pos, partners, scores, keys, values = (torch.cat(rows) for rows in zip(*chunks))
+        pos, partners, scores = (torch.cat(rows) for rows in zip(*(chunk[:3] for chunk in chunks)))
         valid = pos >= 0
         seed = cache.copy_pool_seed
         if cache.copy_pool_policy == "one_per_pair":
@@ -100,12 +131,12 @@ def commit_candidates(cache):
             priorities = torch.cat((cache.copy_pool_scores[lane], scores)).masked_fill(~live, -torch.inf)
             ranked = tie_order[priorities[tie_order].argsort(descending=True, stable=True)]
         keep = ranked[:quota]
-        fresh = keep[(keep >= quota) & live[keep]] - quota
+        fresh, keys, values = gather_candidate_kv(chunks, (keep - quota).masked_fill(~live[keep], -1))
         if fresh.numel():
             retained = torch.where((keep < quota) & live[keep], keep, quota)
             replaceable = torch.ones(quota + 1, device=pos.device, dtype=torch.bool)
             replaceable.index_fill_(0, retained, False)
             slots = replaceable[:-1].nonzero().flatten()[:fresh.numel()]
-            cache._store_copy_rows(batch, group, slots, pos[fresh], keys[fresh], values[fresh], scores[fresh])
+            cache._store_copy_rows(batch, group, slots, pos[fresh], keys, values, scores[fresh])
 
 

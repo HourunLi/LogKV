@@ -81,5 +81,5 @@ def qa2_samples(count):
 
 def boost_copy_candidates(cache, positions):
     for chunks in cache._copy_candidates.values():
-        for candidate_pos, _, scores, _, _ in chunks:
+        for candidate_pos, _, scores, *_ in chunks:
             scores.masked_fill_(torch.isin(candidate_pos, positions), torch.inf)

@@ -75,9 +75,8 @@ class SpanPool:
                 device = positions.device
                 slots = torch.tensor(assigned, device=device)
                 rows = torch.tensor(candidate_rows, device=device)
-                keys = torch.cat([chunk[3] for chunk in chunks])
-                values = torch.cat([chunk[4] for chunk in chunks])
-                cache._store_copy_rows(batch, group, slots, positions[rows], keys[rows], values[rows], scores[rows])
+                rows, keys, values = log_kv_copy_pool.gather_candidate_kv(chunks, rows)
+                cache._store_copy_rows(batch, group, slots, positions[rows], keys, values, scores[rows])
 
             cleared = {slot for span in old_spans for slot in span.rows} - kept_slots - set(assigned)
             if cleared:
