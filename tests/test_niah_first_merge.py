@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import random
 from datetime import timedelta
 from types import SimpleNamespace
@@ -349,6 +350,60 @@ def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
     assert [case["index"] for case in summary["oracle_rescued_gi_wrong"]] == list(range(5))
     assert summary["oracle_cases_span_correct"] == 2
     assert summary["span_prefill"]["multi_member_resident_slots"] == 64
+
+
+def test_alpha_sweep_replays_original_prompts_and_pairs_answers(tmp_path, monkeypatch):
+    task = "niah_multikey_1"
+    args = SimpleNamespace(multikey_alpha_sweep=True, qa2_dense=False, samples=32, tasks=task,
+                           length=32768, max_new=128, copy_seed=0, checkpoint=tmp_path,
+                           out=tmp_path / "first_merge_32k_multikey_1_alpha_sweep.jsonl")
+    prompts = [dict(index=i, input=f"prompt {i}", outputs=["42"]) for i in range(args.samples)]
+    original = diag.multikey_result_path(args, "paired")
+    records = [dict(kind="budget", checkpoint=str(tmp_path), copy_pool_seed=0)]
+    records.extend(dict(kind="sample", index=i, ordinal=i, target=["42"], prompt_tokens=5,
+                        prompt_hash=hashlib.sha256(s["input"].encode()).hexdigest())
+                   for i, s in enumerate(prompts))
+    records.append(dict(kind="summary", prefill_chunk=0, pool_tokens_per_group=1024))
+    original.write_text("\n".join(map(json.dumps, records)))
+    monkeypatch.setattr(diag, "niah_samples", lambda *_: list(reversed(prompts)))
+    selected = diag.trace_sample_sets(None, args)
+    assert [ordinal for ordinal, _ in selected[task]] == list(range(32))
+    assert [sample["input"] for _, sample in selected[task]] == [s["input"] for s in prompts]
+
+    cache = SimpleNamespace(K_max=12, real_int8=True, copy_pool_tokens=1024, copy_pool_logit_bias=0.0)
+    model = SimpleNamespace(transformer=SimpleNamespace(h=[SimpleNamespace(attn=SimpleNamespace(kv_cache=cache))]))
+    lm = SimpleNamespace(model=model, log_kv_shared_tier=True, swa_window_size=None, checkpoint_dir=tmp_path,
+                         _prefill_chunk=lambda: 0, cache_budget=dict(persistent_cache_bytes=123), gen_metrics=[])
+
+    def set_cache_mode(lm, *, dense, pool_tokens):
+        assert not dense and pool_tokens == 1024
+        assert lm.log_kv_copy_pool_policy == "per_token" and lm.log_kv_copy_pool_seed == 0
+
+    calls = []
+    correct = {1.0: {1, 2}, 0.5: {0, 2, 3}, 0.25: {0, 1}}
+
+    def generate_until(requests):
+        request, = requests
+        alpha = math.exp(cache.copy_pool_logit_bias)
+        calls.append((request.doc_id, alpha))
+        assert request.args[1] == dict(max_gen_toks=128, do_sample=False)
+        lm.gen_metrics.append(dict(truncated_prompt_tokens=0, prompt_len=5, prefill_time_s=1., generated_tokens=1))
+        return ["42" if request.doc_id in correct[alpha] else "wrong"]
+
+    monkeypatch.setattr(diag, "set_trace_cache_mode", set_cache_mode)
+    lm.generate_until = generate_until
+    diag.write_generation_probe(args, [diag.generate_probe_samples(lm, args, selected)])
+    assert calls == [(i, alpha) for i in range(32) for alpha in correct]
+    assert cache.copy_pool_logit_bias == 0.0
+    budget, *rows, summary = map(json.loads, args.out.read_text().splitlines())
+    assert budget["copy_alphas"] == list(correct) and budget["reference_jsonl"] == str(original)
+    assert [row["prompt_hash"] for row in rows] == [r["prompt_hash"] for r in records[1:-1]]
+    assert summary["correct_by_alpha"] == {"1": 2, "0.5": 3, "0.25": 2}
+    assert [(p["rescued"], p["lost"], p["net"]) for p in summary["paired"]] == [(2, 1, 1), (1, 1, 0), (1, 2, -1)]
+
+    prompts[0]["input"] = "changed prompt"
+    with pytest.raises(ValueError, match="could not reproduce 1 original Multikey prompts by hash"):
+        diag.trace_sample_sets(None, args)
 
 
 def test_independent_multikey_samples_exclude_original_and_duplicate_hashes(tmp_path, monkeypatch):

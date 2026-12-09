@@ -1,3 +1,4 @@
+import math
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -5,6 +6,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import apply_activation_checkpointing
+from torch.nn.attention.bias import causal_lower_right
 
 from litgpt.config import Config
 from litgpt.log_kv_checkpoint import enable_logkv_checkpoint_replay
@@ -122,6 +124,67 @@ def test_copy_pool_is_read_once_and_keeps_summary_mass(device):
     assert cache.alpha_count == 0
     assert not cache.alpha_valid.any()
     assert cache.copy_pool_scores.isneginf().all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+@torch.no_grad()
+def test_copy_logit_bias_in_prefill_and_decode(device):
+    cache = make_model(device, 2).transformer.h[0].attn.kv_cache
+    cache._count_tokens(8)
+    top = (slice(None), slice(None), 0, -1, 0)
+    cache.level_w[top] = 2
+    cache.level_v[top] = 2
+    cache.level_v_scale[top] = 1
+    cache._shared_tier_started = True
+    cache.recent_count = 1
+    cache.recent_v[:, :, 0] = 4
+    key = torch.zeros((1, 128), device=device)
+    key[0, 0] = 1
+    slot, pos = (torch.tensor([i], device=device) for i in (1, 5))
+    cache.write_copy_pool(0, slot, pos, key, torch.full_like(key, 8), torch.ones_like(key[:, 0]))
+    plan = cache._semantic_attention_plan()
+    copies = plan[0].size(-1)
+    keys, values, _ = read_exact_attention(cache, 2)
+    scale = 0.125
+    if device == "cuda":
+        pytest.importorskip("triton")
+        from litgpt.log_kv_int8_attention import attention as fused_decode
+
+    for length in (8, 1):
+        current = torch.zeros((1, 2, length, 128), device=device)
+        current_v = torch.full_like(current, 3)
+        q = current.clone()
+        q[..., 0] = 1
+        packed_q = torch.nn.functional.pad(q, (0, 8))
+        packed_q[..., 128] = 1 / scale
+        visible = torch.arange(1, length + 1, device=device)
+        cache.copy_pool_logit_bias = 0.0
+        baseline_k, baseline_v = pack_mid_kv(cache, plan, current, current_v, 136, backend="torch")
+        for alpha in (1.0, 0.5, 0.25):
+            cache.copy_pool_logit_bias = math.log(alpha)
+            expected_k = baseline_k.clone()
+            expected_k[0, 0, copies + 1, 128] = math.log(alpha)
+            mass = alpha * (keys[0, 0, 1, 0] * scale).exp()
+            expected = (8 + 3 * visible[:, None] + mass * values[0, 0, 1]) / (3 + visible[:, None] + mass)
+            backends = ("torch", "triton") if device == "cuda" else ("torch",)
+            for backend in backends:
+                packed_k, packed_v = pack_mid_kv(cache, plan, current, current_v, 136, backend=backend)
+                torch.testing.assert_close(packed_k, expected_k)
+                torch.testing.assert_close(packed_v, baseline_v)
+                out = torch.nn.functional.scaled_dot_product_attention(
+                    packed_q, packed_k, packed_v, scale=scale,
+                    attn_mask=causal_lower_right(length, packed_k.size(2)),
+                )
+                torch.testing.assert_close(out[0, 0, :, :128], expected)
+
+            cache.semantic_pack_backend = "torch"
+            result = log_kv_chunk_attention(cache, q, current, current_v, scale, second_order_scale=0.)
+            torch.testing.assert_close(result[0, 0], expected)
+            torch.testing.assert_close(result[0, 1, :, 0], (8 + 3 * visible) / (3 + visible))
+            if device == "cuda" and length == 1:
+                actual = fused_decode(cache, q, current, current_v, scale, causal=True)
+                torch.testing.assert_close(actual, result, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(

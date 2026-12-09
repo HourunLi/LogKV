@@ -56,7 +56,8 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
             va[:, :, pooled:pooled + exact].zero_()
             ka[:, :, pooled:pooled + exact, :k.size(-1)] = keys
             va[:, :, pooled:pooled + exact, :v.size(-1)] = values
-            ka[:, :, pooled:pooled + exact, k.size(-1)] = (~valid_exact).to(k.dtype) * -10000
+            copy_bias = cache.copy_pool_logit_bias if cache.copy_pool_tokens else 0.0
+            ka[:, :, pooled:pooled + exact, k.size(-1)] = torch.where(valid_exact, copy_bias, -10000.0)
     pooled += exact
     # Write each source directly into the final allocation. No prefix cat or pad.
     ka[:, :, pooled + recent_start:].zero_()

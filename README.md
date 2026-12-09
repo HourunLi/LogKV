@@ -347,6 +347,11 @@ bash niah_diag.sh niah_multikey_1 span-mean
 `first_merge_32k_multikey_1_{span,span_paired,span_mean}.jsonl`。最后一行是配对汇总。`span-mean` 按 `prompt_hash`
 对齐已有 `span_paired` 结果，只生成均分策略的答案。[重放与汇总](unused/niah_surprisal.py)
 
+`bash niah_diag.sh niah_multikey_1 alpha-sweep` 使用同一目录下的 `first_merge_32k_multikey_1_paired.jsonl`
+按哈希复现原 32 条 prompt。固定 K12、32K、逐层 prefill 和 `P=1024 per_token`，对每条从空缓存分别生成
+α 为 1、0.5、0.25 的答案。prefill 与 decode 都仅对有效副本加 `log(α)`。结果写入
+`first_merge_32k_multikey_1_alpha_sweep.jsonl`，最后一行报告每档正确数和两两配对的救回、回退与净变化。
+
 复用 K12 CPT checkpoint，分别以 K12 和 K24 路由做 `P=1024 span` 对照。两组都用 32K 外层 prefill，跑 32K、64K、
 128K、256K、512K、1M 的全部已注册长文本任务。各组使用独立的输出目录和同步标签，按作业分配自动选卡。
 

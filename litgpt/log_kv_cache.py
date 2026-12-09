@@ -765,6 +765,7 @@ class LogStructuredKVCache(nn.Module):
         self.copy_pool_tokens = copy_pool_tokens
         self.copy_pool_policy = copy_pool_policy
         self.copy_pool_seed = copy_pool_seed
+        self.copy_pool_logit_bias = 0.0
         self._copy_candidates = None
         self._copy_spans = {} if copy_pool_policy == "span" and copy_pool_tokens else None
         self.alpha_span_max_tokens = int(alpha_span_max_tokens)
@@ -7364,25 +7365,27 @@ def append_exact_tokens(
     )
 
 
-def _slot_mass_bias(slot_w: torch.Tensor, slot_M: torch.Tensor | None, lam: float) -> torch.Tensor | None:
-    if slot_M is None:
-        return lam * slot_w.to(torch.float32).log() if lam != 0.0 else None
-    if slot_M.size(-1) > slot_w.size(-1):
-        raise ValueError("slot_M cannot be wider than slot_w")
+def _slot_mass_bias(slot_w: torch.Tensor, slot_M: torch.Tensor | None, lam: float,
+                    logit_bias: torch.Tensor | None = None) -> torch.Tensor | None:
+    if slot_M is None and lam == 0.0:
+        return logit_bias
     bias = lam * slot_w.to(torch.float32).log() if lam != 0.0 else torch.zeros_like(slot_w, dtype=torch.float32)
-    s_m = slot_M.size(-1)
-    bias[..., :s_m] = anchor_mass_bias(slot_w[..., :s_m], slot_M, lam)
-    return bias
+    if slot_M is not None:
+        s_m = slot_M.size(-1)
+        if s_m > slot_w.size(-1):
+            raise ValueError("slot_M cannot be wider than slot_w")
+        bias[..., :s_m] = anchor_mass_bias(slot_w[..., :s_m], slot_M, lam)
+    return bias if logit_bias is None else bias + logit_bias
 
 
-def _slot_sdpa_inputs(q, slot_k, slot_v, slot_w, slot_M, slot_valid, scale, lam):
+def _slot_sdpa_inputs(q, slot_k, slot_v, slot_w, slot_M, slot_valid, scale, lam, logit_bias=None):
     """Encode the slot bias as one extra dot-product coordinate (no Q x S mask).
 
     scale * [q, 1/scale] @ [k, bias].T = scale*q@k.T + bias.
     Padding Q/K/V to the same multiple of eight keeps Flash SDPA eligible.
     """
     dim = ((max(q.size(-1) + 1, slot_v.size(-1)) + 7) // 8) * 8
-    bias = _slot_mass_bias(slot_w, slot_M, lam)
+    bias = _slot_mass_bias(slot_w, slot_M, lam, logit_bias)
     if bias is None:
         bias = torch.zeros_like(slot_w, dtype=torch.float32)
     k_aug = F.pad(slot_k, (0, dim - slot_k.size(-1)))
@@ -7403,7 +7406,8 @@ def _slot_sdpa_inputs(q, slot_k, slot_v, slot_w, slot_M, slot_valid, scale, lam)
     return q_aug, k_aug, v_aug
 
 
-def _slot_flash_attention(q, slot_k, slot_v, slot_w, scale, lam, causal_tail, slot_M, slot_valid, check_valid):
+def _slot_flash_attention(q, slot_k, slot_v, slot_w, scale, lam, causal_tail, slot_M, slot_valid, check_valid,
+                          logit_bias=None):
     """Return None when Flash cannot serve this call; never silently run SDPA math."""
     if (
         q.device.type != "cuda" or q.dtype not in (torch.float16, torch.bfloat16)
@@ -7422,7 +7426,7 @@ def _slot_flash_attention(q, slot_k, slot_v, slot_w, scale, lam, causal_tail, sl
             raise ValueError("log_kv_slot_attention(): a query row has no valid slot")
         if not check_valid and slot_valid.size(-1) == slot_k.size(2):
             return None  # No guaranteed visible exact suffix; preserve legacy all-masked behavior.
-    q_aug, k_aug, v_aug = _slot_sdpa_inputs(q, slot_k, slot_v, slot_w, slot_M, slot_valid, scale, lam)
+    q_aug, k_aug, v_aug = _slot_sdpa_inputs(q, slot_k, slot_v, slot_w, slot_M, slot_valid, scale, lam, logit_bias)
     gqa = q.size(1) != slot_k.size(1)
     # LOWER_RIGHT's dispatcher checks the same unmasked parameters internally.
     params = SDPAParams(q_aug, k_aug, v_aug, None, 0.0, False, gqa)
@@ -7460,6 +7464,8 @@ def log_kv_slot_attention(
     slot_gamma_b: torch.Tensor | None = None,  # (B, G, S, v_dim)
     slot_gamma: torch.Tensor | None = None,    # (B, G, S)
     second_order_scale: float = 1.0,
+    *,
+    logit_bias: torch.Tensor | None = None,  # (B, G, S) additive bias after scaling
 ) -> torch.Tensor:
     """Slot-granular attention over merged-position entries.
 
@@ -7550,7 +7556,7 @@ def log_kv_slot_attention(
 
     if second_order_scale == 0.0 and mask is None:
         out = _slot_flash_attention(
-            q, slot_k, slot_v, slot_w, scale, lam, causal_tail, slot_M, slot_valid, check_valid,
+            q, slot_k, slot_v, slot_w, scale, lam, causal_tail, slot_M, slot_valid, check_valid, logit_bias,
         )
         if out is not None:
             return out
@@ -7594,7 +7600,7 @@ def log_kv_slot_attention(
                 * sigma_dot.square()
                 * slot_sigma2.to(torch.float32)[:, :, None, None, :]
             )
-        mass_bias = _slot_mass_bias(slot_w, slot_M, lam)
+        mass_bias = _slot_mass_bias(slot_w, slot_M, lam, logit_bias)
         if mass_bias is not None:
             scores.add_(mass_bias[:, :, None, None, :])
         if mask is not None:
@@ -7632,7 +7638,7 @@ def log_kv_slot_attention(
             * sigma_dot.square()
             * slot_sigma2.to(torch.float32).unsqueeze(-2)
         )
-    mass_bias = _slot_mass_bias(slot_w, slot_M, lam)
+    mass_bias = _slot_mass_bias(slot_w, slot_M, lam, logit_bias)
     if mass_bias is not None:
         scores.add_(mass_bias.unsqueeze(-2))
     if mask is not None:
@@ -7722,7 +7728,7 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
     # A mutable workspace is safe only for immediate inference consumption.
     reuse = plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2 and not k.requires_grad and not v.requires_grad
     if reuse:
-        key = (k.device, k.dtype, dim, cache.semantic_pack_backend,
+        key = (k.device, k.dtype, dim, cache.semantic_pack_backend, cache.copy_pool_logit_bias,
                _rope_cache_key(cache.cos_cache), _rope_cache_key(cache.sin_cache))
         saved = cache._mid_decode_state
         if saved is not None and saved[0] == key:
@@ -7777,6 +7783,12 @@ def log_kv_chunk_attention(
             return out
     if second_order_scale == 0.0:
         state = append_exact_tokens(cache.get_attention_state(with_stats=False, plan=attention_plan), k_b, v_b)
+        logit_bias = None
+        if cache.copy_pool_tokens and cache.alpha_count and cache.copy_pool_logit_bias:
+            end = state.slot_valid.size(-1)
+            copies = slice(end - cache.alpha_count, end)
+            logit_bias = state.slot_w.new_zeros(state.slot_w.shape)
+            logit_bias[..., copies].masked_fill_(state.slot_valid[..., copies], cache.copy_pool_logit_bias)
         return log_kv_slot_attention(
             q_b, state.slot_k, state.slot_v, state.slot_w,
             scale=scale,
@@ -7791,6 +7803,7 @@ def log_kv_chunk_attention(
             # otherwise fires on every chunk, every layer, every step.
             check_valid=False,
             second_order_scale=0.0,
+            logit_bias=logit_bias,
         )
     state = append_exact_tokens(cache.get_attention_state(with_stats=True, plan=attention_plan), k_b, v_b)
     return log_kv_slot_attention(
