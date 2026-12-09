@@ -1,7 +1,7 @@
 """Probe K24 LongBench2 answer flips with paired BF16 attention or FP32 replay."""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import ExitStack
 import inspect
 import json
 import math
@@ -150,7 +150,100 @@ def replay_bf16(lm, caches, case, torch, log_kv_cache, log_kv_pack):
               f"max_delta_vs_saved={max_delta:.9g} scores={scores}", flush=True)
 
 
-def replay_fp32(lm, caches, cases, torch, model):
+def load_probe_model(eval_module, model, torch, options, fp32, sharded):
+    with ExitStack() as patches:
+        if sharded:
+            class ShardedGPT(model.GPT):
+                def __init__(self, config):
+                    with torch.device("meta"):
+                        super().__init__(config)
+
+                def bfloat16(self):
+                    return self
+
+                def load_state_dict(self, state_dict, strict=True):
+                    result = super().load_state_dict(state_dict, strict=strict, assign=True)
+                    unloaded = [name for name, p in self.named_parameters() if p.is_meta]
+                    if unloaded:
+                        raise RuntimeError(f"Checkpoint did not supply parameters: {', '.join(unloaded[:8])}")
+                    return result
+
+            load_checkpoint = eval_module._load_lit_model_checkpoint
+
+            def load_on_cpu(checkpoint_dir, map_location):
+                return load_checkpoint(checkpoint_dir, map_location="cpu")
+
+            patches.enter_context(patch.object(eval_module, "GPT", ShardedGPT))
+            patches.enter_context(patch.object(eval_module, "_load_lit_model_checkpoint", load_on_cpu))
+        elif fp32:
+            patches.enter_context(patch.object(model.GPT, "bfloat16", model.GPT.float))
+        return eval_module.LogKVLM(**options, config_overrides={
+            "block_size": 263168,
+            "rope_adjustments": {"factor": 8.0, "beta_fast": 32, "beta_slow": 1, "original_max_seq_len": 32768},
+        })
+
+
+def move_block_inputs(forward, device, torch):
+    def move(arg):
+        return arg.to(device) if torch.is_tensor(arg) else arg
+
+    def forward_on_device(*args, **kwargs):
+        with torch.cuda.device(device):
+            return forward(*(move(arg) for arg in args), **{name: move(arg) for name, arg in kwargs.items()})
+
+    return forward_on_device
+
+
+def place_sharded_model(lm, devices, torch, model):
+    gpt = lm.model
+    blocks = gpt.transformer.h
+    if len(devices) > len(blocks):
+        raise ValueError("Layer sharding requires at least one transformer block per GPU")
+    first, last = devices[0], devices[-1]
+    gpt.transformer.wte.to(first, dtype=torch.float32)
+    gpt.transformer.ln_f.to(last, dtype=torch.float32)
+    gpt.transformer.ln_f.register_forward_pre_hook(lambda _, args: (args[0].to(last),))
+    gpt.lm_head.to(last, dtype=torch.float32)
+    gpt.lm_head.register_forward_hook(lambda _, args, out: out.to(first))
+    gpt.cos, gpt.sin = (table.to(first) for table in gpt.rope_cache(device=torch.device("cpu")))
+    rope = {device: (gpt.cos.to(device), gpt.sin.to(device)) for device in devices}
+    for index, block in enumerate(blocks):
+        device = devices[index * len(devices) // len(blocks)]
+        block.to(device, dtype=torch.float32)
+        block.forward = move_block_inputs(block.forward, device, torch)
+    lm._device = first
+    build_cache = model.CausalSelfAttention.build_log_kv_cache
+
+    def build_local_cache(attn, batch_size, max_seq_length, rope_cache_length, device, dtype, **kwargs):
+        device = next(attn.parameters()).device
+        if kwargs["cos_cache"] is gpt.cos and kwargs["sin_cache"] is gpt.sin:
+            kwargs["cos_cache"], kwargs["sin_cache"] = rope[device]
+        with torch.cuda.device(device):
+            return build_cache(attn, batch_size, max_seq_length, rope_cache_length, device, dtype, **kwargs)
+
+    with patch.object(model.CausalSelfAttention, "build_log_kv_cache", build_local_cache):
+        lm._set_eval_cache()
+    counts = [sum(next(block.parameters()).device == device for block in blocks) for device in devices]
+    print(f"FP32 layers per device: {dict(zip(map(str, devices), counts))}", flush=True)
+
+
+def split_slot_attention(attention, torch):
+    def by_group(q, k, v, weights, *, slot_M, slot_valid, **kwargs):
+        # Heads in distinct KV groups have independent softmax denominators.
+        groups = k.size(1)
+        heads = q.size(1) // groups
+        parts = []
+        for group in range(groups):
+            rows = slice(group, group + 1)
+            part = attention(q[:, group * heads:(group + 1) * heads], k[:, rows], v[:, rows], weights[:, rows],
+                             slot_M=slot_M[:, rows], slot_valid=slot_valid[:, rows], **kwargs)
+            parts.append(part)
+        return torch.cat(parts, dim=1)
+
+    return by_group
+
+
+def replay_fp32(lm, caches, cases, torch, model, log_kv_cache, devices):
     original_attention = model.log_kv_chunk_attention
     layers = {id(cache): layer for layer, cache in enumerate(caches)}
     checked = 0
@@ -167,7 +260,11 @@ def replay_fp32(lm, caches, cases, torch, model):
         return original_attention(cache, q, k, v, *args, **kwargs)
 
     print("FP32 activations and weights, TF32 disabled, original LogKV cache policy.", flush=True)
-    with patch.object(model, "log_kv_chunk_attention", checked_attention):
+    with ExitStack() as patches:
+        patches.enter_context(patch.object(model, "log_kv_chunk_attention", checked_attention))
+        if len(devices) > 1:
+            sliced = split_slot_attention(log_kv_cache.log_kv_slot_attention, torch)
+            patches.enter_context(patch.object(log_kv_cache, "log_kv_slot_attention", sliced))
         for doc_id, prompt, choices, saved in cases:
             context, continuations = encode_case(lm, prompt, choices)
             first, second = ("ABCD".index(answer(scores)) for scores in saved)
@@ -178,6 +275,9 @@ def replay_fp32(lm, caches, cases, torch, model):
                 checked = 0
                 for cache in caches:
                     cache._skip_empty_shared_tier = skip
+                for device in devices:
+                    torch.cuda.reset_peak_memory_stats(device)
+                print(f"doc_id={doc_id} side={side} starting FP32 replay", flush=True)
                 scores = lm._score_continuations(context, continuations)
                 if not checked:
                     raise RuntimeError(f"doc_id={doc_id} side={side}: no empty-tier attention calls checked")
@@ -185,6 +285,9 @@ def replay_fp32(lm, caches, cases, torch, model):
                 margin = scores[first][0] - scores[second][0]
                 print(f"doc_id={doc_id} side={side} answer={answer(scores)} saved_pair_margin={margin:.9g} "
                       f"empty_tier_checks={checked} scores={scores}", flush=True)
+                allocated = [round(torch.cuda.max_memory_allocated(device) / 2**30, 2) for device in devices]
+                reserved = [round(torch.cuda.max_memory_reserved(device) / 2**30, 2) for device in devices]
+                print(f"doc_id={doc_id} side={side} peak_allocated_GiB={allocated} peak_reserved_GiB={reserved}", flush=True)
             left, right = results
             delta = [y[0] - x[0] for x, y in zip(left, right)]
             print(f"doc_id={doc_id} FP32 max_AB={max(map(abs, delta)):.9g} "
@@ -197,9 +300,12 @@ def main():
     parser.add_argument("skip_empty")
     parser.add_argument("--check", action="store_true", help="Select cases without loading CUDA")
     parser.add_argument("--fp32-flips", action="store_true", help="Replay every saved answer flip in FP32")
+    parser.add_argument("--gpus", type=int, default=1, help="Share each FP32 replay across this many local GPUs")
     parser.add_argument("--checkpoint-dir", help="Local directory containing the same checkpoint's lit_model.pth")
     parser.add_argument("--tokenizer-dir")
     args = parser.parse_args()
+    if args.gpus < 1 or (args.gpus > 1 and not args.fp32_flips):
+        parser.error("--gpus must be positive, and multiple GPUs require --fp32-flips")
     report, cases = select_cases((args.baseline, args.skip_empty), args.fp32_flips)
     saved_checkpoint = report["checkpoint_dir"]
     checkpoint_dir = os.path.expanduser(args.checkpoint_dir or saved_checkpoint)
@@ -210,30 +316,32 @@ def main():
     os.environ.update(LOGKV_SKIP_EMPTY_SHARED_TIER="0", LOGKV_ROUTE_OVERLAP="0",
                       LOGKV_EVAL_MLP_CHUNK=str(report["inference_mlp_chunk_size"]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import eval as eval_module
     import torch
-    from eval import LogKVLM, _code_version
     from litgpt import log_kv_cache, log_kv_pack, model
 
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is required for model replay. Use --check to inspect the saved reports.")
-    print(f"Probe code: {_code_version()} | torch {torch.__version__}", flush=True)
-    torch.cuda.set_device(0)
-    options = {key: report[key] for key in inspect.signature(LogKVLM).parameters if key in report}
-    options.update(checkpoint_dir=checkpoint_dir, device="cuda:0",
+    visible = torch.cuda.device_count()
+    if visible < args.gpus:
+        raise SystemExit(f"Requested {args.gpus} CUDA devices, but only {visible} are visible")
+    devices = [torch.device(f"cuda:{i}") for i in range(args.gpus)]
+    sharded = len(devices) > 1
+    if sharded and report["log_kv_second_order_scale"] != 0.0:
+        raise ValueError("Multi-GPU FP32 replay requires first-order LogKV")
+    print(f"Probe code: {eval_module._code_version()} | torch {torch.__version__}", flush=True)
+    torch.cuda.set_device(devices[0])
+    options = {key: report[key] for key in inspect.signature(eval_module.LogKVLM).parameters if key in report}
+    options.update(checkpoint_dir=checkpoint_dir, device="meta" if sharded else "cuda:0",
                    tokenizer_dir=args.tokenizer_dir or os.getenv("EVAL_TOKENIZER_DIR"))
     if args.fp32_flips:
         torch.set_float32_matmul_precision("highest")
-    # Keep RoPE and weights in FP32 from construction, before any BF16 conversion.
-    dtype_context = patch.object(model.GPT, "bfloat16", model.GPT.float) if args.fp32_flips else nullcontext()
-    with dtype_context:
-        lm = LogKVLM(**options, config_overrides={
-            "block_size": 263168,
-            "rope_adjustments": {"factor": 8.0, "beta_fast": 32, "beta_slow": 1, "original_max_seq_len": 32768},
-        })
-    lm._set_eval_cache()
+    lm = load_probe_model(eval_module, model, torch, options, args.fp32_flips, sharded)
+    if sharded:
+        place_sharded_model(lm, devices, torch, model)
+    else:
+        lm._set_eval_cache()
     caches = [block.attn.kv_cache for block in lm.model.transformer.h]
     if args.fp32_flips:
-        replay_fp32(lm, caches, cases, torch, model)
+        replay_fp32(lm, caches, cases, torch, model, log_kv_cache, devices)
     else:
         replay_bf16(lm, caches, cases[0], torch, log_kv_cache, log_kv_pack)
 
