@@ -215,6 +215,26 @@ def test_select_multikey_replays_checks_saved_prompt_hashes(tmp_path, relocated)
         diag.select_multikey_replays(samples, args)
 
 
+def test_multikey_evidence_finds_a_multiword_key_and_ignores_distractors():
+    prompt = (
+        "One of the special magic numbers for fast-train is: 7654321. "
+        "One of the special magic numbers for quiet-contact lens is: 1234567. "
+        "What is the special magic number for quiet-contact lens?"
+    )
+    ids = list(map(ord, prompt))
+    offsets = [(i, i + 1) for i in range(len(ids))]
+    sample = dict(index=12, outputs=["1234567"])
+
+    evidence = diag.multikey_evidence(prompt, ids, offsets, sample)
+
+    assert evidence["key"]["text"] == "quiet-contact lens"
+    assert evidence["value"]["text"] == "1234567"
+    assert evidence["key"]["positions"][0] == prompt.index("quiet-contact lens")
+    assert evidence["value"]["token_ids"] == list(map(ord, "1234567"))
+    with pytest.raises(RuntimeError, match=r"Multikey sample 12.*9999999.*needle sentence not found"):
+        diag.multikey_evidence(prompt, ids, offsets, dict(sample, outputs=["9999999"]))
+
+
 def test_span_evicts_all_members_and_keeps_groups_isolated():
     from litgpt.log_kv_int8 import exact_prefix, read_exact_attention
     from test_log_kv_copy_pool import make_model

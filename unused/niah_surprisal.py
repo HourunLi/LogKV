@@ -80,7 +80,8 @@ import torch.distributed as dist
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids|words) for (\S+) is: (\S+)\.")
+# RULER's word list includes phrases, so a key or word value can contain spaces.
+NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids|words) for ([^.\r\n]+?) is: ([^.\r\n]+)\.")
 SCORES = ("max", "top4", "mean", "sum", "uni_max")
 BUDGETS = (256, 1024, 2048)
 COPY_BUDGETS = (256, 1024)
@@ -987,10 +988,14 @@ def use_gain_priorities(lm):
         yield
 
 
-def multikey_evidence(prompt, ids, offsets, answers):
-    needles, _ = locate(prompt, offsets, answers, asked_only=True)
-    if len(needles) != 1 or any(not needles[0][role] for role in ("key", "value")):
-        raise RuntimeError("expected one unambiguous asked Multikey binding")
+def multikey_evidence(prompt, ids, offsets, sample):
+    answers = sample["outputs"]
+    try:
+        needles, _ = locate(prompt, offsets, answers, asked_only=True)
+        if len(needles) != 1 or any(not needles[0][role] for role in ("key", "value")):
+            raise RuntimeError("expected one unambiguous asked Multikey binding")
+    except RuntimeError as exc:
+        raise RuntimeError(f"Multikey sample {sample['index']} with gold {answers!r}: {exc}") from exc
     evidence = {}
     for role in ("key", "value"):
         positions = needles[0][role]
@@ -1035,7 +1040,7 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                 if row["prompt_hash"] != previous["prompt_hash"]:
                     raise RuntimeError(f"Multikey sample {sample['index']} changed before replay")
                 row.update(replay_reason=sample["replay_reason"], oracle_output=sample["oracle_output"],
-                           evidence=multikey_evidence(prompt, ids, offsets, answers))
+                           evidence=multikey_evidence(prompt, ids, offsets, sample))
             policies = ("gi", "per_token") if ordinal % 2 else ("per_token", "gi")
             if args.qa2_dense:
                 policies = ("dense",)
@@ -1620,7 +1625,7 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
             if qa2:
                 labeled += len(sample["evidence"]) == 2
             elif getattr(args, "multikey_retention", False) or getattr(args, "multikey_span", False):
-                multikey_evidence(prompt, ids, offsets, sample["outputs"])
+                multikey_evidence(prompt, ids, offsets, sample)
             else:
                 locate(prompt, offsets, sample["outputs"], asked_only=True)
         if not lengths or (qa2 and not labeled and not args.qa2_dense):
