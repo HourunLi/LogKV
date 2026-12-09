@@ -3,8 +3,8 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 case "$#:${1:-}:${2:-}" in
-    2:0:per_token|2:1024:per_token|2:1024:random) ;;
-    *) echo "Usage: bash eval_copy_pool_k12.sh {0 per_token|1024 per_token|1024 random}" >&2; exit 2 ;;
+    2:0:per_token|2:1024:per_token|2:1024:random|2:1024:span) ;;
+    *) echo "Usage: bash eval_copy_pool_k12.sh {0 per_token|1024 per_token|1024 random|1024 span}" >&2; exit 2 ;;
 esac
 
 # Let eval.sh discover the allocation and read the evaluation recipe from YAML.

@@ -766,6 +766,7 @@ class LogStructuredKVCache(nn.Module):
         self.copy_pool_policy = copy_pool_policy
         self.copy_pool_seed = copy_pool_seed
         self._copy_candidates = None
+        self._copy_spans = {} if copy_pool_policy == "span" and copy_pool_tokens else None
         self.alpha_span_max_tokens = int(alpha_span_max_tokens)
         self.beta_novelty = bool(beta_novelty)
         self.beta_adaptive_merge = bool(beta_adaptive_merge)
@@ -7122,6 +7123,8 @@ class LogStructuredKVCache(nn.Module):
         """Write caller-selected slots for a zero-based inference sequence after a cache commit."""
         if not self.copy_pool_tokens:
             raise ValueError("copy pool is disabled")
+        if self._copy_spans is not None:
+            raise ValueError("manual slot writes bypass whole-span admission")
         if self._active_updates is not None:
             raise ValueError("copy pool writes require inference without route recording or replay")
         if not 0 <= batch < self.batch_size or not 0 <= group < self.n_groups:
@@ -7177,6 +7180,8 @@ class LogStructuredKVCache(nn.Module):
 
     def reset_parameters(self) -> None:
         """Reset all buffers to zero."""
+        if self._copy_spans is not None:
+            self._copy_spans.clear()
         self._mid_decode_state = None
         self.token_count = 0
         self.recent_k.zero_()

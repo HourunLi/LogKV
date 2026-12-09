@@ -888,6 +888,8 @@ class GPT(nn.Module):
         likewise plain scalars (no new learnable params) -- see
         ``set_log_kv_cache``.
         """
+        if copy_pool_tokens and copy_pool_policy == "span":
+            raise ValueError("whole-span eviction is supported only for evaluation")
         if copy_pool_tokens and (not semantic_replay_updates or second_order_scale != 0.):
             raise ValueError("copy pool training requires first-order attention and semantic update replay")
         if budget_mode == "direct_int8":

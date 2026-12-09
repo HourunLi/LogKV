@@ -88,28 +88,44 @@ def test_k24_copy_pool_train_and_post_train_eval_use_the_same_recipe(train_file,
         assert train["merged_state_staging_dir"] != formal["merged_state_staging_dir"]
 
 
-@pytest.mark.parametrize(("pool", "policy"), [(0, "per_token"), (1024, "per_token"), (1024, "random")])
-def test_matched_k12_long_eval_launch(tmp_path, pool, policy):
-    launcher = "eval_copy_pool_k12.sh"
+@pytest.mark.parametrize(("clusters", "pool", "policy"), [
+    (12, 0, "per_token"), (12, 1024, "per_token"), (12, 1024, "random"), (12, 1024, "span"), (24, 1024, "span"),
+])
+def test_k12_checkpoint_copy_pool_long_eval_launch(tmp_path, clusters, pool, policy):
+    launcher = "eval_copy_pool_k12.sh" if clusters == 12 else "eval_copy_pool_k24_long.sh"
     shutil.copyfile(EXP.parent / launcher, tmp_path / launcher)
     (tmp_path / "eval.sh").write_text(
-        'test -z "$DIAG_ARGS$LIMIT$EVAL_LENGTHS$GPUS_PER_NODE" || exit 1\n'
-        'printf "%s\\n" "$1" "$EVAL_CHECKPOINT_DIR" "$EVAL_BARRIER_TAG" "$EVAL_RESULTS_CACHE_FILE" "$EVAL_RESULT_BASENAME"\n'
+        'test -z "$DIAG_ARGS$LIMIT$GPUS_PER_NODE" || exit 1\n'
+        'printf "%s\\n" "$1" "$EVAL_CHECKPOINT_DIR" "$EVAL_BARRIER_TAG" "$EVAL_RESULTS_CACHE_FILE" '
+        '"$EVAL_RESULT_BASENAME" "$EVAL_LENGTHS" "$EVAL_SUITES"\n'
     )
-    env = dict(os.environ, MA_VJ_NAME="job", DIAG_ARGS="stale", LIMIT="1", EVAL_LENGTHS="none", GPUS_PER_NODE="1")
+    env = dict(os.environ, MA_VJ_NAME="job", DIAG_ARGS="stale", LIMIT="1", EVAL_LENGTHS="none",
+               EVAL_SUITES="ruler", GPUS_PER_NODE="1")
     run = subprocess.run(["bash", launcher, str(pool), policy], cwd=tmp_path, env=env,
                          text=True, capture_output=True, check=True)
-    config, checkpoint, barrier, cache, basename = run.stdout.splitlines()
+    output = run.stdout.splitlines()
+    if clusters == 24:
+        assert "K24 evaluation routing" in output.pop(0)
+    config, checkpoint, barrier, cache, basename, lengths, suites = output
     cfg = resolve(EXP.parent / config)
     assert checkpoint == cfg["save_path"] and checkpoint.endswith("/qwen8b-256k-ulysses-k12-gb8-2k")
-    assert barrier == cfg["eval_tag"] == f"ulysses_copy_pool_k12_p{pool}_{policy}"
-    assert cache == f"{checkpoint}/evaluate/{barrier}/eval_results_cache_job.json"
+    tag = f"ulysses_copy_pool_k12_p{pool}_{policy}" if clusters == 12 else "ulysses_k12_checkpoint_k24_p1024_span"
+    assert barrier == cfg["eval_tag"] == tag
+    cache_prefix = "" if clusters == 12 else "p1024_"
+    assert cache == f"{checkpoint}/evaluate/{tag}/eval_results_cache_{cache_prefix}job.json"
     assert basename == f"eval_results_p{pool}_{policy}.json"
     assert (cfg["log_kv_copy_pool_tokens"], cfg["log_kv_copy_pool_policy"], cfg["log_kv_copy_pool_seed"]) == (pool, policy, 0)
-    assert (cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"], cfg["ulysses_size"], cfg["eval_prefill_chunk"]) == (12, 740, 1, 32768)
+    width = 740 if clusters == 12 else 370
+    assert (cfg["log_kv_cluster_k_max"], cfg["log_kv_B_prime"]) == (clusters, width)
+    assert (cfg["ulysses_size"], cfg["eval_prefill_chunk"], cfg["long_limit"]) == (1, 32768, 100)
     assert cfg["eval_main"] is False and cfg["benchmark"] == cfg["niah_benchmark"] == "none"
     assert cfg["eval_lengths"] == ["32k", "64k", "128k", "256k", "512k", "1m"]
     assert cfg["eval_suites"] == ["ruler", "babilong", "ppl", "books", "turns", "longbench2", "infinitebench"]
+    if clusters == 12:
+        assert lengths == suites == ""
+    else:
+        assert lengths.split(",") == cfg["eval_lengths"]
+        assert suites.split(",") == cfg["eval_suites"]
 
 
 def test_8b_batch_is_valid_for_64_ranks():

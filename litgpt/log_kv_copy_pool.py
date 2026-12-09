@@ -5,7 +5,7 @@ from itertools import accumulate
 import torch
 
 
-COPY_POLICIES = ("per_token", "one_per_pair", "random")
+COPY_POLICIES = ("per_token", "one_per_pair", "random", "span")
 
 
 def beta_copy_scores(block, parents, layout, cuts):
@@ -112,6 +112,10 @@ def gather_candidate_kv(chunks, rows):
 
 
 def commit_candidates(cache):
+    if cache.copy_pool_policy == "span":
+        from litgpt.log_kv_span import commit_spans
+
+        return commit_spans(cache, cache._copy_spans)
     quota = cache.copy_pool_tokens
     for (batch, group), chunks in cache._copy_candidates.items():
         pos, partners, scores = (torch.cat(rows) for rows in zip(*(chunk[:3] for chunk in chunks)))

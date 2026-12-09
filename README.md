@@ -316,7 +316,7 @@ tail -n 1 first_merge_32k_{numbers_gi,uuid_gi,multikey_1_oracle}.jsonl
 
 #### Multikey `span` 诊断
 
-**已完成。正式精确池训评继续用 `per_token`，原锚点排序的 `span` 只保留作诊断对照，`span-mean` 暂停迭代。**
+**已完成。正式精确池训评继续用 `per_token`，原锚点排序的 `span` 可单独做评测对照，`span-mean` 暂停迭代。**
 配对复用 K12 checkpoint，在 32K、逐层 prefill、每层每 KV group `P=1024` 下运行。`span` 用 8-token 窗口收集锚点附近
 已提名的位置，整段准入和淘汰。`span-mean` 沿用片段构造、Beta 切分规则和预算，按成员的平均失真给片段排序。
 生成沿用记录 prefill 留存时的缓存。[片段实现](unused/niah_span.py)
@@ -346,6 +346,17 @@ bash niah_diag.sh niah_multikey_1 span-mean
 另一挂载路径时，可用 `--checkpoint-alias` 提供该路径。三个入口分别写入该 checkpoint 的 `evaluate/` 目录下
 `first_merge_32k_multikey_1_{span,span_paired,span_mean}.jsonl`。最后一行是配对汇总。`span-mean` 按 `prompt_hash`
 对齐已有 `span_paired` 结果，只生成均分策略的答案。[重放与汇总](unused/niah_surprisal.py)
+
+复用 K12 CPT checkpoint，分别以 K12 和 K24 路由做 `P=1024 span` 对照。两组都用 32K 外层 prefill，跑 32K、64K、
+128K、256K、512K、1M 的全部已注册长文本任务。各组使用独立的输出目录和同步标签，按作业分配自动选卡。
+
+```bash
+bash eval_copy_pool_k12.sh 1024 span
+bash eval_copy_pool_k24_long.sh 1024 span
+```
+
+片段成员和槽位索引在 CPU 上维护，每层每个 KV group 至多记录 `P` 个常驻成员。
+`persistent_cache_bytes` 统计模型缓存张量的存储字节，片段的 Python 对象占用额外的主机内存。
 
 ### 重放与训练计时
 

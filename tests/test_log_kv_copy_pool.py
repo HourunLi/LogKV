@@ -17,7 +17,7 @@ from litgpt.model import Block, GPT
 from test_beta_log_kv import entry_block
 
 
-def make_model(device, slots):
+def make_model(device, slots, policy="per_token"):
     config = Config(block_size=96, n_layer=1, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32)
     model = GPT(config).to(device).eval()
     model.set_log_kv_cache(
@@ -25,7 +25,7 @@ def make_model(device, slots):
         semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
         semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
         gamma_level_slack=0, budget_mode="direct_int8", storage_bits=8, shared_tier=True, semantic_replay_updates=True,
-        copy_pool_tokens=slots,
+        copy_pool_tokens=slots, copy_pool_policy=policy,
     )
     return model
 
@@ -216,6 +216,32 @@ def test_layer_major_training_replays_copy_writes_without_reelection(device):
     for first, second in zip(results[0][1], results[1][1]):
         assert first is not None and second is not None
         torch.testing.assert_close(first, second, atol=0, rtol=0)
+
+
+@torch.no_grad()
+def test_span_eval_matches_diagnostic_through_prefill_decode_and_request_reset():
+    from unused.niah_span import SpanPool
+
+    torch.manual_seed(17)
+    model = make_model("cpu", 4, "span")
+    cache = model.transformer.h[0].attn.kv_cache
+    tokens = torch.randint(32, (1, 80))
+
+    def run_request():
+        outputs = []
+        for start, end in ((0, 32), (32, 64), (64, 79), (79, 80)):
+            outputs.append(model(tokens[:, start:end], input_pos=torch.arange(start, end)))
+        assert cache.alpha_valid.any()
+        return torch.cat(outputs, dim=1), cache.alpha_valid.clone(), cache.alpha_pos.clone()
+
+    reference = SpanPool({})
+    with patch("litgpt.log_kv_copy_pool.commit_candidates", reference.commit):
+        expected = run_request()
+    for _ in range(2):
+        model.reset_log_kv_cache()
+        assert not cache._copy_spans and not cache.alpha_valid.any()
+        torch.testing.assert_close(run_request(), expected, rtol=0, atol=0)
+        assert cache._copy_spans == reference.residents[cache]
 
 
 @torch.no_grad()

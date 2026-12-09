@@ -140,8 +140,8 @@ def test_shared_prefill_matches_each_choice_and_gathers_in_request_order(wrapper
         assert_cache_reset(lm)
 
 
-@pytest.mark.parametrize("copy_pool_tokens", [0, 2])
-def test_skip_empty_shared_tier_matches_choice_scores(wrapper_class, monkeypatch, copy_pool_tokens):
+@pytest.mark.parametrize(("copy_pool_tokens", "policy"), [(0, "per_token"), (2, "per_token"), (2, "span")])
+def test_skip_empty_shared_tier_matches_choice_scores(wrapper_class, monkeypatch, copy_pool_tokens, policy):
     from test_log_kv_copy_pool import make_model
 
     monkeypatch.setenv("LOGKV_EVAL_SHARED_PREFILL", "1")
@@ -151,7 +151,7 @@ def test_skip_empty_shared_tier_matches_choice_scores(wrapper_class, monkeypatch
     for skip in (0, 1):
         monkeypatch.setenv("LOGKV_SKIP_EMPTY_SHARED_TIER", str(skip))
         lm = make_lm(wrapper_class, "logkv", block_size=96)
-        lm.model = make_model("cpu", copy_pool_tokens)
+        lm.model = make_model("cpu", copy_pool_tokens, policy)
         lm.eval_prefill_chunk = 32
         cache = lm.model.transformer.h[0].attn.kv_cache
         states = []
@@ -167,6 +167,7 @@ def test_skip_empty_shared_tier_matches_choice_scores(wrapper_class, monkeypatch
         assert lm.ppl_metrics[0]["scored_continuations"] == len(requests)
         assert_cache_reset(lm)
         assert not cache._shared_tier_started
+        assert not cache._copy_spans
         results.append((scores, greedy, states))
 
     baseline, optimized = results
