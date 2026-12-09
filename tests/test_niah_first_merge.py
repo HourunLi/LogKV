@@ -1,5 +1,6 @@
 import hashlib
 import json
+import random
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -343,6 +344,101 @@ def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
     assert [case["index"] for case in summary["oracle_rescued_gi_wrong"]] == list(range(5))
     assert summary["oracle_cases_span_correct"] == 2
     assert summary["span_prefill"]["multi_member_resident_slots"] == 64
+
+
+def test_independent_multikey_samples_exclude_original_and_duplicate_hashes(tmp_path, monkeypatch):
+    def sample(index):
+        return dict(index=index, input=f"Multikey prompt {index}", gen_prefix="Answer:", outputs=[str(index)])
+
+    original = [dict(kind="sample", prompt_hash=hashlib.sha256(diag.sample_prompt(sample(i)).encode()).hexdigest())
+                for i in range(32)]
+    args = SimpleNamespace(multikey_span_paired=True, tasks="niah_multikey_1", samples=64, length=32768,
+                           checkpoint=tmp_path, copy_seed=0, out=tmp_path / "span_paired.jsonl")
+    path = tmp_path / "first_merge_32k_multikey_1_paired.jsonl"
+    budget = dict(kind="budget", checkpoint=str(tmp_path), copy_pool_seed=0)
+    summary = dict(kind="summary", pool_tokens_per_group=1024, prefill_chunk=0)
+    path.write_text("\n".join(json.dumps(row) for row in [budget, *original, summary]))
+
+    def generate(task, tokenizer, length, count):
+        assert (task, length, count) == (args.tasks, 32768, 96)
+        assert random.random() == random.Random(1).random()
+        return [sample(i) for i in (0, 34, 34, 14, *range(35, 98))]
+
+    monkeypatch.setattr(diag, "niah_samples", generate)
+    before = random.getstate()
+    selected = list(diag.trace_sample_sets(None, args)[args.tasks])
+    assert random.getstate() == before
+    assert [ordinal for ordinal, _ in selected] == list(range(64))
+    assert [row["index"] for _, row in selected] == list(range(34, 98))
+    new_hashes = {row["prompt_hash"] for _, row in selected}
+    assert len(new_hashes) == 64 and new_hashes.isdisjoint(row["prompt_hash"] for row in original)
+
+
+def test_independent_span_pairs_runs_and_writes_both_prefill_snapshots(tmp_path, monkeypatch):
+    from unused import niah_retention, niah_span
+
+    def cell(key=(), value=()):
+        return dict(layer=0, group=0, key=dict(exact=list(key)), value=dict(exact=list(value)))
+
+    baseline_cells, span_cells = (
+        [cell(key=[0], value=[1])],
+        [cell(value=[1, 2])],
+    )
+    monkeypatch.setattr(niah_retention, "snapshot_evidence", lambda model, evidence: baseline_cells)
+    monkeypatch.setattr(diag, "prompt_ids", lambda sample, *args: (sample["input"], [0, 1, 2], []))
+    monkeypatch.setattr(diag, "multikey_evidence", lambda *args: dict(key=dict(positions=[0]), value=dict(positions=[1, 2])))
+
+    class Model(torch.nn.Module):
+        max_seq_length = 32768
+
+        def forward(self, idx):
+            return idx
+
+    lm = SimpleNamespace(model=Model(), tokenizer=None, log_kv_shared_tier=True, swa_window_size=None,
+                         checkpoint_dir=tmp_path, gen_metrics=[], _prefill_chunk=lambda: 0,
+                         cache_budget=dict(copy_pool_policy="per_token", copy_pool_tokens_per_group=1024,
+                                           persistent_cache_bytes=123))
+    calls = []
+
+    def generate(policy, request):
+        i = request.doc_id
+        calls.append((i, policy))
+        lm.model(torch.zeros((1, 3), dtype=torch.long))
+        lm.gen_metrics.append(dict(truncated_prompt_tokens=0, prompt_len=3, prefill_time_s=1., generated_tokens=1))
+        return "42" if (i == 0 and policy == "span") or (i >= 1 and policy == "per_token") or i >= 3 else "wrong"
+
+    lm.generate_until = lambda requests: [generate("per_token", requests[0])]
+    monkeypatch.setattr(niah_span, "generate_with_spans",
+                        lambda lm, request, *_: (generate("span", request), dict(cells=span_cells)))
+
+    def set_cache_mode(lm, *, dense, pool_tokens):
+        assert not dense and pool_tokens == 1024
+        assert lm.eval_prefill_chunk == 0 and lm.log_kv_copy_pool_seed == 0
+        assert lm.log_kv_copy_pool_policy == "per_token"
+
+    monkeypatch.setattr(diag, "set_trace_cache_mode", set_cache_mode)
+    task = "niah_multikey_1"
+    args = SimpleNamespace(multikey_span_paired=True, samples=64, tasks=task, qa2_dense=False, copy_seed=0,
+                           max_new=128, out=tmp_path / "span_paired.jsonl")
+    samples = []
+    for i in range(args.samples):
+        prompt = f"sample {i}"
+        samples.append((i, dict(index=i, input=prompt, outputs=["42"],
+                                prompt_hash=hashlib.sha256(prompt.encode()).hexdigest())))
+    first = diag.generate_probe_samples(lm, args, {task: samples[::2]})
+    second = diag.generate_probe_samples(lm, args, {task: samples[1::2]})
+    assert calls[:2] == [(0, "per_token"), (0, "span")]
+    assert calls[64:66] == [(1, "span"), (1, "per_token")]
+    diag.write_generation_probe(args, [second, first])
+    budget, *rows, summary = map(json.loads, args.out.read_text().splitlines())
+    assert budget["span_width"] == 8 and budget["copy_pool_policies"] == ["per_token", "span"]
+    assert len(rows) == 64 and summary["prompt_hash_overlap"] == 0 and summary["reference_samples"] == 32
+    assert (summary["rescued"], summary["lost"], summary["net"]) == (1, 2, -1)
+    assert summary["rescued_indices"] == [0] and summary["lost_indices"] == [1, 2]
+    assert rows[1]["per_token"]["prefill"]["cells"] == baseline_cells
+    assert rows[1]["span"]["prefill"]["cells"] == span_cells
+    assert rows[1]["prefill_delta"] == [dict(layer=0, group=0, key=dict(gained=[], lost=[0]),
+                                             value=dict(gained=[2], lost=[]))]
 
 
 def test_retention_observes_live_pool_admission_and_eviction():
