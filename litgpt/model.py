@@ -1280,7 +1280,8 @@ class CausalSelfAttention(nn.Module):
         else:
             q_roped = apply_rope(q[..., :rope_n_elem], cos, sin)
             k_roped = apply_rope(k[..., :rope_n_elem], cos, sin)
-        if self.training_log_kv and input_pos is None and rope_n_elem == q.size(-1):
+        log_kv_forward = self.training_log_kv if input_pos is None else isinstance(self.kv_cache, LogStructuredKVCache)
+        if log_kv_forward and rope_n_elem == q.size(-1):
             # The rotary output already covers the entire head.
             q, k = q_roped, k_roped
         else:
