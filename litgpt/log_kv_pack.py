@@ -46,9 +46,11 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
 
             raw, values = read_ladder(cache, gather)
             keys = cache._ladder_read_keys(raw, anchors)
+            weights = cache.level_w.flatten(2).gather(2, indices)
+            if cache._copy_recenter is not None:
+                weights, valid = cache._copy_recenter.read(cache, indices, keys, values, weights, valid)
             ka[:, :, :pooled, :k.size(-1)] = keys.masked_fill(~valid[..., None], 0)
             va[:, :, :pooled, :v.size(-1)] = values.masked_fill(~valid[..., None], 0)
-            weights = cache.level_w.flatten(2).gather(2, indices)
             ka[:, :, :pooled, k.size(-1)] = weights.clamp_min(1).log().masked_fill(~valid, -10000).to(k.dtype)
         if exact:
             keys, values, valid_exact = read_exact_attention(cache, exact)

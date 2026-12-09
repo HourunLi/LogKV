@@ -352,6 +352,12 @@ bash niah_diag.sh niah_multikey_1 span-mean
 α 为 1、0.5、0.25 的答案。prefill 与 decode 都仅对有效副本加 `log(α)`。结果写入
 `first_merge_32k_multikey_1_alpha_sweep.jsonl`，最后一行报告每档正确数和两两配对的救回、回退与净变化。
 
+`bash niah_diag.sh niah_multikey_1 re-center` 复用同一份 32 条 prompt，固定 K12、32K、
+`P=1024 per_token` 和 α=1。副本保留单 token K/V，读取摘要时按实际成员归属扣除当前有效副本。
+两组使用相同的 Torch pack 后端，短 decode 也走打包读取。结果写入
+`first_merge_32k_multikey_1_recenter.jsonl`，最后一行报告配对正确数、救回、回退、净变化，以及
+prefill/decode 校正次数和副本迁移、淘汰次数。可追加 `--check` 检查输入和 prompt 配对。
+
 复用 K12 CPT checkpoint，分别以 K12 和 K24 路由做 `P=1024 span` 对照。两组都用 32K 外层 prefill，跑 32K、64K、
 128K、256K、512K、1M 的全部已注册长文本任务。各组使用独立的输出目录和同步标签，按作业分配自动选卡。
 

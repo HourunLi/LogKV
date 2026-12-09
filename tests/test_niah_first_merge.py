@@ -352,9 +352,15 @@ def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
     assert summary["span_prefill"]["multi_member_resident_slots"] == 64
 
 
-def test_alpha_sweep_replays_original_prompts_and_pairs_answers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("recenter", [False, True], ids=["alpha-sweep", "re-center"])
+def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monkeypatch, recenter):
+    from contextlib import contextmanager
+
+    from unused import niah_recenter
+
     task = "niah_multikey_1"
-    args = SimpleNamespace(multikey_alpha_sweep=True, qa2_dense=False, samples=32, tasks=task,
+    args = SimpleNamespace(multikey_alpha_sweep=not recenter, multikey_recenter=recenter,
+                           qa2_dense=False, samples=32, tasks=task,
                            length=32768, max_new=128, copy_seed=0, checkpoint=tmp_path,
                            out=tmp_path / "first_merge_32k_multikey_1_alpha_sweep.jsonl")
     prompts = [dict(index=i, input=f"prompt {i}", outputs=["42"]) for i in range(args.samples)]
@@ -380,26 +386,47 @@ def test_alpha_sweep_replays_original_prompts_and_pairs_answers(tmp_path, monkey
         assert lm.log_kv_copy_pool_policy == "per_token" and lm.log_kv_copy_pool_seed == 0
 
     calls = []
-    correct = {1.0: {1, 2}, 0.5: {0, 2, 3}, 0.25: {0, 1}}
+    correct = ({False: {1, 2}, True: {0, 2, 3}} if recenter else {1.0: {1, 2}, 0.5: {0, 2, 3}, 0.25: {0, 1}})
+    active = None
+
+    @contextmanager
+    def track(model_arg, caches, prompt_length, *, enabled):
+        nonlocal active
+        assert model_arg is model and caches == [cache] and prompt_length == 5
+        active = enabled
+        yield dict(prefill_reads=2, decode_reads=3) if enabled else {}
+        active = None
 
     def generate_until(requests):
         request, = requests
         alpha = math.exp(cache.copy_pool_logit_bias)
-        calls.append((request.doc_id, alpha))
+        policy = active if recenter else alpha
+        calls.append((request.doc_id, policy))
+        if recenter:
+            assert alpha == 1 and policy in (False, True)
         assert request.args[1] == dict(max_gen_toks=128, do_sample=False)
-        lm.gen_metrics.append(dict(truncated_prompt_tokens=0, prompt_len=5, prefill_time_s=1., generated_tokens=1))
-        return ["42" if request.doc_id in correct[alpha] else "wrong"]
+        lm.gen_metrics.append(dict(truncated_prompt_tokens=0, prompt_len=5, prefill_time_s=1., generated_tokens=1,
+                                   decode_time_s=0.))
+        return ["42" if request.doc_id in correct[policy] else "wrong"]
 
     monkeypatch.setattr(diag, "set_trace_cache_mode", set_cache_mode)
+    monkeypatch.setattr(niah_recenter, "recenter_probe", track)
     lm.generate_until = generate_until
     diag.write_generation_probe(args, [diag.generate_probe_samples(lm, args, selected)])
-    assert calls == [(i, alpha) for i in range(32) for alpha in correct]
+    assert calls == [(i, policy) for i in range(32)
+                     for policy in (tuple(reversed(correct)) if recenter and i % 2 else correct)]
     assert cache.copy_pool_logit_bias == 0.0
     budget, *rows, summary = map(json.loads, args.out.read_text().splitlines())
-    assert budget["copy_alphas"] == list(correct) and budget["reference_jsonl"] == str(original)
+    assert budget["copy_alphas"] == ([1.] if recenter else list(correct))
+    assert budget["reference_jsonl"] == str(original)
     assert [row["prompt_hash"] for row in rows] == [r["prompt_hash"] for r in records[1:-1]]
-    assert summary["correct_by_alpha"] == {"1": 2, "0.5": 3, "0.25": 2}
-    assert [(p["rescued"], p["lost"], p["net"]) for p in summary["paired"]] == [(2, 1, 1), (1, 1, 0), (1, 2, -1)]
+    if recenter:
+        assert summary["correct"] == {"per_token": 2, "recenter": 3}
+        assert (summary["rescued_indices"], summary["lost_indices"], summary["net"]) == ([0, 3], [1], 1)
+        assert summary["cache_events"]["prefill_reads"] == 64 and summary["cache_events"]["decode_reads"] == 96
+    else:
+        assert summary["correct_by_alpha"] == {"1": 2, "0.5": 3, "0.25": 2}
+        assert [(p["rescued"], p["lost"], p["net"]) for p in summary["paired"]] == [(2, 1, 1), (1, 1, 0), (1, 2, -1)]
 
     prompts[0]["input"] = "changed prompt"
     with pytest.raises(ValueError, match="could not reproduce 1 original Multikey prompts by hash"):

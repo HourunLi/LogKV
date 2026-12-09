@@ -19,11 +19,11 @@ from litgpt.model import Block, GPT
 from test_beta_log_kv import entry_block
 
 
-def make_model(device, slots, policy="per_token"):
+def make_model(device, slots, policy="per_token", dtype=torch.float32):
     config = Config(block_size=96, n_layer=1, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32)
     model = GPT(config).to(device).eval()
     model.set_log_kv_cache(
-        1, device=device, B=128, B_prime=16, recent_size=8, prefill_block=8, second_order_scale=0.,
+        1, device=device, dtype=dtype, B=128, B_prime=16, recent_size=8, prefill_block=8, second_order_scale=0.,
         semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
         semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
         gamma_level_slack=0, budget_mode="direct_int8", storage_bits=8, shared_tier=True, semantic_replay_updates=True,
@@ -212,6 +212,131 @@ def test_live_shared_tier_admits_singletons_before_repeated_overwrite(device):
     torch.testing.assert_close(values[0, 0, :, 0].sort().values, torch.tensor([0., 100.], device=device),
                                rtol=0.009, atol=0)
     assert cache.level_w.sum() == cap + 2
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+@torch.no_grad()
+def test_recenter_tracks_tier_migration_and_eviction_in_attention(device):
+    from litgpt.log_kv_recenter import CopyPoolRecenter
+
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    cache = make_model(device, 2, dtype=dtype).transformer.h[0].attn.kv_cache
+    if device == "cuda":
+        pytest.importorskip("triton")
+        from litgpt.log_kv_updates_triton import shared_tier_batch
+
+    budget = allocated_bytes(cache)
+    state = cache._copy_recenter = CopyPoolRecenter(cache)
+    cache.alpha_pos = cache.alpha_pos.to(torch.int32)
+    assert allocated_bytes(cache) + state.owner_lo.nbytes == budget
+    cache._copy_recenter_compare = True
+    cache.semantic_pack_backend = "torch"
+
+    def flush(positions, values, masses):
+        def route():
+            block = list(entry_block(values, masses, device=device))
+            block[0], block[1] = (block[1].repeat(1, 16) * scale for scale in (0.25, 1.0))
+            pos = torch.tensor(positions, device=device)
+            block[8:12] = (pos, pos + block[2].long() - 1, pos * block[2].long(), pos)
+            if device == "cuda":
+                steps = torch.empty((len(pos), 2), dtype=torch.int32, device=device)
+                shared_tier_batch(cache, [([(0, 0, 0)], [len(pos)], block, steps, False)])
+            else:
+                _tier(cache, (0, 0, 0), block, [], None)
+
+        with patch.object(cache, "_route_and_flush_batch", route):
+            cache._flush_with_copy_candidates()
+
+    def copies():
+        live = cache.alpha_valid
+        return dict(zip(cache.alpha_pos[live].tolist(), state.owner_lo[live].tolist()))
+
+    def check_read(owner, expected_w, phase):
+        from litgpt.log_kv_int8 import decode
+
+        state.phase = phase
+        plan = cache._semantic_attention_plan()
+        indices, _, _, valid = plan
+        row = ((cache.level_p_lo.flatten(2).gather(2, indices)[0, 0] == owner) & valid[0, 0]).nonzero().item()
+        stored = indices[0, 0, row].item()
+        mass = cache.level_w.flatten(2)[0, 0, stored].item()
+        remove = (state.owner_lo == owner) & cache.alpha_valid
+        inputs = torch.zeros((1, 2, 8 if phase == "prefill" else 1, 128), device=device, dtype=dtype)
+        outputs = []
+        for codes, scales, exact, exact_scale in (
+                (cache.level_k, cache.level_k_scale, cache.alpha_k_raw, cache.alpha_k_raw_scale),
+                (cache.level_v, cache.level_v_scale, cache.alpha_v, cache.alpha_v_scale)):
+            summary = decode(codes.flatten(2, 4)[0, 0, stored], scales.flatten(2, 4)[0, 0, stored], torch.float32)
+            summed = decode(exact[remove], exact_scale[remove], torch.float32).sum(0)
+            outputs.append(((mass * summary - summed) / expected_w) if expected_w else torch.zeros_like(summary))
+        packed_k, packed_v = pack_mid_kv(cache, plan, inputs, inputs, 136, backend="torch")
+        torch.testing.assert_close(packed_k[0, 0, row, :128], outputs[0].to(dtype))
+        torch.testing.assert_close(packed_v[0, 0, row, :128], outputs[1].to(dtype))
+        expected_bias = torch.tensor(math.log(expected_w) if expected_w else -10000, dtype=dtype)
+        assert packed_k[0, 0, row, 128].item() == pytest.approx(expected_bias.item())
+        # Compare the public attention call to the corrected slots and mask.
+        scale = 0.125
+        q = torch.full_like(inputs, 0.03)
+        packed_q = torch.nn.functional.pad(q, (0, 8))
+        packed_q[..., 128] = 1 / scale
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            packed_q, packed_k, packed_v, scale=scale,
+            attn_mask=causal_lower_right(q.size(2), packed_k.size(2)),
+        )[..., :128]
+        actual = log_kv_chunk_attention(cache, q, inputs, inputs, scale, second_order_scale=0., reuse_prefix=True)
+        torch.testing.assert_close(actual, expected)
+        assert cache.level_w.flatten(2)[0, 0, stored] == mass
+
+    cap = cache.K_max * cache.B
+    flush([20, 30, *range(40, 40 + 4 * (cap - 2), 4), 10],
+          [0., 8., *([0.] * (cap - 2)), 4.], [1, 1, *([4] * (cap - 2)), 1])
+    assert copies() == {20: 20, 30: 20}
+    check_read(20, 0, "prefill")
+    cache.copy_pool_scores[cache.alpha_valid] = 100
+    flush([5], [16.], [1])
+    assert copies() == {20: 10, 30: 10}
+    assert state.stats["migrated_copies"] == 2
+    check_read(10, 1, "decode")
+
+    cache.copy_pool_scores[cache.alpha_valid] = -1
+    flush([4], [24.], [1])
+    assert 5 in copies() and len({20, 30} & copies().keys()) == 1
+    check_read(5, 2, "decode")  # One evicted token contributes to the residual again.
+    cache.copy_pool_scores[cache.alpha_valid & (cache.alpha_pos != 5)] = -1
+    cache.copy_pool_scores[cache.alpha_pos == 5] = 100
+    flush([3], [32.], [1])
+    assert copies() == {4: 4, 5: 4}
+    assert state.stats["evicted_copies"] == 2
+    check_read(4, 3, "decode")
+    assert state.stats["prefill_reads"] >= 2 and state.stats["decode_reads"] >= 2
+    cache.reset_parameters()
+    assert not copies() and (state.owner_lo == -1).all()
+
+
+@torch.no_grad()
+def test_recenter_reads_live_beta_copies_in_actual_prefill_and_decode():
+    from unused.niah_recenter import recenter_probe
+
+    torch.manual_seed(3)
+    model = make_model("cpu", 2)
+    cache = model.transformer.h[0].attn.kv_cache
+    tokens = torch.randint(32, (1, 73))
+    # This sequence creates live Beta copies before the shared tier saturates.
+    def request(enabled):
+        model.reset_log_kv_cache()
+        with recenter_probe(model, [cache], 72, enabled=enabled) as stats:
+            prefill = model(tokens[:, :72], input_pos=torch.arange(72))
+            decode = model(tokens[:, 72:], input_pos=torch.tensor([72]))
+        return prefill, decode, stats
+
+    baseline_prefill, baseline_decode, _ = request(False)
+    prefill, decode, stats = request(True)
+    assert stats["prefill_reads"] > 0 and stats["decode_reads"] > 0
+    assert not torch.equal(prefill, baseline_prefill)
+    assert not torch.equal(decode, baseline_decode)
+    assert cache.alpha_pos.dtype == torch.int64 and cache._copy_recenter is None
+    assert not cache._copy_recenter_compare and cache.semantic_pack_backend == "auto"
 
 
 @pytest.mark.parametrize("policy,kept", [("per_token", 2), ("one_per_pair", 1), ("random", 2)])

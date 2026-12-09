@@ -766,6 +766,8 @@ class LogStructuredKVCache(nn.Module):
         self.copy_pool_policy = copy_pool_policy
         self.copy_pool_seed = copy_pool_seed
         self.copy_pool_logit_bias = 0.0
+        self._copy_recenter = None
+        self._copy_recenter_compare = False
         self._copy_candidates = None
         self._copy_spans = {} if copy_pool_policy == "span" and copy_pool_tokens else None
         self.alpha_span_max_tokens = int(alpha_span_max_tokens)
@@ -5745,9 +5747,14 @@ class LogStructuredKVCache(nn.Module):
         from litgpt.log_kv_copy_pool import commit_candidates
 
         self._copy_candidates = {}
+        recenter = self._copy_recenter
+        if recenter is not None:
+            recenter.before_flush(self)
         try:
             self._route_and_flush_batch(*args, **kwargs)
             commit_candidates(self)
+            if recenter is not None:
+                recenter.after_flush(self)
         finally:
             self._copy_candidates = None
 
@@ -6871,6 +6878,9 @@ class LogStructuredKVCache(nn.Module):
             slot_k = self.recent_k[:, :, :0, :]
             slot_v = self.recent_v[:, :, :0, :]
             slot_w = self.level_w[:, :, 0, 0, :0]
+        if self._copy_recenter is not None:
+            slot_w, slot_valid = self._copy_recenter.read(
+                self, physical_idx, slot_k, slot_v, slot_w, slot_valid)
 
         k_parts: list[torch.Tensor] = [slot_k]
         v_parts: list[torch.Tensor] = [slot_v]
@@ -7173,7 +7183,7 @@ class LogStructuredKVCache(nn.Module):
             dst = batch, group, slots
         self.alpha_k_raw[dst] = keys
         self.alpha_v[dst] = values
-        self.alpha_pos[dst] = positions
+        self.alpha_pos[dst] = positions.to(self.alpha_pos.dtype)
         self.copy_pool_scores[dst] = scores
         self.alpha_valid[dst] = True
         self.alpha_count = self.copy_pool_tokens
@@ -7197,6 +7207,8 @@ class LogStructuredKVCache(nn.Module):
         if self.copy_pool_tokens:
             self.alpha_valid.zero_()
             self.copy_pool_scores.fill_(float("-inf"))
+            if self._copy_recenter is not None:
+                self._copy_recenter.owner_lo.fill_(-1)
         if self.alpha_exact_tokens:
             for name in ("alpha_k_raw", "alpha_v", "alpha_pos", "alpha_valid"):
                 getattr(self, name).zero_()
@@ -7726,7 +7738,8 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
     dim = ((max(q.size(-1) + 1, v.size(-1)) + 7) // 8) * 8
     buffers, skip_pooled, recent_start = None, False, 0
     # A mutable workspace is safe only for immediate inference consumption.
-    reuse = plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2 and not k.requires_grad and not v.requires_grad
+    reuse = (plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2
+             and not k.requires_grad and not v.requires_grad and not cache._copy_recenter_compare)
     if reuse:
         key = (k.device, k.dtype, dim, cache.semantic_pack_backend, cache.copy_pool_logit_bias,
                _rope_cache_key(cache.cos_cache), _rope_cache_key(cache.sin_cache))
