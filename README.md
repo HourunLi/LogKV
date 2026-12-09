@@ -42,10 +42,10 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 精确池�
 
 | 状态 | 作业 |
 | --- | --- |
-| 已完成 | 64 卡 K12 零池 CPT、16 卡 K24 训评 smoke，以及数字、UUID、Gi、Multikey oracle 与留存重放、QA2 Dense 等 [32K 对照](#k12-32k-精确池诊断) |
+| 已完成 | 64 卡 K12 零池 CPT、16 卡 K24 训评 smoke，以及数字、UUID、Gi、Multikey oracle 与留存重放、QA2 Dense 等 [32K 对照](#k12-32k-精确池诊断)和 [Multikey span 配对](#multikey-span-诊断) |
 | 最后确认在跑 | 64 卡 K24 `P=1024 per_token` 正式 CPT，完成后接续长评 |
 | 已开始，结果待回收 | 复用 K12 最终权重的五组 64K–1M 长评，包括三组 K12 主对照和两组 K24 迁移对照。[运行命令](#精确池运行命令) |
-| 待跑 | K24 8 卡[空共享顶层 A/B](#跳过空共享顶层与-8-卡-ab)和 [Multikey `span` 诊断](#multikey-span-诊断) |
+| 待跑 | K24 8 卡[空共享顶层 A/B](#跳过空共享顶层与-8-卡-ab) |
 | 后续验证 | K12 8 卡空共享顶层 A/B 和 [K24 共享题干 A/B](#共享题干评分与-8-卡-ab) |
 
 - **K12 32K 首次合并诊断已完成。** 数字和 UUID 各筛 16 条，Dense 全部答对，各追踪 2 条零池 LogKV 错例。
@@ -316,32 +316,36 @@ tail -n 1 first_merge_32k_{numbers_gi,uuid_gi,multikey_1_oracle}.jsonl
 
 #### Multikey `span` 诊断
 
-**待跑。** 复用 K12 checkpoint 和已有的 Multikey 配对、oracle JSONL。在原来 32 条 32K 样本上固定 `P=1024`，检查片段联合入池、整段淘汰效果。
-先做 CPU 检查，再运行生成。作业在同一次 prefill 记录 key/value 留存，随后用该缓存继续生成。
+**已完成。正式精确池训评继续用 `per_token`，原锚点排序的 `span` 只保留作诊断对照，`span-mean` 暂停迭代。**
+配对复用 K12 checkpoint，在 32K、逐层 prefill、每层每 KV group `P=1024` 下运行。`span` 用 8-token 窗口收集锚点附近
+已提名的位置，整段准入和淘汰。`span-mean` 沿用片段构造、Beta 切分规则和预算，按成员的平均失真给片段排序。
+生成沿用记录 prefill 留存时的缓存。[片段实现](unused/niah_span.py)
+
+| 样本 | 配对 | 答对数 | 救回 | 回退 | 净增 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 原 32 条 | `per_token` → Gi | 20/32 → 21/32 | 4 | 3 | +1 |
+| 原 32 条 | `per_token` → `span` | 20/32 → 22/32 | 6 | 4 | +2 |
+| 独立 64 条 | `per_token` → `span` | 45/64 → 47/64 | 8 | 6 | +2 |
+| 同一批 64 条 | `per_token` → `span_mean` | 45/64 → 45/64 | 8 | 8 | 0 |
+| 同一批 64 条 | `span` → `span_mean` | 47/64 → 45/64 | 5 | 7 | −2 |
+
+原 32 条中，oracle 救回但 Gi 仍错的 5 条里，`span` 答对了第 4 和 20 条。独立 64 条中，以 `per_token` 缺失的
+目标位置数为分母，邻居补回率在救回、回退和其余样本间接近。第 22 条在两种旧策略下的 288 个层组都保住了
+完整 key 和 value，但原 `span` 仍回退。完整层组数和答案正确率的变化只在部分样本上同向。
+
+`span_mean` 保住原 `span` 的 5/8 条救回，挽回 2/6 条回退（22、33），同时让两种旧策略都答对的 4 条样本回退
+（3、20、23、42）。
 
 ```bash
-bash niah_diag.sh niah_multikey_1 span --check
 bash niah_diag.sh niah_multikey_1 span
+bash niah_diag.sh niah_multikey_1 span-paired
+bash niah_diag.sh niah_multikey_1 span-mean
 ```
 
-训练和开发环境可各自用 `--checkpoint` 指定权重目录。参数优先于 `NIAH_CHECKPOINT` 和默认路径。`span` 从该目录的 `evaluate/`
-读取 `first_merge_32k_multikey_1_paired.jsonl` 和 `first_merge_32k_multikey_1_oracle.jsonl`，并核对文件中记录的 checkpoint 路径。
-
-```bash
-bash niah_diag.sh niah_multikey_1 span --checkpoint "/path/to/k12-checkpoint" --check
-bash niah_diag.sh niah_multikey_1 span --checkpoint "/path/to/k12-checkpoint"
-```
-
-同一份 checkpoint 在另一环境以不同路径挂载时，用 `--checkpoint-alias` 传入历史 JSONL 记录的路径。
-权重和 `evaluate/` 结果仍使用 `--checkpoint` 指定的目录。`--check` 通过后，保留两个路径参数运行诊断。
-
-```bash
-bash niah_diag.sh niah_multikey_1 span --checkpoint "/current/mount/k12-checkpoint" \
-  --checkpoint-alias "/recorded/mount/k12-checkpoint" --check
-```
-
-从 `evaluate/first_merge_32k_multikey_1_span.jsonl` 的最后一行读取相对 `per_token` 基线 `20/32` 的救回、丢失和净增，
-再核对 oracle 救回但 Gi 仍错的 `#4、#17、#20、#22、#25` 的生成与 prefill 留存。[片段实现](unused/niah_span.py)
+追加 `--check` 可先做 CPU 检查。`--checkpoint` 优先于 `NIAH_CHECKPOINT` 和默认路径，历史 JSONL 记录了同一份权重的
+另一挂载路径时，可用 `--checkpoint-alias` 提供该路径。三个入口分别写入该 checkpoint 的 `evaluate/` 目录下
+`first_merge_32k_multikey_1_{span,span_paired,span_mean}.jsonl`。最后一行是配对汇总。`span-mean` 按 `prompt_hash`
+对齐已有 `span_paired` 结果，只生成均分策略的答案。[重放与汇总](unused/niah_surprisal.py)
 
 ### 重放与训练计时
 
