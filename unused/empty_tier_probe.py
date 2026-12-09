@@ -120,9 +120,13 @@ def main():
     parser.add_argument("baseline")
     parser.add_argument("skip_empty")
     parser.add_argument("--check", action="store_true", help="Select the case without loading CUDA")
+    parser.add_argument("--checkpoint-dir", help="Local directory containing the same checkpoint's lit_model.pth")
     parser.add_argument("--tokenizer-dir")
     args = parser.parse_args()
     report, prompt, choices, saved = select_case((args.baseline, args.skip_empty))
+    saved_checkpoint = report["checkpoint_dir"]
+    checkpoint_dir = os.path.expanduser(args.checkpoint_dir or saved_checkpoint)
+    print(f"Checkpoint in reports: {saved_checkpoint}\nCheckpoint for replay: {checkpoint_dir}", flush=True)
     if args.check:
         return
 
@@ -138,7 +142,8 @@ def main():
     print(f"Probe code: {_code_version()} | torch {torch.__version__}", flush=True)
     torch.cuda.set_device(0)
     options = {key: report[key] for key in inspect.signature(LogKVLM).parameters if key in report}
-    options.update(device="cuda:0", tokenizer_dir=args.tokenizer_dir or os.getenv("EVAL_TOKENIZER_DIR"))
+    options.update(checkpoint_dir=checkpoint_dir, device="cuda:0",
+                   tokenizer_dir=args.tokenizer_dir or os.getenv("EVAL_TOKENIZER_DIR"))
     lm = LogKVLM(**options, config_overrides={
         "block_size": 263168,
         "rope_adjustments": {"factor": 8.0, "beta_fast": 32, "beta_slow": 1, "original_max_seq_len": 32768},
