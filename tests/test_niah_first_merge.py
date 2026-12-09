@@ -352,7 +352,7 @@ def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
     assert summary["span_prefill"]["multi_member_resident_slots"] == 64
 
 
-@pytest.mark.parametrize("name", ["alpha-sweep", "re-center", "smoke", "full"])
+@pytest.mark.parametrize("name", ["alpha-sweep", "re-center", "smoke", "full", "trace"])
 def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monkeypatch, name):
     from contextlib import contextmanager
 
@@ -362,7 +362,8 @@ def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monk
     pool_replay = name if name in ("smoke", "full") else None
     task = "niah_multikey_1"
     args = SimpleNamespace(multikey_alpha_sweep=not recenter, multikey_recenter=recenter,
-                           copy_pool_replay=pool_replay, qa2_dense=False, samples=32, tasks=task,
+                           copy_pool_replay=pool_replay, save_pool_trace=name == "trace",
+                           qa2_dense=False, samples=32, tasks=task,
                            length=32768, max_new=128, copy_seed=0, checkpoint=tmp_path,
                            out=tmp_path / "first_merge_32k_multikey_1_alpha_sweep.jsonl")
     prompts = [dict(index=i, input=f"prompt {i}", outputs=["42"]) for i in range(args.samples)]
@@ -404,9 +405,14 @@ def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monk
     evidence = {"key": {"positions": [0]}, "value": {"positions": [1]}}
 
     @contextmanager
-    def track_pool(model_arg, ids, evidence_arg, fingerprint):
+    def track_pool(model_arg, ids, evidence_arg, fingerprint, *, trace_path, run_replay):
         assert model_arg is model and active is False and len(ids) == 5 and evidence_arg == evidence
         observed.append(fingerprint)
+        if name == "trace":
+            assert trace_path.name == f"{fingerprint}.npz" and not run_replay
+            yield {}
+            return
+        assert trace_path is None and run_replay
         cells = [dict(layer=0, group=0, key=dict(recent=[], singleton=[], pool=[0]),
                       value=dict(recent=[], singleton=[], pool=[]))]
         positions = {(0, 0, policy): kept for policy, kept in (("A", {0}), ("B", {1}), ("C", {0, 1}))}
@@ -440,7 +446,10 @@ def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monk
     assert budget["reference_jsonl"] == str(original)
     hashes = [r["prompt_hash"] for r in records[1:count + 1]]
     assert [row["prompt_hash"] for row in rows] == hashes
-    assert observed == (hashes if pool_replay else [])
+    assert observed == (hashes if pool_replay or name == "trace" else [])
+    if name == "trace":
+        assert "pool_replay" not in summary
+        assert all((args.out.parent / row["pool_trace"]).name == f"{row['prompt_hash']}.npz" for row in rows)
     if pool_replay:
         summary_replay = summary["pool_replay"]
         assert summary_replay["checked_layer_groups"] == count

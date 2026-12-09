@@ -1,4 +1,7 @@
+import json
 import math
+import subprocess
+import sys
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -340,8 +343,8 @@ def test_recenter_reads_live_beta_copies_in_actual_prefill_and_decode():
 
 
 @torch.no_grad()
-def test_pool_replay_matches_native_prefill_commits():
-    from unused.niah_pool_replay import pool_replay_probe
+def test_pool_replay_matches_native_prefill_commits(tmp_path):
+    from unused.niah_pool_replay import pool_replay_probe, summarize
     from unused.niah_recenter import recenter_probe
 
     torch.manual_seed(3)
@@ -349,11 +352,12 @@ def test_pool_replay_matches_native_prefill_commits():
     cache = model.transformer.h[0].attn.kv_cache
     tokens = torch.randint(32, (1, 73))
     evidence = {"key": {"positions": [2]}, "value": {"positions": [3]}}
+    trace_path = tmp_path / "fixture.npz"
     with recenter_probe(model, [cache], 72, enabled=False):
         baseline = model(tokens[:, :72], input_pos=torch.arange(72))
     model.reset_log_kv_cache()
     with recenter_probe(model, [cache], 72, enabled=False):
-        with pool_replay_probe(model, tokens[0, :72].tolist(), evidence, "fixture") as report:
+        with pool_replay_probe(model, tokens[0, :72].tolist(), evidence, "fixture", trace_path=trace_path) as report:
             prefill = model(tokens[:, :72], input_pos=torch.arange(72))
             model(tokens[:, 72:], input_pos=torch.tensor([72]))
     assert torch.equal(baseline, prefill)
@@ -361,6 +365,17 @@ def test_pool_replay_matches_native_prefill_commits():
     assert report["stats"]["checked_layer_groups"] == 16
     assert report["stats"]["candidates"] > 0
     assert report["layer_groups"] == 2
+    run = tmp_path / "recenter.jsonl"
+    sample = dict(kind="sample", index=0, prompt_hash="fixture", pool_trace=trace_path.name)
+    records = [dict(kind="budget", copy_pool_tokens_per_group=2, copy_pool_seed=0),
+               sample, dict(kind="summary", samples=1)]
+    run.write_text("\n".join(map(json.dumps, records)))
+    command = [sys.executable, "-m", "unused.niah_pool_replay", str(run)]
+    replayed = json.loads(subprocess.check_output(command, text=True))
+    assert replayed == dict(samples=1, **summarize([dict(sample, pool_replay=report)]))
+    rescored = json.loads(subprocess.check_output(command + ["--tau", "100", "--reuse-ngram", "3"], text=True))
+    assert (rescored["tau_tokens"], rescored["reuse_ngram"]) == (100, 3)
+    assert rescored["exact"]["A"] == replayed["exact"]["A"]
 
 
 def test_pool_replay_refresh_is_causal_and_cannot_restore_evicted_copies():
@@ -383,6 +398,8 @@ def test_pool_replay_refresh_is_causal_and_cannot_restore_evicted_copies():
     late, stats = replay({0: [initial, seen_repeat]}, ids, 1, 0, prompt_hash="fixture")
     assert late == {(0, 0, "A"): {1}, (0, 0, "B"): {3}, (0, 0, "C"): {1}}
     assert stats["refreshed_copies"] == stats["b_c_different_pool_checks"] == 1
+    longer, _ = replay({0: [initial, seen_repeat]}, ids, 1, 0, prompt_hash="fixture", reuse_ngram=3)
+    assert longer[0, 0, "C"] == longer[0, 0, "B"]
     with pytest.raises(RuntimeError, match="A replay differs"):
         replay({0: [initial, flush(6, [3], [1.0], [3])]}, ids, 1, 0, prompt_hash="fixture")
 

@@ -1,7 +1,11 @@
 """CPU replay of the actual per-token candidates observed during baseline prefill."""
 
+import argparse
+import json
 from collections import Counter
 from contextlib import contextmanager
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from unittest.mock import patch
 
 import numpy as np
@@ -11,24 +15,29 @@ from litgpt import log_kv_copy_pool
 from unused.niah_retention import observe_prefill, snapshot_evidence
 
 TAU = 16384
+REUSE_NGRAM = 2
+TRACE_VERSION = 1
 POLICIES = ("A", "B", "C")
 FIELDS = ("key", "value", "key_and_value")
 PAIRS = (("A", "B"), ("B", "C"), ("A", "C"))
 
 
-def select(positions, scores, last, quota, tie, *, time, decay):
-    priority = scores * np.exp((last - time) / TAU) if decay else scores
+def select(positions, scores, last, quota, tie, *, time, tau):
+    priority = scores * np.exp((last - time) / tau) if tau is not None else scores
     keep = np.lexsort((-tie[positions], -priority))[:quota] if len(positions) > quota else slice(None)
     return positions[keep], scores[keep], last[keep]
 
 
-def replay(events, ids, quota, seed, *, prompt_hash):
+def replay(events, ids, quota, seed, *, prompt_hash, tau=TAU, reuse_ngram=REUSE_NGRAM):
     """Re-evaluate selection at each native commit on its committed token prefix."""
     ids = np.asarray(ids, dtype=np.int64)
-    # The first token has no preceding bigram and receives its own label.
-    words = np.stack((ids[:-1], ids[1:]), axis=-1)
-    _, bigrams = np.unique(words, axis=0, return_inverse=True)
-    labels = np.r_[len(ids) - 1, np.asarray(bigrams).reshape(-1)]
+    # Positions without a full n-gram have unique labels and cannot refresh.
+    prefix = min(reuse_ngram - 1, len(ids))
+    labels = np.arange(len(ids))
+    if prefix < len(ids):
+        words = np.lib.stride_tricks.sliding_window_view(ids, reuse_ngram)
+        _, groups = np.unique(words, axis=0, return_inverse=True)
+        labels[prefix:] = prefix + np.asarray(groups).reshape(-1)
     tie = log_kv_copy_pool.copy_token_priority(np.arange(len(ids), dtype=np.int64), seed)
     positions = {}
     stats = Counter(flushes=0, checked_layer_groups=0, candidates=0, refreshed_copies=0, b_c_different_pool_checks=0)
@@ -60,7 +69,7 @@ def replay(events, ids, quota, seed, *, prompt_hash):
                         old_last = np.where(refresh, seen, old_last)
                     states[group, policy] = select(
                         np.r_[old_pos, fresh], np.r_[old_scores, scores], np.r_[old_last, fresh + 1],
-                        quota, tie, time=time, decay=policy != "A",
+                        quota, tie, time=time, tau=None if policy == "A" else tau,
                     )
                 a, b, c = (np.sort(states[group, policy][0]) for policy in POLICIES)
                 expected = np.sort(native[native >= 0])
@@ -109,8 +118,61 @@ def retention(cells, evidence, positions):
     return dict(layer_groups=len(cells), exact=counts, pool_only=pool_counts, paired=paired)
 
 
+def trace_directory(out):
+    return Path(out).with_suffix(".traces")
+
+
+def write_trace(path, events, ids, *, prompt_hash, quota, seed, cells, evidence):
+    layout, offered, scores, native = [], [], [], []
+    for layer, flushes in events.items():
+        for time, lanes in flushes:
+            counts = []
+            for positions, values, kept in lanes:
+                valid = positions >= 0
+                offered.append(positions[valid].astype(np.int32))
+                scores.append(values[valid])
+                native.append(kept[kept >= 0].astype(np.int32))
+                counts.append((len(offered[-1]), len(native[-1])))
+            layout.append((layer, time, counts))
+    meta = dict(version=TRACE_VERSION, prompt_hash=prompt_hash, quota=quota, seed=seed,
+                layout=layout, cells=cells, evidence=evidence, layers=list(events))
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        temporary = Path(tmp.name)
+        try:
+            np.savez_compressed(tmp, meta=json.dumps(meta), ids=np.asarray(ids, dtype=np.int32),
+                                offered=np.concatenate(offered), scores=np.concatenate(scores),
+                                native=np.concatenate(native))
+            tmp.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def replay_trace(path, *, prompt_hash, quota, seed, tau, reuse_ngram):
+    with np.load(path, allow_pickle=False) as trace:
+        meta = json.loads(trace["meta"].item())
+        if (meta["version"], meta["prompt_hash"], meta["quota"], meta["seed"]) != (
+            TRACE_VERSION, prompt_hash, quota, seed
+        ):
+            raise ValueError(f"{path}: trace version, prompt hash, quota or seed differs from the run")
+        ids, offered, scores, native = (trace[name] for name in ("ids", "offered", "scores", "native"))
+    events = {layer: [] for layer in meta["layers"]}
+    start = kept_start = 0
+    for layer, time, counts in meta["layout"]:
+        lanes = []
+        for candidates, kept in counts:
+            stop, kept_stop = start + candidates, kept_start + kept
+            lanes.append((offered[start:stop], scores[start:stop], native[kept_start:kept_stop]))
+            start, kept_start = stop, kept_stop
+        events[layer].append((time, lanes))
+    if start != len(offered) or start != len(scores) or kept_start != len(native):
+        raise ValueError(f"{path}: trace arrays do not match the flush layout")
+    positions, stats = replay(events, ids, quota, seed, prompt_hash=prompt_hash, tau=tau, reuse_ngram=reuse_ngram)
+    return dict(stats=stats, **retention(meta["cells"], meta["evidence"], positions))
+
+
 @contextmanager
-def pool_replay_probe(model, ids, evidence, prompt_hash):
+def pool_replay_probe(model, ids, evidence, prompt_hash, *, trace_path=None, run_replay=True):
     """Bulk copy numeric inputs and native position sets once per commit, then replay on CPU."""
     layers = {block.attn.kv_cache: i for i, block in enumerate(model.transformer.h)}
     first = next(iter(layers))
@@ -152,11 +214,16 @@ def pool_replay_probe(model, ids, evidence, prompt_hash):
 
     with patch.object(log_kv_copy_pool, "commit_candidates", observe_commit), observe_prefill(model, len(ids), capture):
         yield result
-    positions, stats = replay(events, ids, first.copy_pool_tokens, first.copy_pool_seed, prompt_hash=prompt_hash)
-    result.update(stats=stats, **retention(cells, evidence, positions))
+    quota, seed = first.copy_pool_tokens, first.copy_pool_seed
+    if run_replay:
+        positions, stats = replay(events, ids, quota, seed, prompt_hash=prompt_hash)
+        result.update(stats=stats, **retention(cells, evidence, positions))
+    if trace_path is not None:
+        write_trace(trace_path, events, ids, prompt_hash=prompt_hash, quota=quota, seed=seed,
+                    cells=cells, evidence=evidence)
 
 
-def summarize(rows):
+def summarize(rows, *, tau=TAU, reuse_ngram=REUSE_NGRAM):
     reports = [row["pool_replay"] for row in rows]
     stats = Counter()
     for row in reports:
@@ -170,7 +237,7 @@ def summarize(rows):
             for field in FIELDS
         }
     return dict(
-        tau_tokens=TAU, **stats, layer_groups=sum(row["layer_groups"] for row in reports),
+        tau_tokens=tau, reuse_ngram=reuse_ngram, **stats, layer_groups=sum(row["layer_groups"] for row in reports),
         **{metric: {policy: {field: sum(row[metric][policy][field] for row in reports) for field in FIELDS}
                     for policy in POLICIES} for metric in ("exact", "pool_only")},
         paired=paired,
@@ -180,3 +247,32 @@ def summarize(rows):
             if any(delta["gained"] or delta["lost"] for fields in report["paired"].values() for delta in fields.values())
         ],
     )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path, help="finished ModelArts JSONL run with its sibling .traces directory")
+    parser.add_argument("--tau", type=int, default=TAU, help="forgetting time constant in tokens")
+    parser.add_argument("--reuse-ngram", type=int, default=REUSE_NGRAM, help="exact token n-gram used to refresh C")
+    args = parser.parse_args()
+    if min(args.tau, args.reuse_ngram) < 1:
+        parser.error("--tau and --reuse-ngram must be positive")
+    with args.run.open(encoding="utf-8") as source:
+        records = [json.loads(line) for line in source if line.strip()]
+    rows = [row for row in records if row["kind"] == "sample"]
+    hashes = {row["prompt_hash"] for row in rows}
+    if (not rows or records[-1]["kind"] != "summary" or records[-1]["samples"] != len(rows)
+            or len(hashes) != len(rows) or not all("pool_trace" in row for row in rows)):
+        parser.error("expected a finished run with one saved trace per prompt")
+    budget = records[0]
+    for row in rows:
+        row["pool_replay"] = replay_trace(
+            args.run.parent / row["pool_trace"], prompt_hash=row["prompt_hash"],
+            quota=budget["copy_pool_tokens_per_group"], seed=budget["copy_pool_seed"],
+            tau=args.tau, reuse_ngram=args.reuse_ngram,
+        )
+    print(json.dumps(dict(samples=len(rows), **summarize(rows, tau=args.tau, reuse_ngram=args.reuse_ngram))))
+
+
+if __name__ == "__main__":
+    main()

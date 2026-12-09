@@ -156,7 +156,7 @@ def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error
     (["--checkpoint", "/mnt/custom weights", "--checkpoint-alias", "/training/old weights"], False, False),
     ([], False, False),
 ])
-@pytest.mark.parametrize("mode,sample_count", [("span", "32"), ("span-mean", "64"),
+@pytest.mark.parametrize("mode,sample_count", [("span", "32"), ("span-mean", "64"), ("re-center", "32"),
                                               ("pool-replay-smoke", "32"), ("pool-replay", "32")])
 def test_niah_launcher_uses_checkpoint_path_for_weights_and_outputs(
     tmp_path, options, check_only, relative, mode, sample_count
@@ -166,7 +166,8 @@ def test_niah_launcher_uses_checkpoint_path_for_weights_and_outputs(
     (tmp_path / "diag.sh").write_text('printf "received\\n"\nprintf "%s\\n" "$@"\n')
     caller = tmp_path.parent.resolve()
     env = dict(PATH=os.environ["PATH"], MA_NUM_HOSTS="1", NIAH_CHECKPOINT="/env/default weights")
-    result = subprocess.run(["bash", str(tmp_path / "niah_diag.sh"), "niah_multikey_1", mode, *options],
+    trace_flag = ["--save-pool-trace"] if mode == "re-center" else []
+    result = subprocess.run(["bash", str(tmp_path / "niah_diag.sh"), "niah_multikey_1", mode, *options, *trace_flag],
                             cwd=caller, env=env, text=True, capture_output=True, check=True)
     args = result.stdout.split("received\n", 1)[1].splitlines()
     if options:
@@ -180,11 +181,14 @@ def test_niah_launcher_uses_checkpoint_path_for_weights_and_outputs(
         assert args[args.index("--checkpoint-alias") + 1] == "/training/old weights"
     else:
         assert "--checkpoint-alias" not in args
-    suffix = mode.replace("-", "_")
+    suffix = "recenter" if mode == "re-center" else mode.replace("-", "_")
     assert args[args.index("--out") + 1] == f"{checkpoint}/evaluate/first_merge_32k_multikey_1_{suffix}.jsonl"
     if mode.startswith("pool-replay"):
         assert "--multikey-recenter" in args
         assert args[args.index("--copy-pool-replay") + 1] == ("smoke" if mode.endswith("-smoke") else "full")
+    elif mode == "re-center":
+        assert "--multikey-recenter" in args and "--save-pool-trace" in args
+        assert "--copy-pool-replay" not in args
     else:
         assert f"--multikey-{mode}" in args
     assert args[args.index("--samples") + 1] == sample_count

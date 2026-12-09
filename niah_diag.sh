@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|span-paired|span-mean|alpha-sweep|re-center|pool-replay-smoke|pool-replay|dense|dense-answer] [--checkpoint DIR] [--checkpoint-alias DIR] [--check]." >&2
+    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|span-paired|span-mean|alpha-sweep|re-center|pool-replay-smoke|pool-replay|dense|dense-answer] [--checkpoint DIR] [--checkpoint-alias DIR] [--save-pool-trace] [--check]." >&2
     exit 1
 }
 
@@ -12,6 +12,7 @@ shift
 MODE=
 CHECK=
 CHECKPOINT_ALIAS=
+SAVE_POOL_TRACE=
 if [[ $# -gt 0 && $1 != --* ]]; then
     MODE=$1
     shift
@@ -21,6 +22,10 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --check)
             CHECK=--check
+            shift
+            ;;
+        --save-pool-trace)
+            SAVE_POOL_TRACE=--save-pool-trace
             shift
             ;;
         --checkpoint|--checkpoint-alias)
@@ -113,6 +118,9 @@ NIAH_ARGS=(
 )
 if [[ -n ${CHECKPOINT_ALIAS} ]]; then
     NIAH_ARGS+=(--checkpoint-alias "${CHECKPOINT_ALIAS}")
+fi
+if [[ -n ${SAVE_POOL_TRACE} ]]; then
+    NIAH_ARGS+=("${SAVE_POOL_TRACE}")
 fi
 if [[ ${CHECK} == --check ]]; then
     unset NIAH_EXPECTED_NODES NIAH_EXPECTED_NODE_RANK
