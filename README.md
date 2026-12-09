@@ -324,6 +324,14 @@ bash niah_diag.sh niah_multikey_1 span --check
 bash niah_diag.sh niah_multikey_1 span
 ```
 
+训练和开发环境可各自用 `--checkpoint` 指定权重目录。参数优先于 `NIAH_CHECKPOINT` 和默认路径。`span` 从该目录的 `evaluate/`
+读取 `first_merge_32k_multikey_1_paired.jsonl` 和 `first_merge_32k_multikey_1_oracle.jsonl`，并核对文件中记录的 checkpoint 路径。
+
+```bash
+bash niah_diag.sh niah_multikey_1 span --checkpoint "/path/to/k12-checkpoint" --check
+bash niah_diag.sh niah_multikey_1 span --checkpoint "/path/to/k12-checkpoint"
+```
+
 从 `evaluate/first_merge_32k_multikey_1_span.jsonl` 的最后一行读取相对 `per_token` 基线 `20/32` 的救回、丢失和净增，
 再核对 oracle 救回但 Gi 仍错的 `#4、#17、#20、#22、#25` 的生成与 prefill 留存。[片段实现](unused/niah_span.py)
 

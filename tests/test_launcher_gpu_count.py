@@ -131,7 +131,9 @@ def test_niah_launcher_passes_selected_task_and_reuses_diag_env(tmp_path, task, 
 
 @pytest.mark.parametrize("args,overrides,error", [
     ([], {}, "Usage:"),
-    (["invalid"], {}, "Task must be"),
+    (["invalid"], {}, "Use gi for numbers"),
+    (["niah_multikey_1", "span", "--checkpoint"], {}, "--checkpoint requires a directory path"),
+    (["niah_multikey_1", "span", "--checkpoint", "--check"], {}, "--checkpoint requires a directory path"),
     (["niah_single_2"], {"MA_NUM_HOSTS": "2", "MASTER_ADDR": "host0"}, "Invalid ModelArts node rank <unset>"),
     (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "0", "MA_VJ_NAME": "job"}, "require a master address"),
     (["niah_single_2"], {"MA_NUM_HOSTS": "2", "VC_TASK_INDEX": "2"}, "Invalid ModelArts node rank"),
@@ -145,6 +147,34 @@ def test_niah_launcher_rejects_invalid_launches(tmp_path, args, overrides, error
                             capture_output=True, text=True)
     assert result.returncode == 1
     assert error in result.stderr
+
+
+@pytest.mark.parametrize("options,check_only,relative", [
+    (["--checkpoint", "custom weights", "--check"], True, True),
+    (["--check", "--checkpoint", "custom weights"], True, True),
+    (["--checkpoint", "/mnt/custom weights"], False, False),
+    ([], False, False),
+])
+def test_niah_span_uses_checkpoint_path_for_weights_and_outputs(tmp_path, options, check_only, relative):
+    shutil.copyfile(ROOT / "niah_diag.sh", tmp_path / "niah_diag.sh")
+    shutil.copyfile(ROOT / "modelarts_nodes.sh", tmp_path / "modelarts_nodes.sh")
+    (tmp_path / "diag.sh").write_text('printf "received\\n"\nprintf "%s\\n" "$@"\n')
+    caller = tmp_path.parent.resolve()
+    env = dict(PATH=os.environ["PATH"], MA_NUM_HOSTS="1", NIAH_CHECKPOINT="/env/default weights")
+    result = subprocess.run(["bash", str(tmp_path / "niah_diag.sh"), "niah_multikey_1", "span", *options],
+                            cwd=caller, env=env, text=True, capture_output=True, check=True)
+    args = result.stdout.split("received\n", 1)[1].splitlines()
+    if options:
+        checkpoint = options[options.index("--checkpoint") + 1]
+    else:
+        checkpoint = env["NIAH_CHECKPOINT"]
+    if relative:
+        checkpoint = str(caller / checkpoint)
+    assert args[args.index("--checkpoint") + 1] == checkpoint
+    assert args[args.index("--out") + 1] == f"{checkpoint}/evaluate/first_merge_32k_multikey_1_span.jsonl"
+    assert "--multikey-span" in args
+    assert ("--check-only" in args) == check_only
+    assert ("--torchrun" in args) != check_only
 
 
 @pytest.mark.parametrize("pool", ["0", "256", "1024", None])

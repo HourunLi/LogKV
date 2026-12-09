@@ -1,15 +1,44 @@
 #!/bin/bash
 set -euo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-
-if [[ $# -lt 1 || $# -gt 3 || ( $# -eq 3 && ${3:-} != --check ) ]]; then
-    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|dense|dense-answer] [--check]." >&2
+usage() {
+    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|dense|dense-answer] [--checkpoint DIR] [--check]." >&2
     exit 1
-fi
+}
+
+[[ $# -ge 1 ]] || usage
 TASK=$1
-MODE=${2:-}
-CHECK=${3:-}
+shift
+MODE=
+CHECK=
+if [[ $# -gt 0 && $1 != --* ]]; then
+    MODE=$1
+    shift
+fi
+NIAH_CHECKPOINT=${NIAH_CHECKPOINT:-/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k}
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --check)
+            CHECK=--check
+            shift
+            ;;
+        --checkpoint)
+            if [[ $# -lt 2 || -z $2 || $2 == --* ]]; then
+                echo "ERROR: --checkpoint requires a directory path." >&2
+                exit 1
+            fi
+            NIAH_CHECKPOINT=$2
+            # Relative CLI paths are relative to the caller, before entering the repo.
+            if [[ ${NIAH_CHECKPOINT} != /* ]]; then
+                NIAH_CHECKPOINT="${PWD}/${NIAH_CHECKPOINT}"
+            fi
+            shift 2
+            ;;
+        *) usage ;;
+    esac
+done
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 case "${TASK}:${MODE}" in
     niah_single_2:|niah_single_2:gi|niah_single_2:paired) TASK_NAME=numbers ;;
     niah_single_3:|niah_single_3:gi|niah_single_3:paired) TASK_NAME=uuid ;;
@@ -19,7 +48,6 @@ case "${TASK}:${MODE}" in
        exit 1 ;;
 esac
 
-NIAH_CHECKPOINT=${NIAH_CHECKPOINT:-/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k}
 set --
 RESULT="${NIAH_CHECKPOINT}/evaluate/first_merge_32k_${TASK_NAME}"
 if [[ ${MODE} == gi ]]; then
