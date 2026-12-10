@@ -17,6 +17,7 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, AK, AV, AKS, AVS, POS, VALID, OFF
                Q0, Q1, Q2, Q3, K0, K1, K2, K3, V0, V1, V2, V3,
                G: tl.constexpr, H: tl.constexpr, D: tl.constexpr, DR: tl.constexpr,
                ACAP: tl.constexpr, GROUP_POOL: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
+               COPY_LOGIT_BIAS: tl.constexpr,
                RCAP: tl.constexpr, CS0: tl.constexpr, CS1: tl.constexpr, SS0: tl.constexpr, SS1: tl.constexpr,
                CAUSAL: tl.constexpr, SPLIT: tl.constexpr, SLICE: tl.constexpr, BQ: tl.constexpr, BK: tl.constexpr):
     qi = tl.program_id(0) * BQ + tl.arange(0, BQ)
@@ -84,6 +85,8 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, AK, AV, AKS, AVS, POS, VALID, OFF
         if i < N:
             bias = tl.log(tl.maximum(mass, 1.)).to(q.dtype).to(tl.float32)
             logits += bias[None, :] * ((1. / SCALE).to(q.dtype).to(tl.float32) * SCALE)
+        if EXACT_POST_ROPE and COPY_LOGIT_BIAS != 0.0:
+            logits += tl.where(exact[None, :], COPY_LOGIT_BIAS, 0.0)
         live = (ladder | exact | recent | current)[None, :]
         if CAUSAL:
             live = live & (~current[None, :] | (t[None, :] <= (T-QT+qi)[:, None]))
@@ -122,6 +125,7 @@ def attention(cache, q, k, v, scale, causal):
         cache.recent_k, cache.recent_v, out, lse, n, a, r, t, qt, scale,
         *q.stride(), *k.stride(), *v.stride(), cache.n_groups, h, dim, cache.rope_n_elem,
         cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets), bool(cache.copy_pool_tokens),
+        cache.copy_pool_logit_bias,
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:

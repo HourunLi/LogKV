@@ -347,6 +347,52 @@ bash niah_diag.sh niah_multikey_1 span-mean
 `first_merge_32k_multikey_1_{span,span_paired,span_mean}.jsonl`。最后一行是配对汇总。`span-mean` 按 `prompt_hash`
 对齐已有 `span_paired` 结果，只生成均分策略的答案。[重放与汇总](unused/niah_surprisal.py)
 
+#### Multikey 副本权重、摘要校正与 CPU 回放
+
+原 32 条按 `prompt_hash` 复现，固定 K12、32K、逐层 prefill 和每层每 KV group 的 `P=1024 per_token`。
+α-sweep 在 prefill 和 decode 给有效副本加 `log(α)`。Re-center 固定 α=1，读取时从摘要的 K/V 和质量中扣除
+当前有效副本，两组使用相同的 Torch pack 后端。结果来自 `alpha_dev_v1` 和 `trace_full_dev_v2`。
+
+| 生成配对 | 答对数 | 救回 | 回退 | 净变化 |
+| --- | ---: | ---: | ---: | ---: |
+| 普通基线 → re-center | 24/32 → 21/32 | 2 | 5 | −3 |
+| α=1 → 0.5 | 23/32 → 22/32 | 3 | 4 | −1 |
+| α=1 → 0.25 | 23/32 → 17/32 | 2 | 8 | −6 |
+| α=0.5 → 0.25 | 22/32 → 17/32 | 1 | 6 | −5 |
+
+两套普通基线只有 #5 的回答和正确性不同。#6、#11、#31 在普通基线已分别有 111、110、83 个层组同时保住
+完整 key 和 value，三条在 re-center 下均回退。#6、#31 在三档 α 下都正确，#11 在 α=0.25 时回退。
+#9、#12 同时被 re-center 和 α=0.5 救回。
+
+CPU 回放复用普通 `per_token` 分支的候选 token 位置和 K/V 失真分数。A 复现原始排序并通过 **17,280 次 prefill flush、
+138,240 次层组校验**。B 加指数遗忘（τ=16,384 token），C 再用已读的相同 token 二元组刷新活跃副本。
+
+| 回放 | 完整 key | 完整 value | 两者同时完整 |
+| --- | ---: | ---: | ---: |
+| A | 3,571 | 4,430 | 3,051 |
+| B | 3,729 | 4,456 | 3,274 |
+| C | 3,585 | 4,415 | 3,144 |
+
+每列分母是 9,216 个层组。A→B 全体净增 26 个 value 层组、223 个联合留存层组，8 条基线错例上却分别净减
+26 和 40，只有 #29 两项净增。B→C 净减 144 个 key、41 个 value 和 130 个联合留存层组。
+本轮保留 `per_token` 和 α=1。Re-center 阶段拆分取消，A/B 真实生成暂缓。
+
+已有 `first_merge_32k_multikey_1_paired.jsonl` 放在 checkpoint 的 `evaluate/`。跨挂载复跑时，
+`checkpoint` 指向实际权重，`recorded_checkpoint` 填历史 JSONL 的原路径。重复运行使用新标签。
+
+```bash
+NIAH_OUTPUT_TAG=alpha_v1 bash niah_diag.sh niah_multikey_1 alpha-sweep \
+  --checkpoint "$checkpoint" --checkpoint-alias "$recorded_checkpoint"
+NIAH_OUTPUT_TAG=trace_v1 bash niah_diag.sh niah_multikey_1 re-center --save-pool-trace \
+  --checkpoint "$checkpoint" --checkpoint-alias "$recorded_checkpoint"
+python -m unused.niah_pool_replay "$checkpoint/evaluate/first_merge_32k_multikey_1_recenter_trace_v1.jsonl"
+```
+
+`pool-replay-smoke --save-pool-trace` 可用第一条验证采集与回放。`pool-replay` 在同一作业内跑 32 条配对和 CPU 回放。
+独立回放读取 JSONL 和同名 `.traces/`，每次重新校验 A，可用 `--tau` 和 `--reuse-ngram` 改策略。
+采集会增加基线 prefill 耗时。生成配对见 JSONL 最后一行，CPU 留存汇总打印到 stdout。
+[诊断入口](niah_diag.sh) · [配对汇总](unused/niah_surprisal.py) · [独立回放](unused/niah_pool_replay.py)
+
 复用 K12 CPT checkpoint，分别以 K12 和 K24 路由做 `P=1024 span` 对照。两组都用 32K 外层 prefill，跑 32K、64K、
 128K、256K、512K、1M 的全部已注册长文本任务。各组使用独立的输出目录和同步标签，按作业分配自动选卡。
 

@@ -46,9 +46,11 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
 
             raw, values = read_ladder(cache, gather)
             keys = cache._ladder_read_keys(raw, anchors)
+            weights = cache.level_w.flatten(2).gather(2, indices)
+            if cache._copy_recenter is not None:
+                weights, valid = cache._copy_recenter.read(cache, indices, keys, values, weights, valid)
             ka[:, :, :pooled, :k.size(-1)] = keys.masked_fill(~valid[..., None], 0)
             va[:, :, :pooled, :v.size(-1)] = values.masked_fill(~valid[..., None], 0)
-            weights = cache.level_w.flatten(2).gather(2, indices)
             ka[:, :, :pooled, k.size(-1)] = weights.clamp_min(1).log().masked_fill(~valid, -10000).to(k.dtype)
         if exact:
             keys, values, valid_exact = read_exact_attention(cache, exact)
@@ -56,7 +58,8 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
             va[:, :, pooled:pooled + exact].zero_()
             ka[:, :, pooled:pooled + exact, :k.size(-1)] = keys
             va[:, :, pooled:pooled + exact, :v.size(-1)] = values
-            ka[:, :, pooled:pooled + exact, k.size(-1)] = (~valid_exact).to(k.dtype) * -10000
+            copy_bias = cache.copy_pool_logit_bias if cache.copy_pool_tokens else 0.0
+            ka[:, :, pooled:pooled + exact, k.size(-1)] = torch.where(valid_exact, copy_bias, -10000.0)
     pooled += exact
     # Write each source directly into the final allocation. No prefix cat or pad.
     ka[:, :, pooled + recent_start:].zero_()

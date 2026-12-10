@@ -28,10 +28,10 @@ def _case(device, dtype, heads=4, dim=128):
     return q, k.requires_grad_(), v.requires_grad_(), w, m, valid
 
 
-def _math_sdpa(q, k, v, w, scale, lam, causal_tail, slot_M, slot_valid, check_valid):
+def _math_sdpa(q, k, v, w, scale, lam, causal_tail, slot_M, slot_valid, check_valid, logit_bias=None):
     # Exercise the production transform with math SDPA on CPU. CUDA tests below
     # exercise the actual automatic Flash dispatcher without this substitution.
-    qa, ka, va = kv._slot_sdpa_inputs(q, k, v, w, slot_M, slot_valid, scale, lam)
+    qa, ka, va = kv._slot_sdpa_inputs(q, k, v, w, slot_M, slot_valid, scale, lam, logit_bias)
     with sdpa_kernel(SDPBackend.MATH):
         out = F.scaled_dot_product_attention(
             qa, ka, va, scale=scale, enable_gqa=q.size(1) != k.size(1),

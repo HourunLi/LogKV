@@ -611,11 +611,11 @@ def _store_group32(C, S, row, d, value, D: tl.constexpr):
 
 
 @triton.jit
-def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, DISTORTION, COPIES,
+def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTERS, DISTORTION, COPIES, OWNER_LINKS,
                  K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
                  BD: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr, TRACE: tl.constexpr,
-                 CAPTURE: tl.constexpr, SCORE_FIELDS: tl.constexpr):
+                 CAPTURE: tl.constexpr, SCORE_FIELDS: tl.constexpr, RECENTER: tl.constexpr):
     program = tl.program_id(0)
     lane = tl.load(GROUP + program).to(tl.int64)
     BASE = lane * K * L * B
@@ -680,11 +680,16 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
             wz = tl.sum(tl.where(slot == dest, w, 0.0), 0)
             total = wa + wz
             alpha = tl.div_rn(wa, tl.maximum(total, 1.e-8))
+            if CAPTURE or RECENTER:
+                pa = tl.load(F[3] + a)
+                pz = tl.load(F[3] + z)
+            if RECENTER:
+                if (wa > 0.0) & (wz > 0.0):
+                    tl.store(OWNER_LINKS + 2 * step, tl.maximum(pa, pz))
+                    tl.store(OWNER_LINKS + 2 * step + 1, tl.minimum(pa, pz))
             if CAPTURE:
                 pick_a = (wa == 1.0) & (total > 1.0)
                 pick_z = (wz == 1.0) & (total > 1.0)
-                pa = tl.load(F[3] + a)
-                pz = tl.load(F[3] + z)
                 tl.store(COPIES[0] + 2 * step, pa, pick_a)
                 tl.store(COPIES[0] + 2 * step + 1, pz, pick_z)
                 tl.store(COPIES[1] + 2 * step, pz, pick_a & pick_z)
@@ -758,6 +763,8 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False, trace_gain=False):
         raise ValueError("recorded shared tier steps do not match the insertion layout")
     steps = torch.cat(parts) if replay else torch.empty((sum(sizes), 2), dtype=torch.int32, device=device)
     capture = cache._copy_candidates is not None and not replay
+    recenter = cache._copy_recenter
+    owner_links = (torch.full_like(steps, -1) if recenter is not None else steps)
     trace_distortion = trace_distortion or trace_gain
     distortion = steps
     score_fields = 3 if trace_gain else 2
@@ -784,13 +791,20 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False, trace_gain=False):
     with logkv_timed("route_shared_tier", enabled=not replay):
         _shared_tier[(len(unique),)](
             tuple(fields[i] for i in _FIELDS), payload, scales, dirty if dirty is not None else fields[2],
-            cache.tier_cluster, steps, group, offsets, order, clusters, distortion, copies,
+            cache.tier_cluster, steps, group, offsets, order, clusters, distortion, copies, owner_links,
             cache.K_max, cache.B, cache.L_alloc, cap,
             triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
             triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
-            trace_distortion, capture, score_fields,
+            trace_distortion, capture, score_fields, recenter is not None,
             num_warps=8, enable_fp_fusion=False,
         )
+    if recenter is not None:
+        start = 0
+        for lane_rows, lengths, _, _, _ in jobs:
+            end = start + sum(lengths)
+            child, root = owner_links[start:end].unbind(-1)
+            recenter.record_links(cache, lane_rows, lengths, child[:, None], root[:, None])
+            start = end
     if len(steps):
         cache._shared_tier_started = True
     diagnostics = logkv_cache_diagnostics(cache)

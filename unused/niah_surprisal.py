@@ -89,6 +89,7 @@ BUDGETS = (256, 1024, 2048)
 COPY_BUDGETS = (256, 1024)
 COPY_SEED = 0
 GAIN_BUDGET = 1024
+COPY_ALPHA_SWEEP = {"alpha_1": 1.0, "alpha_0.5": 0.5, "alpha_0.25": 0.25}
 SPAN_PAIRED_SAMPLE_SEED = 1
 SPAN_REFERENCE_COUNT = 32
 MERGE_SITES = ("beta", "shared_tier")
@@ -965,7 +966,11 @@ def span_probe(args):
 
 def generation_probe(args):
     return (getattr(args, "generate_copy_gain", False) or getattr(args, "qa2_dense", False)
-            or span_probe(args))
+            or original_multikey_probe(args) or span_probe(args))
+
+
+def original_multikey_probe(args):
+    return getattr(args, "multikey_alpha_sweep", False) or getattr(args, "multikey_recenter", False)
 
 
 @contextmanager
@@ -1020,6 +1025,11 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
     span_paired = getattr(args, "multikey_span_paired", False)
     span_mean = getattr(args, "multikey_span_mean", False)
     span_mode = span_probe(args)
+    alpha_sweep = getattr(args, "multikey_alpha_sweep", False)
+    recenter = getattr(args, "multikey_recenter", False)
+    pool_replay = getattr(args, "copy_pool_replay", None)
+    save_pool_trace = getattr(args, "save_pool_trace", False)
+    observe_pool = pool_replay or save_pool_trace
     span_policy = "span_mean" if span_mean else "span"
     if retention:
         from unused.niah_retention import record_retention
@@ -1037,6 +1047,23 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
     set_trace_cache_mode(lm, dense=args.qa2_dense, pool_tokens=0 if args.qa2_dense else GAIN_BUDGET)
     budget = dict(kind="budget", checkpoint=str(lm.checkpoint_dir),
                   prefill_chunk=lm._prefill_chunk(), **lm.cache_budget)
+    if alpha_sweep or recenter:
+        caches = [block.attn.kv_cache for block in lm.model.transformer.h]
+        if budget["prefill_chunk"] != 0 or any(
+            cache.K_max != 12 or not cache.real_int8 or cache.copy_pool_tokens != GAIN_BUDGET for cache in caches
+        ):
+            raise RuntimeError("paired copy diagnostic requires layer-wise prefill and K12 direct_int8 with P=1024")
+        budget.update(copy_alphas=[1.0] if recenter else list(COPY_ALPHA_SWEEP.values()), length=args.length,
+                      reference_jsonl=str(multikey_result_path(args, "paired")))
+        if recenter:
+            from unused.niah_recenter import recenter_probe
+
+            budget.update(pack_backend="torch", fused_decode=False, reuse_decode_prefix=False)
+        if observe_pool:
+            from unused.niah_pool_replay import pool_replay_probe, trace_directory
+
+            if any(cache.copy_pool_logit_bias != 0.0 for cache in caches):
+                raise RuntimeError("pool replay requires alpha=1")
     if span_mode:
         if budget["prefill_chunk"] != 0 or budget["copy_pool_tokens_per_group"] != GAIN_BUDGET:
             raise RuntimeError("span requires layer-wise prefill and the fixed 1024-slot quota")
@@ -1055,7 +1082,7 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
             request = SimpleNamespace(args=(prompt, generation), task_name=task, doc_id=sample["index"])
             row = dict(kind="sample", task=task, index=sample["index"], ordinal=ordinal, target=answers,
                        prompt_hash=hashlib.sha256(prompt.encode()).hexdigest())
-            if retention or span_mode:
+            if retention or span_mode or observe_pool:
                 _, ids, offsets = prompt_ids(sample, lm.tokenizer, hf_tokenizer)
                 row["evidence"] = multikey_evidence(prompt, ids, offsets, sample)
             if span_paired or span_mean:
@@ -1071,6 +1098,12 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
             policies = ("gi", "per_token") if ordinal % 2 else ("per_token", "gi")
             if args.qa2_dense:
                 policies = ("dense",)
+            elif alpha_sweep:
+                policies = tuple(COPY_ALPHA_SWEEP)
+            elif pool_replay == "smoke":
+                policies = ("per_token",)
+            elif recenter:
+                policies = ("recenter", "per_token") if ordinal % 2 else ("per_token", "recenter")
             elif span_paired:
                 policies = ("span", "per_token") if ordinal % 2 else ("per_token", "span")
             elif span_mean:
@@ -1083,6 +1116,23 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                     raise RuntimeError(f"Multikey sample {sample['index']} token count changed")
             for policy in policies:
                 with ExitStack() as stack:
+                    if alpha_sweep:
+                        bias = math.log(COPY_ALPHA_SWEEP[policy])
+                        for cache in caches:
+                            stack.enter_context(patch.object(cache, "copy_pool_logit_bias", bias))
+                    if recenter:
+                        recenter_stats = stack.enter_context(recenter_probe(
+                            lm.model, caches, sample["expected_prompt_tokens"], enabled=policy == "recenter"))
+                    if observe_pool and policy == "per_token":
+                        trace_path = None
+                        if save_pool_trace:
+                            trace_path = trace_directory(args.out) / f"{row['prompt_hash']}.npz"
+                            row["pool_trace"] = str(trace_path.relative_to(Path(args.out).parent))
+                        replay_report = stack.enter_context(pool_replay_probe(
+                            lm.model, ids, row["evidence"], row["prompt_hash"],
+                            trace_path=trace_path, run_replay=bool(pool_replay)))
+                        if pool_replay:
+                            row["pool_replay"] = replay_report
                     if policy == "gi":
                         stack.enter_context(use_gain_priorities(lm))
                     if retention:
@@ -1099,9 +1149,16 @@ def generate_probe_samples(lm, args, samples, hf_tokenizer=None):
                 metrics = lm.gen_metrics.pop()
                 if metrics["truncated_prompt_tokens"]:
                     raise RuntimeError(f"{task} sample {sample['index']} was truncated")
+                if (alpha_sweep or recenter) and metrics["prompt_len"] != sample["expected_prompt_tokens"]:
+                    raise RuntimeError(f"{task} sample {sample['index']} token count changed")
                 row[policy] = dict(output=output, correct=not missing_answers(task, answers, output),
                                    prefill_time_s=metrics["prefill_time_s"],
                                    generated_tokens=metrics["generated_tokens"])
+                if recenter:
+                    row[policy]["decode_time_s"] = metrics["decode_time_s"]
+                    row[policy]["peak_memory_allocated_bytes"] = metrics.get("peak_memory_allocated_bytes")
+                    if policy == "recenter":
+                        row[policy]["cache_events"] = dict(recenter_stats)
                 if retention:
                     row[policy].update(retention=cells, previous_output=previous[policy]["output"],
                                        matches_previous=output == previous[policy]["output"])
@@ -1167,6 +1224,42 @@ def write_generation_probe(args, reports):
         summary = dict(samples=len(rows), dense_correct=sum(row["dense"]["correct"] for row in rows),
                        cases=[{key: row[key] for key in ("index", "target", "prompt_tokens", "max_gen_toks", "dense",
                                                         "prompt_tail", "evidence")} for row in rows])
+    elif getattr(args, "multikey_alpha_sweep", False):
+        if len(rows) != args.samples or len({row["prompt_hash"] for row in rows}) != args.samples:
+            raise RuntimeError("alpha sweep did not return one result per Multikey prompt")
+        summary = dict(
+            samples=len(rows), pool_tokens_per_group=GAIN_BUDGET, reference_jsonl=budget["reference_jsonl"],
+            correct_by_alpha={f"{alpha:g}": sum(row[name]["correct"] for row in rows)
+                              for name, alpha in COPY_ALPHA_SWEEP.items()},
+            paired=[dict(baseline_alpha=COPY_ALPHA_SWEEP[baseline], alpha=COPY_ALPHA_SWEEP[policy],
+                         **paired_generation_changes(rows, baseline, policy))
+                    for baseline, policy in (("alpha_1", "alpha_0.5"), ("alpha_1", "alpha_0.25"),
+                                             ("alpha_0.5", "alpha_0.25"))],
+        )
+    elif getattr(args, "multikey_recenter", False):
+        from collections import Counter
+
+        pool_replay = getattr(args, "copy_pool_replay", None)
+        expected = 1 if pool_replay == "smoke" else args.samples
+        if len(rows) != expected or len({row["prompt_hash"] for row in rows}) != expected:
+            raise RuntimeError("re-center did not return one result per Multikey prompt")
+        summary = dict(samples=len(rows), pool_tokens_per_group=GAIN_BUDGET, alpha=1,
+                       reference_jsonl=budget["reference_jsonl"])
+        if pool_replay:
+            from unused.niah_pool_replay import summarize as summarize_pool_replay
+
+            summary["pool_replay"] = summarize_pool_replay(rows)
+        if pool_replay == "smoke":
+            summary["prompt_hash"] = rows[0]["prompt_hash"]
+        else:
+            events = Counter()
+            for row in rows:
+                events.update(row["recenter"]["cache_events"])
+            summary["cache_events"] = {name: events[name] for name in (
+                "prefill_reads", "prefill_corrected_rows", "decode_reads", "decode_corrected_rows",
+                "migrated_copies", "evicted_copies")}
+            summary["correct"] = {name: sum(row[name]["correct"] for row in rows) for name in ("per_token", "recenter")}
+            summary.update(paired_generation_changes(rows, "per_token", "recenter"))
     else:
         policy = "span_mean" if span_mean else "span" if span_mode else "gi"
         per_token = sum(row["per_token"]["correct"] for row in rows)
@@ -1383,6 +1476,28 @@ def replay_multikey_span_pairs(hf_tokenizer, args):
     return sorted(selected, key=lambda item: item[0])
 
 
+def replay_original_multikey(samples, args):
+    reference = read_multikey_results(args, "paired", "sample", layer_wise=True)
+    if len(reference) != args.samples:
+        raise ValueError(f"expected {args.samples} original Multikey prompts, found {len(reference)}")
+    remaining = set(reference)
+    selected = []
+    for sample in samples:
+        fingerprint = hashlib.sha256(sample_prompt(sample).encode()).hexdigest()
+        if fingerprint not in remaining:
+            continue
+        previous = reference[fingerprint]
+        if sample["outputs"] != previous["target"]:
+            raise ValueError(f"gold answer changed for Multikey prompt {fingerprint}")
+        selected.append((previous["ordinal"], dict(sample, index=previous["index"],
+                                                   expected_prompt_tokens=previous["prompt_tokens"])))
+        remaining.remove(fingerprint)
+    if remaining:
+        raise ValueError(f"could not reproduce {len(remaining)} original Multikey prompts by hash "
+                         f"(first unmatched: {min(remaining)})")
+    return sorted(selected, key=lambda item: item[0])
+
+
 def trace_sample_sets(hf_tokenizer, args):
     if args.tasks == "babilong_qa2_32k" and (getattr(args, "oracle_evidence", False) or getattr(args, "qa2_dense", False)):
         from unused.niah_evidence import qa2_samples
@@ -1403,6 +1518,12 @@ def trace_sample_sets(hf_tokenizer, args):
             random.seed(SPAN_PAIRED_SAMPLE_SEED)
             return {args.tasks: independent_multikey_samples(hf_tokenizer, args)}
         random.seed(COPY_SEED)
+        if original_multikey_probe(args):
+            samples = niah_samples(args.tasks, hf_tokenizer, args.length, args.samples)
+            original = replay_original_multikey(samples, args)
+            if getattr(args, "copy_pool_replay", None) == "smoke":
+                original = original[:1]
+            return {args.tasks: original}
         if getattr(args, "multikey_retention", False) or getattr(args, "multikey_span", False):
             samples = niah_samples(args.tasks, hf_tokenizer, args.length, args.samples)
             return {args.tasks: select_multikey_replays(samples, args)}
@@ -1439,7 +1560,8 @@ def first_merge_worker(device, args, cfg, hf_dir, samples, conn):
         torch.cuda.set_device(device)
         lm = tr.build_lm(cfg, args.checkpoint, f"cuda:{device}")
         if generation_probe(args):
-            needs_offsets = getattr(args, "multikey_retention", False) or span_probe(args)
+            needs_offsets = (getattr(args, "multikey_retention", False) or span_probe(args)
+                             or args.copy_pool_replay or args.save_pool_trace)
             tokenizer = AutoTokenizer.from_pretrained(hf_dir) if needs_offsets else None
             conn.send(generate_probe_samples(lm, args, samples, tokenizer))
             return
@@ -1624,6 +1746,10 @@ def check_trace_startup(args, devices):
             if output.exists() or output.is_symlink():
                 raise ValueError(f"output already exists: {output}; set NIAH_OUTPUT_TAG for a new run")
             output.parent.mkdir(parents=True, exist_ok=True)
+            if getattr(args, "save_pool_trace", False):
+                from unused.niah_pool_replay import trace_directory
+
+                trace_directory(output).mkdir()
     except (ValueError, OSError) as exc:
         error = f"node rank {rank}: {exc}"
     if dist.is_initialized():
@@ -1668,6 +1794,14 @@ def main():
                       help="pair per_token and span at P=1024 on 64 new Multikey prompts")
     mode.add_argument("--multikey-span-mean", action="store_true",
                       help="run mean-priority spans against the saved 64 Multikey span pairs")
+    mode.add_argument("--multikey-alpha-sweep", action="store_true",
+                      help="compare copy weights 1, 0.5 and 0.25 on the original 32 Multikey prompts")
+    mode.add_argument("--multikey-recenter", action="store_true",
+                      help="compare re-center and per_token at alpha=1 on the original 32 Multikey prompts")
+    p.add_argument("--copy-pool-replay", choices=("smoke", "full"),
+                   help="observe the re-center baseline and replay first prompt or all 32 on CPU")
+    p.add_argument("--save-pool-trace", action="store_true",
+                   help="save native per_token prefill candidates beside the output JSONL for CPU replay")
     mode.add_argument("--qa2-dense", action="store_true", help="record unfiltered Dense generations on QA2")
     p.add_argument("--qa2-answer-cue", action="store_true", help="append an Answer: cue to each QA2 Dense prompt")
     p.add_argument("--multikey-retention", action="store_true", help="replay the eight Multikey cases and trace their copies")
@@ -1706,6 +1840,13 @@ def main():
         if (not args.trace_first_merge or args.tasks != "niah_multikey_1" or args.length != 32768
                 or args.samples != count or args.copy_seed != COPY_SEED):
             p.error(f"{mode_name} requires --trace-first-merge on niah_multikey_1 at 32K with {count} samples and copy seed 0")
+    if original_multikey_probe(args) and (
+        not args.trace_first_merge or args.tasks != "niah_multikey_1" or args.length != 32768
+        or args.samples != SPAN_REFERENCE_COUNT or args.copy_seed != COPY_SEED or args.max_new != 128
+    ):
+        p.error("alpha-sweep and re-center require the original 32 Multikey prompts at 32K, copy seed 0 and max-new 128")
+    if (args.copy_pool_replay or args.save_pool_trace) and not args.multikey_recenter:
+        p.error("--copy-pool-replay and --save-pool-trace require --multikey-recenter")
     if args.check_only and (not args.trace_first_merge or args.devices is not None):
         p.error("--check-only requires --trace-first-merge and a single process without --devices")
     devices = None
@@ -1761,9 +1902,16 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
         from unused import niah_evidence  # noqa: F401
     if span_probe(args):
         from unused import niah_span  # noqa: F401
+    if getattr(args, "multikey_recenter", False):
+        from unused import niah_recenter  # noqa: F401
+    observe_pool = args.copy_pool_replay or args.save_pool_trace
+    if observe_pool:
+        from unused.niah_pool_replay import trace_directory
     output = Path(args.out)
     if output.exists() or output.is_symlink():
         raise SystemExit(f"output already exists: {output}; set NIAH_OUTPUT_TAG for a new run")
+    if args.save_pool_trace and (trace_directory(output).exists() or trace_directory(output).is_symlink()):
+        raise SystemExit(f"trace directory already exists: {trace_directory(output)}; set NIAH_OUTPUT_TAG for a new run")
     tokenizer = Tokenizer(Path(hf_dir))
     capacity = (cfg.get("config_overrides") or {}).get("block_size")
     for task, rows in trace_sample_sets(hf_tokenizer, args).items():
@@ -1777,9 +1925,9 @@ def check_trace_inputs(args, cfg, hf_dir, hf_tokenizer):
                 raise SystemExit(f"{task} sample {sample['index']} would truncate at {capacity} tokens")
             if qa2:
                 labeled += len(sample["evidence"]) == 2
-            elif getattr(args, "multikey_retention", False) or span_probe(args):
+            elif getattr(args, "multikey_retention", False) or span_probe(args) or observe_pool:
                 multikey_evidence(prompt, ids, offsets, sample)
-            else:
+            elif not original_multikey_probe(args):
                 locate(prompt, offsets, sample["outputs"], asked_only=True)
         if not lengths or (qa2 and not labeled and not args.qa2_dense):
             raise SystemExit(f"{task}: no usable diagnostic samples")

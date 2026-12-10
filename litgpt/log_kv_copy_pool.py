@@ -8,13 +8,19 @@ import torch
 COPY_POLICIES = ("per_token", "one_per_pair", "random", "span")
 
 
-def beta_copy_scores(block, parents, layout, cuts):
+def beta_parent_rows(block, layout, cuts):
     from litgpt.beta_log_kv import _group_inputs
 
     indices, _, weights = _group_inputs(block, layout)
     offsets = torch.arange(4, device=layout.device)
     left = (offsets < cuts[:, None]) | (layout[:, 1:2] == 2)
     parent = layout[:, 2:3] + (~left).long()
+    return indices, weights, left, parent
+
+
+def beta_copy_scores(block, parents, layout, cuts):
+    indices, weights, left, parent = beta_parent_rows(block, layout, cuts)
+    offsets = torch.arange(4, device=layout.device)
     pair_members = (weights == 1) & (parents[2][parent] == 2)
     pair_bounds = []
     for side in (left, ~left):
@@ -55,6 +61,11 @@ def collect_beta(cache, block, parents, layout, cuts, lanes, lengths):
     indices, pos, partner, scores = beta_copy_scores(block, parents, layout, cuts)
     group_counts = [(int(n) + 3) // 4 for n in lengths]
     scores = scores.sum(-1)
+    if cache._copy_recenter is not None:
+        indices, weights, _, parent = beta_parent_rows(block, layout, cuts)
+        child = block[8][indices].masked_fill(weights <= 0, -1)
+        root = parents[8][parent]
+        cache._copy_recenter.record_links(cache, lanes, group_counts, child, root)
     begin = 0
     for (batch, group, _), n in zip(lanes, group_counts):
         section = slice(begin, begin + n)
@@ -67,6 +78,11 @@ def collect_beta(cache, block, parents, layout, cuts, lanes, lengths):
 
 def collect_tier_pair(cache, batch, group, pair):
     weights = pair[2]
+    if cache._copy_recenter is not None:
+        lo = pair[8]
+        child = lo.masked_fill(weights <= 0, -1)
+        root = torch.where((weights > 0).all(), lo.amin(), lo[weights.argmax(dim=0, keepdim=True)]).expand_as(lo)
+        cache._copy_recenter.record_links(cache, [(batch, group, 0)], [1], child[None], root[None])
     positions = pair[8].long().masked_fill((weights != 1) | (weights.sum() <= 1), -1)
     partners = positions.flip(0).masked_fill(weights.sum() != 2, -1)
     cache._copy_candidates.setdefault((batch, group), []).append(

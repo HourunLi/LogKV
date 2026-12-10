@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import random
 from datetime import timedelta
 from types import SimpleNamespace
@@ -349,6 +350,126 @@ def test_span_summary_counts_paired_changes_and_oracle_cases(tmp_path):
     assert [case["index"] for case in summary["oracle_rescued_gi_wrong"]] == list(range(5))
     assert summary["oracle_cases_span_correct"] == 2
     assert summary["span_prefill"]["multi_member_resident_slots"] == 64
+
+
+@pytest.mark.parametrize("name", ["alpha-sweep", "re-center", "smoke", "full", "trace"])
+def test_original_multikey_probes_replay_prompts_and_pair_answers(tmp_path, monkeypatch, name):
+    from contextlib import contextmanager
+
+    from unused import niah_pool_replay, niah_recenter
+
+    recenter = name != "alpha-sweep"
+    pool_replay = name if name in ("smoke", "full") else None
+    task = "niah_multikey_1"
+    args = SimpleNamespace(multikey_alpha_sweep=not recenter, multikey_recenter=recenter,
+                           copy_pool_replay=pool_replay, save_pool_trace=name == "trace",
+                           qa2_dense=False, samples=32, tasks=task,
+                           length=32768, max_new=128, copy_seed=0, checkpoint=tmp_path,
+                           out=tmp_path / "first_merge_32k_multikey_1_alpha_sweep.jsonl")
+    prompts = [dict(index=i, input=f"prompt {i}", outputs=["42"]) for i in range(args.samples)]
+    original = diag.multikey_result_path(args, "paired")
+    records = [dict(kind="budget", checkpoint=str(tmp_path), copy_pool_seed=0)]
+    records.extend(dict(kind="sample", index=i, ordinal=i, target=["42"], prompt_tokens=5,
+                        prompt_hash=hashlib.sha256(s["input"].encode()).hexdigest())
+                   for i, s in enumerate(prompts))
+    records.append(dict(kind="summary", prefill_chunk=0, pool_tokens_per_group=1024))
+    original.write_text("\n".join(map(json.dumps, records)))
+    monkeypatch.setattr(diag, "niah_samples", lambda *_: list(reversed(prompts)))
+    selected = diag.trace_sample_sets(None, args)
+    count = 1 if name == "smoke" else 32
+    assert [ordinal for ordinal, _ in selected[task]] == list(range(count))
+    assert [sample["input"] for _, sample in selected[task]] == [s["input"] for s in prompts[:count]]
+
+    cache = SimpleNamespace(K_max=12, real_int8=True, copy_pool_tokens=1024, copy_pool_logit_bias=0.0)
+    model = SimpleNamespace(transformer=SimpleNamespace(h=[SimpleNamespace(attn=SimpleNamespace(kv_cache=cache))]))
+    lm = SimpleNamespace(model=model, tokenizer=None, log_kv_shared_tier=True, swa_window_size=None, checkpoint_dir=tmp_path,
+                         _prefill_chunk=lambda: 0, cache_budget=dict(persistent_cache_bytes=123), gen_metrics=[])
+
+    def set_cache_mode(lm, *, dense, pool_tokens):
+        assert not dense and pool_tokens == 1024
+        assert lm.log_kv_copy_pool_policy == "per_token" and lm.log_kv_copy_pool_seed == 0
+
+    calls = []
+    correct = ({False: {1, 2}, True: {0, 2, 3}} if recenter else {1.0: {1, 2}, 0.5: {0, 2, 3}, 0.25: {0, 1}})
+    active = None
+
+    @contextmanager
+    def track(model_arg, caches, prompt_length, *, enabled):
+        nonlocal active
+        assert model_arg is model and caches == [cache] and prompt_length == 5
+        active = enabled
+        yield dict(prefill_reads=2, decode_reads=3) if enabled else {}
+        active = None
+
+    observed = []
+    evidence = {"key": {"positions": [0]}, "value": {"positions": [1]}}
+
+    @contextmanager
+    def track_pool(model_arg, ids, evidence_arg, fingerprint, *, trace_path, run_replay):
+        assert model_arg is model and active is False and len(ids) == 5 and evidence_arg == evidence
+        observed.append(fingerprint)
+        if name == "trace":
+            assert trace_path.name == f"{fingerprint}.npz" and not run_replay
+            yield {}
+            return
+        assert trace_path is None and run_replay
+        cells = [dict(layer=0, group=0, key=dict(recent=[], singleton=[], pool=[0]),
+                      value=dict(recent=[], singleton=[], pool=[]))]
+        positions = {(0, 0, policy): kept for policy, kept in (("A", {0}), ("B", {1}), ("C", {0, 1}))}
+        yield dict(stats={"flushes": 1, "checked_layer_groups": 1}, **niah_pool_replay.retention(cells, evidence, positions))
+
+    def generate_until(requests):
+        request, = requests
+        alpha = math.exp(cache.copy_pool_logit_bias)
+        policy = active if recenter else alpha
+        calls.append((request.doc_id, policy))
+        if recenter:
+            assert alpha == 1 and policy in (False, True)
+        assert request.args[1] == dict(max_gen_toks=128, do_sample=False)
+        lm.gen_metrics.append(dict(truncated_prompt_tokens=0, prompt_len=5, prefill_time_s=1., generated_tokens=1,
+                                   decode_time_s=0.))
+        return ["42" if request.doc_id in correct[policy] else "wrong"]
+
+    monkeypatch.setattr(diag, "set_trace_cache_mode", set_cache_mode)
+    monkeypatch.setattr(niah_recenter, "recenter_probe", track)
+    monkeypatch.setattr(diag, "prompt_ids", lambda sample, *_: (sample["input"], range(5), None))
+    monkeypatch.setattr(diag, "multikey_evidence", lambda *args: evidence)
+    monkeypatch.setattr(niah_pool_replay, "pool_replay_probe", track_pool)
+    lm.generate_until = generate_until
+    diag.write_generation_probe(args, [diag.generate_probe_samples(lm, args, selected)])
+    assert calls == ([(0, False)] if name == "smoke" else
+                     [(i, policy) for i in range(32)
+                      for policy in (tuple(reversed(correct)) if recenter and i % 2 else correct)])
+    assert cache.copy_pool_logit_bias == 0.0
+    budget, *rows, summary = map(json.loads, args.out.read_text().splitlines())
+    assert budget["copy_alphas"] == ([1.] if recenter else list(correct))
+    assert budget["reference_jsonl"] == str(original)
+    hashes = [r["prompt_hash"] for r in records[1:count + 1]]
+    assert [row["prompt_hash"] for row in rows] == hashes
+    assert observed == (hashes if pool_replay or name == "trace" else [])
+    if name == "trace":
+        assert "pool_replay" not in summary
+        assert all((args.out.parent / row["pool_trace"]).name == f"{row['prompt_hash']}.npz" for row in rows)
+    if pool_replay:
+        summary_replay = summary["pool_replay"]
+        assert summary_replay["checked_layer_groups"] == count
+        assert summary_replay["exact"]["C"] == {"key": count, "value": count, "key_and_value": count}
+        assert summary_replay["paired"]["A->B"]["key"] == dict(gained=0, lost=count, net=-count)
+        assert summary_replay["paired"]["A->B"]["value"] == dict(gained=count, lost=0, net=count)
+        assert [row["prompt_hash"] for row in summary_replay["changed_prompts"]] == hashes
+    if name == "smoke":
+        assert summary["prompt_hash"] == hashes[0] and "recenter" not in rows[0]
+    elif recenter:
+        assert summary["correct"] == {"per_token": 2, "recenter": 3}
+        assert (summary["rescued_indices"], summary["lost_indices"], summary["net"]) == ([0, 3], [1], 1)
+        assert summary["cache_events"]["prefill_reads"] == 64 and summary["cache_events"]["decode_reads"] == 96
+    else:
+        assert summary["correct_by_alpha"] == {"1": 2, "0.5": 3, "0.25": 2}
+        assert [(p["rescued"], p["lost"], p["net"]) for p in summary["paired"]] == [(2, 1, 1), (1, 1, 0), (1, 2, -1)]
+
+    prompts[0]["input"] = "changed prompt"
+    with pytest.raises(ValueError, match="could not reproduce 1 original Multikey prompts by hash"):
+        diag.trace_sample_sets(None, args)
 
 
 def test_independent_multikey_samples_exclude_original_and_duplicate_hashes(tmp_path, monkeypatch):

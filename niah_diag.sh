@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|span-paired|span-mean|dense|dense-answer] [--checkpoint DIR] [--checkpoint-alias DIR] [--check]." >&2
+    echo "Usage: bash niah_diag.sh TASK [gi|oracle|paired|retention|span|span-paired|span-mean|alpha-sweep|re-center|pool-replay-smoke|pool-replay|dense|dense-answer] [--checkpoint DIR] [--checkpoint-alias DIR] [--save-pool-trace] [--check]." >&2
     exit 1
 }
 
@@ -12,6 +12,7 @@ shift
 MODE=
 CHECK=
 CHECKPOINT_ALIAS=
+SAVE_POOL_TRACE=
 if [[ $# -gt 0 && $1 != --* ]]; then
     MODE=$1
     shift
@@ -21,6 +22,10 @@ while [[ $# -gt 0 ]]; do
     case $1 in
         --check)
             CHECK=--check
+            shift
+            ;;
+        --save-pool-trace)
+            SAVE_POOL_TRACE=--save-pool-trace
             shift
             ;;
         --checkpoint|--checkpoint-alias)
@@ -47,9 +52,10 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 case "${TASK}:${MODE}" in
     niah_single_2:|niah_single_2:gi|niah_single_2:paired) TASK_NAME=numbers ;;
     niah_single_3:|niah_single_3:gi|niah_single_3:paired) TASK_NAME=uuid ;;
-    niah_multikey_1:oracle|niah_multikey_1:paired|niah_multikey_1:retention|niah_multikey_1:span|niah_multikey_1:span-paired|niah_multikey_1:span-mean) TASK_NAME=multikey_1 ;;
+    niah_multikey_1:oracle|niah_multikey_1:paired|niah_multikey_1:retention|niah_multikey_1:span|niah_multikey_1:span-paired|niah_multikey_1:span-mean|niah_multikey_1:alpha-sweep|niah_multikey_1:re-center) TASK_NAME=multikey_1 ;;
+    niah_multikey_1:pool-replay-smoke|niah_multikey_1:pool-replay) TASK_NAME=multikey_1 ;;
     babilong_qa2_32k:oracle|babilong_qa2_32k:dense|babilong_qa2_32k:dense-answer) TASK_NAME=babilong_qa2 ;;
-    *) echo "Use gi for numbers or UUID, paired for numbers, UUID or multikey, oracle for multikey or QA2, retention or a span mode for multikey, and dense or dense-answer for QA2." >&2
+    *) echo "Use gi for numbers or UUID, paired for numbers, UUID or multikey, oracle for multikey or QA2, retention, a span mode, alpha-sweep, re-center or pool replay for multikey, and dense or dense-answer for QA2." >&2
        exit 1 ;;
 esac
 
@@ -79,6 +85,18 @@ elif [[ ${MODE} == span-paired ]]; then
 elif [[ ${MODE} == span-mean ]]; then
     set -- --multikey-span-mean --samples 64
     RESULT="${RESULT}_span_mean"
+elif [[ ${MODE} == alpha-sweep ]]; then
+    set -- --multikey-alpha-sweep --samples 32
+    RESULT="${RESULT}_alpha_sweep"
+elif [[ ${MODE} == re-center ]]; then
+    set -- --multikey-recenter --samples 32
+    RESULT="${RESULT}_recenter"
+elif [[ ${MODE} == pool-replay-smoke ]]; then
+    set -- --multikey-recenter --samples 32 --copy-pool-replay smoke
+    RESULT="${RESULT}_pool_replay_smoke"
+elif [[ ${MODE} == pool-replay ]]; then
+    set -- --multikey-recenter --samples 32 --copy-pool-replay full
+    RESULT="${RESULT}_pool_replay"
 elif [[ ${MODE} == dense ]]; then
     set -- --qa2-dense --samples "${NIAH_SAMPLES:-8}"
     RESULT="${RESULT}_dense"
@@ -100,6 +118,9 @@ NIAH_ARGS=(
 )
 if [[ -n ${CHECKPOINT_ALIAS} ]]; then
     NIAH_ARGS+=(--checkpoint-alias "${CHECKPOINT_ALIAS}")
+fi
+if [[ -n ${SAVE_POOL_TRACE} ]]; then
+    NIAH_ARGS+=("${SAVE_POOL_TRACE}")
 fi
 if [[ ${CHECK} == --check ]]; then
     unset NIAH_EXPECTED_NODES NIAH_EXPECTED_NODE_RANK
