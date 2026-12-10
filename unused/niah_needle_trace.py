@@ -12,6 +12,8 @@ YAML. For each sample it reports:
   own score and under diagnostic scores that do not change the run:
     variance     Alpha's within-span K/V variance ratio, mean over KV groups
     novelty_tok  per-token distance to the nearest live centroid, top quarter of the span's tokens
+    predict_key  per-token energy-normalised error of the key vs an EMA of the keys before it in
+                 stream order, top quarter of the span: the local, layer-wise analogue of surprisal
     instruction  per-token max cosine to the instruction prefix keys, top quarter of the span
     rarity       running in-document unigram surprisal of the token ids, top quarter of the span
     cue          Gamma's cue value alone (64 opening tokens), whether or not the config enables cues
@@ -48,8 +50,9 @@ from litgpt.log_kv_cache import LogStructuredKVCache  # noqa: E402
 
 NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids) for (\S+) is: (\S+)\.")
 INSTRUCTION_END = "\n"  # The RULER instruction is the first line of the prompt.
-SCORES = ("cache", "variance", "novelty_tok", "instruction", "rarity", "cue", "cue_guard", "query_cue", "literal")
+SCORES = ("cache", "variance", "novelty_tok", "predict_key", "instruction", "rarity", "cue", "cue_guard", "query_cue", "literal")
 CUE_TOKENS = 64  # The diagnostic cue score's opening region (the cache uses its own setting).
+KEY_EMA_DECAY = 0.9  # predict_key: EMA weight on earlier keys (lambda^gap); most weight on the nearest.
 _ACTIVE: list = [None]  # The tracer the class-level patches report to.
 
 
@@ -64,6 +67,32 @@ def _top_quarter(values, lengths):
 
 def _top_groups(per_group):
     return per_group.topk(min(2, per_group.size(0)), dim=0).values.mean(0)
+
+
+def _predict_key_error(x, positions):
+    """Causal key self-information: energy-normalised squared error of each key against an EMA of
+    the keys before it in stream order. High where a key is unpredictable from its left context --
+    the local, layer-wise analogue of surprisal. x [G, n_tok, D]; positions [n_tok]; out [G, n_tok].
+
+    Context is this flush's candidate keys at earlier positions, which is exactly the set the span
+    rank competes against. A persistent per-(layer, group) EMA carried across flushes would widen
+    the context but needs extra ordered state; this within-flush form is the cheapest first look.
+    """
+    n = x.size(1)
+    if n < 2:
+        return x.new_zeros(x.size(0), n)
+    order = np.argsort(positions, kind="stable")
+    inv = np.empty_like(order)
+    inv[order] = np.arange(n)
+    xs = x[:, torch.as_tensor(order, device=x.device)]  # [G, n, D] in stream order
+    i = torch.arange(n, device=x.device)
+    gap = (i[:, None] - i[None, :] - 1).clamp_min(0).float()
+    w = torch.where(i[:, None] > i[None, :], KEY_EMA_DECAY ** gap, torch.zeros((), device=x.device))
+    w = w / w.sum(-1, keepdim=True).clamp_min(1e-12)  # convex combo of earlier keys; row 0 is zero
+    pred = torch.einsum("ij,gjd->gid", w, xs)
+    err = (xs - pred).square().mean(-1) / xs.square().mean(-1).clamp_min(1e-12)  # [G, n]
+    err[:, 0] = 0.0  # first archived token has no left context
+    return err[:, torch.as_tensor(inv, device=x.device)]  # back to candidate order
 
 
 class Tracer:
@@ -181,6 +210,7 @@ class Tracer:
         if layer in self.instruction_keys:
             sim = torch.nn.functional.normalize(x, dim=-1) @ self.instruction_keys[layer].transpose(1, 2)
             scores["instruction"] = _top_groups(_top_quarter(sim.amax(-1), lengths))
+        scores["predict_key"] = _top_groups(_top_quarter(_predict_key_error(x, positions), lengths))
         # As in the cache: evidence as of the end of the block being archived.
         stop = int(positions.max()) + 1
         cue = al.add_cue_values(cut, [0.0] * sum(len(r) for r in cut.length_rows), self.cues, [stop])
