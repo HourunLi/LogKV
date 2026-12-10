@@ -29,6 +29,8 @@ all candidate spans. Both runs use the same Alpha budget and start with an empty
 Use --replay-ab AB.jsonl to trace answer tokens during predict_key prefill in every layer
 where only cache kept the entire answer, regardless of answer correctness. Older A/B files
 can be paired with --prompts INPUT.jsonl (original RULER rows or rows with a rendered `prompt`).
+Add --first-admission-timeline TIMELINE.jsonl to replay only layers with first-admission losses
+and compare both scores on the exact candidates at each recorded rejection.
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
@@ -110,6 +112,47 @@ def _predict_key_span_scores(keys, positions, lengths):
     return _top_groups(_top_quarter(_predict_key_error(keys, positions), lengths))
 
 
+def compare_admission(cut, predict_scores, cache_scores, budget, sink_tokens, answer_positions):
+    lengths = cut.length_rows[0].tolist()
+    positions = cut.positions[0][cut.token_rows[0]]
+    spans = [p.tolist() for p in np.split(positions, np.cumsum(lengths)[:-1])]
+    answers = [answer_positions.intersection(span) for span in spans]
+    targets = {i: dict(span=i, positions=spans[i], answer_positions=sorted(tokens))
+               for i, tokens in enumerate(answers) if tokens}
+    if set().union(*answers) != answer_positions:
+        raise RuntimeError("recorded answer positions were not all candidates at the replayed flush")
+
+    selections = {}
+    for policy, scores in (("predict_key", predict_scores), ("cache", cache_scores)):
+        trace = []
+        selection = al.choose_spans(cut, scores, budget, sink_tokens, diagnostics=trace)
+        selections[policy] = selection
+        densities, attempts = trace[0]["densities"], trace[0]["attempts"]
+        ranked = sorted(range(len(spans)), key=lambda i: (-densities[i], i))
+        ranks = {i: rank for rank, i in enumerate(ranked, start=1)}
+        attempt_ranks = {i: rank for rank, i in enumerate(attempts, start=1)}
+        selected = set(selection.positions[0])
+        for i, target in targets.items():
+            kept = answers[i] <= selected
+            total_score = densities[i] * lengths[i]
+            detail = dict(rank=ranks[i], attempt_rank=attempt_ranks.get(i), density=densities[i],
+                          total_score=total_score, kept=kept)
+            attempt = attempts.get(i)
+            if attempt is not None:
+                victims = [dict(span=j, positions=spans[j], incumbent=bool(cut.old_rows[0][j]),
+                                cost=densities[j] * lengths[j]) for j in attempt["victims"]]
+                detail.update(room_tokens=attempt["room"], available_tokens=attempt["available"], victims=victims,
+                              eviction_cost=attempt["cost"], score_margin=total_score - attempt["cost"],
+                              accepted=attempt["accepted"])
+                if not attempt["accepted"]:
+                    detail["rejection"] = "capacity" if attempt["available"] < lengths[i] else "score_threshold"
+                if attempt["accepted"] and not kept:
+                    detail["displaced_by_span"] = next(j for j, swap in attempts.items()
+                                                       if swap["accepted"] and i in swap["victims"])
+            target[policy] = detail
+    return selections["predict_key"], list(targets.values())
+
+
 class Tracer:
     """Wraps Alpha selection; records needle ranks and optionally forces the needle in."""
 
@@ -121,6 +164,8 @@ class Tracer:
         self.selection_flushes = 0
         self.answer_trace = {}
         self.answer_positions = set()
+        self.admission_targets = {}
+        self.admission_decisions = {}
         self.layer_of: dict[int, int] = {}
         self.current = None
         self.reset_sample(set(), 0, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
@@ -199,6 +244,7 @@ class Tracer:
         if cut is None:
             return al._empty_selection(len(ends))
         chosen = None
+        targets = None
         if self.admission_score == "predict_key":
             # Each cache serves one request. The same scorer runs even when the flush has no needle.
             tokens = cut.token_rows[0]
@@ -208,12 +254,25 @@ class Tracer:
             if cues is not None:
                 chosen = al.add_cue_values(cut, chosen, *cues)
             if self.admission_ab:
-                return al.choose_spans(cut, chosen, budget, sink_tokens)
+                layer = self.layer_of.get(id(self.current))
+                by_flush = self.admission_targets.get(layer)
+                if by_flush and len(new_positions[0]):
+                    flush_end = int(max(new_positions[0]))
+                    targets = by_flush.get(flush_end)
+                if targets is None:
+                    return al.choose_spans(cut, chosen, budget, sink_tokens)
         scores = al.score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids,
                                 centroid_valid=centroid_valid, retention=retention)
         host = scores.float().cpu().tolist()
         if cues is not None:
             host = al.add_cue_values(cut, host, *cues)
+        if targets is not None:
+            selection, spans = compare_admission(cut, chosen, host, budget, sink_tokens, targets)
+            self.admission_decisions[layer, flush_end] = dict(
+                flush_end=flush_end, budget=budget, pool_tokens_before=len(old_positions[0]),
+                candidates=len(cut.length_rows[0]), spans=spans,
+            )
+            return selection
         layer = self.layer_of.get(id(self.current), -1)
         all_pos, old = cut.positions[0], cut.old_rows[0]
         tokens = cut.token_rows[0]
@@ -335,7 +394,7 @@ def locate(prompt, offsets):
 
 
 def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds,
-                 *, lost_layers=None):
+                 *, lost_layers=None, first_admission=None):
     needle, value_tokens, value, depth = locate(prompt, offsets)
     tracer.selection_flushes = 0
     if tracer.admission_ab:
@@ -347,6 +406,12 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
     snapshot = {}
     tracer.answer_trace = {layer: [] for layer in lost_layers} if lost_layers is not None else {}
     tracer.answer_positions = set(value_tokens)
+    tracer.admission_targets = {}
+    tracer.admission_decisions = {}
+    for layer, losses in (first_admission or {}).items():
+        by_flush = tracer.admission_targets.setdefault(layer, {})
+        for loss in losses:
+            by_flush.setdefault(loss["flush_end"], set()).add(loss["position"])
     forward = model.forward
 
     def first_forward(*args, **kwargs):
@@ -367,10 +432,18 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
         model.forward = forward
         reset()
     if lost_layers is not None:
-        return [row["value_exact"] for row in snapshot.values()], [
+        layers = [
             classify_answer_loss(layer, snapshot[layer]["missing_answer_positions"], tracer.answer_trace[layer])
             for layer in lost_layers
         ]
+        if first_admission is not None:
+            for layer in layers:
+                index = layer["layer"]
+                if layer["losses"] != first_admission[index]:
+                    raise RuntimeError(f"layer {index}: first-admission losses differ from the saved timeline")
+                layer["first_admission"] = [tracer.admission_decisions[index, end]
+                                            for end in sorted(tracer.admission_targets[index])]
+        return [row["value_exact"] for row in snapshot.values()], layers
     text = decode(out[len(ids):])
     correct = sum(a.lower() in text.lower() for a in answers) / max(len(answers), 1)
     if tracer.admission_ab:
@@ -520,23 +593,41 @@ def read_jsonl(path):
         return [json.loads(line) for line in src if line.strip()]
 
 
-def match_replay_prompts(original, candidates):
+def match_first_admission(losses, timeline):
+    by_index = {row["index"]: row for row in timeline}
+    if len(by_index) != len(timeline) or by_index.keys() != {row["index"] for row, _, _ in losses}:
+        raise ValueError("first-admission timeline must cover the samples with losses in the A/B file")
+    selected = []
+    for row, layers, _ in losses:
+        saved = by_index[row["index"]]
+        if saved["prompt_hash"] != row["prompt_hash"] or sorted(l["layer"] for l in saved["layers"]) != layers:
+            raise ValueError(f"sample {row['index']}: timeline prompt hash or lost layers do not match A/B")
+        first = {l["layer"]: l["losses"] for l in saved["layers"]
+                 if {loss["reason"] for loss in l["losses"]} == {"never_admitted"}}
+        if first:
+            selected.append((row, sorted(first), first))
+    return selected
+
+
+def match_replay_prompts(original, candidates, timeline=None):
     losses = []
     for row in original:
         layers = sorted(set(row["cache"]["value_full_layers"]) - set(row["predict_key"]["value_full_layers"]))
         if layers:
-            losses.append((row, layers))
+            losses.append((row, layers, None))
+    if timeline is not None:
+        losses = match_first_admission(losses, timeline)
     prompts = {}
     for sample in candidates:
         prompt = render_prompt(sample)
         prompts[hashlib.sha256(prompt.encode()).hexdigest()] = prompt
-    missing = [row["index"] for row, _ in losses if row["prompt_hash"] not in prompts]
+    missing = [row["index"] for row, _, _ in losses if row["prompt_hash"] not in prompts]
     if missing:
         raise ValueError(f"Original prompt_hash did not match for samples {missing}. "
                          "Provide the original prompt text or RULER rows via --prompts. "
                          "Legacy A/B JSONL stores only hashes, and legacy prompt generation may be unseeded.")
     return [dict(index=row["index"], prompt=prompts[row["prompt_hash"]], outputs=row["target"],
-                 original=row, lost_layers=layers) for row, layers in losses]
+                 original=row, lost_layers=layers, first_admission=first) for row, layers, first in losses]
 
 
 def trace_records(args, ev, lm, hf_tokenizer, samples):
@@ -570,7 +661,8 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                 if len(ids) != original["tokens"]:
                     raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
                 tracer.admission_score = "predict_key"
-                exact, layers = trace_sample(*sample_args, lost_layers=sample["lost_layers"])
+                exact, layers = trace_sample(*sample_args, lost_layers=sample["lost_layers"],
+                                             first_admission=sample["first_admission"])
                 if exact != original["predict_key"]["value_exact_per_layer"]:
                     raise RuntimeError(f"sample {sample['index']}: prefill did not reproduce original retention: "
                                        f"expected {original['predict_key']['value_exact_per_layer']}, got {exact}")
@@ -608,7 +700,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
 
 
 def run_trace(args, rank, world_size):
-    original = samples = None
+    original = samples = timeline = None
     if args.replay_ab:
         metadata = [None]
         if rank == 0:
@@ -622,8 +714,10 @@ def run_trace(args, rank, world_size):
             archived = [row for row in original if "prompt" in row]
             if args.prompts:
                 archived.extend(read_jsonl(args.prompts))
+            if args.first_admission_timeline:
+                timeline = read_jsonl(args.first_admission_timeline)
             if archived:
-                samples = match_replay_prompts(original, archived)
+                samples = match_replay_prompts(original, archived, timeline)
         if dist.is_initialized():
             dist.broadcast_object_list(metadata, src=0)
         args.checkpoint, original_budget, args.task, args.length, args.samples = metadata[0]
@@ -650,10 +744,14 @@ def run_trace(args, rank, world_size):
         if samples is None:
             samples = list(ruler_samples(args, hf_tokenizer))
             if original is not None:
-                samples = match_replay_prompts(original, samples)
+                samples = match_replay_prompts(original, samples, timeline)
         if args.replay_ab:
             print(f"Matched original prompt hashes for samples {[s['index'] for s in samples]}", flush=True)
-            print(f"Tracing {sum(len(s['lost_layers']) for s in samples)} lost full-answer sample-layers", flush=True)
+            count = sum(len(s["lost_layers"]) for s in samples)
+            if args.first_admission_timeline:
+                print(f"Comparing first admission in {count} sample-layers", flush=True)
+            else:
+                print(f"Tracing {count} lost full-answer sample-layers", flush=True)
         elif args.admission_ab and len(samples) != args.samples:
             raise RuntimeError(f"expected {args.samples} paired samples, got {len(samples)}")
     if world_size > 1:
@@ -695,6 +793,11 @@ def run_trace(args, rank, world_size):
             print(f"  layer counts: {dict(per_sample)}")
             totals.update(per_sample)
         print(f"total lost layers: {dict(totals)}")
+        if args.first_admission_timeline:
+            rescued = sum(all(span["cache"]["kept"] for flush in layer["first_admission"] for span in flush["spans"])
+                          for record in saved for layer in record["layers"])
+            print(f"cache on predict_key's candidates would keep every targeted token at its recorded flush "
+                  f"in {rescued}/{totals['never_admitted']} layers")
     elif args.admission_ab:
         summarize_admission_ab(saved)
     else:
@@ -715,6 +818,7 @@ def main():
     mode.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
+    p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
     p.add_argument("--admission-score", choices=("cache", "predict_key"), default="cache",
                    help="non-AB: score that drives exact-pool selection; records the per-flush needle timeline")
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
@@ -724,12 +828,14 @@ def main():
         p.error("--admission-ab and --replay-ab require --oracle none")
     if args.prompts and not args.replay_ab:
         p.error("--prompts requires --replay-ab")
+    if args.first_admission_timeline and not args.replay_ab:
+        p.error("--first-admission-timeline requires --replay-ab")
     if args.replay_ab and args.checkpoint:
         p.error("--replay-ab reads the exact checkpoint from the original A/B JSONL")
     if args.replay_ab and Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.prompts) if src
+        Path(src).resolve() for src in (args.replay_ab, args.prompts, args.first_admission_timeline) if src
     }:
-        p.error("--out must differ from the original A/B and prompt files")
+        p.error("--out must differ from the A/B, prompt and timeline inputs")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size == 1:

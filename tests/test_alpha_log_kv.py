@@ -175,7 +175,7 @@ def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
 
     prompt = "Example answer prefix"
     original = dict(index=7, prompt_hash=sha256(prompt.encode()).hexdigest(), target=["7"],
-                    cache={"correct": True, "value_full_layers": [2, 4]},
+                    cache={"correct": True, "value_full_layers": [2, 4, 5]},
                     predict_key={"correct": True, "value_full_layers": [2, 6]})
     only_accuracy_loss = dict(index=8, prompt_hash="not archived",
                               cache={"correct": True, "value_full_layers": [2]},
@@ -186,13 +186,37 @@ def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
     same = dict(index=12, input="Example answer", gen_prefix="prefix")
     replay, = match_replay_prompts([original, only_accuracy_loss], [wrong, same])
     assert replay["prompt"] == prompt
-    assert replay["lost_layers"] == [4]
+    assert replay["lost_layers"] == [4, 5]
 
     events = [dict(flush_end=15, offered=[10, 11], pool_before=[], pool_after=[11]),
               dict(flush_end=23, offered=[], pool_before=[11], pool_after=[])]
-    layer = classify_answer_loss(4, [10, 11], events)
-    assert layer["losses"] == [dict(position=10, reason="never_admitted", flush_end=15),
-                               dict(position=11, reason="evicted", flush_end=23)]
+    first = classify_answer_loss(4, [10], events)
+    evicted = classify_answer_loss(5, [11], events)
+    assert first["losses"] == [dict(position=10, reason="never_admitted", flush_end=15)]
+    assert evicted["losses"] == [dict(position=11, reason="evicted", flush_end=23)]
+    timeline = [dict(index=7, prompt_hash=original["prompt_hash"], layers=[first, evicted])]
+    replay, = match_replay_prompts([original], [same], timeline)
+    assert replay["lost_layers"] == [4]
+    assert replay["first_admission"] == {4: first["losses"]}
+    timeline[0]["prompt_hash"] = "wrong"
+    with pytest.raises(ValueError, match="timeline prompt hash or lost layers do not match"):
+        match_replay_prompts([original], [same], timeline)
+
+
+def test_first_admission_uses_real_whole_span_swap_cost_for_both_scores():
+    from litgpt.alpha_log_kv import cut_spans
+    from unused.niah_needle_trace import compare_admission
+
+    cut = cut_spans([[(6, True)]], [list(range(6))], [[10, 11]], [[False, True]], 6, 64)
+    selection, (span,) = compare_admission(cut, [.5, .9], [.1, .9], 6, 0, {11})
+    assert selection.positions == [list(range(6))]
+    predict, cache = span["predict_key"], span["cache"]
+    assert predict["rank"] == cache["rank"] == 1
+    assert not predict["kept"] and predict["rejection"] == "score_threshold"
+    assert predict["victims"][0]["incumbent"] and predict["victims"][0]["positions"] == list(range(6))
+    assert predict["eviction_cost"] == pytest.approx(3.3)
+    assert predict["score_margin"] == pytest.approx(-1.5)
+    assert cache["kept"] and cache["eviction_cost"] == pytest.approx(.66)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")

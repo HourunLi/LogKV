@@ -932,8 +932,8 @@ def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid
     return scores
 
 
-def choose_spans(cut, host_scores, budget, sink_tokens=0):
-    """Bounded whole-span greedy from host scores in candidate order."""
+def choose_spans(cut, host_scores, budget, sink_tokens=0, *, diagnostics=None):
+    """Bounded whole-span greedy. Optional diagnostics record the actual per-row swap attempts."""
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
     for positions, tokens, lengths, old_spans, closed_spans in zip(
@@ -958,6 +958,9 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0):
         # ponytail: bounded whole-span swaps, not an exact knapsack solver.
         # A short new span must pay for EVERY token in the whole spans evicted.
         ranked = sorted((i for i in range(n) if i not in chosen), key=lambda i: (-density[i], i))
+        if diagnostics is not None:
+            attempts = {}
+            diagnostics.append(dict(densities=density, attempts=attempts))
         victim_order = None
         for i in ranked:
             length = size[i]
@@ -973,7 +976,10 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0):
                     loss += density[j] * size[j]
                     if available >= length:
                         break
-            if available >= length and (not remove or density[i] * length > loss):
+            accepted = available >= length and (not remove or density[i] * length > loss)
+            if diagnostics is not None:
+                attempts[i] = dict(room=room, available=available, victims=remove, cost=loss, accepted=accepted)
+            if accepted:
                 chosen.difference_update(remove)
                 chosen.add(i)
                 room = available - length
