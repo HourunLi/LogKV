@@ -157,6 +157,17 @@ def test_spans_are_whole_and_pending_crosses_flush_and_cap():
     assert result.archive == [[0, 1, 2, 3]]
 
 
+def test_predict_key_admission_changes_selection_without_a_needle():
+    from unused.niah_needle_trace import Tracer
+
+    keys = torch.tensor([[[[1., 0.], [1., 0.], [1., 0.], [1., 0.], [-1., 0.], [1., 0.]]]])
+    candidates = (keys, keys, [[]], [[]], [list(range(6))], [[True] * 6], 0, 2, 1)
+    tracer = Tracer("none", admission_ab=True)
+    tracer.admission_score = "predict_key"
+    assert select_spans(*candidates, sink_tokens=1).keep == [[0, 1]]
+    assert tracer.select(*candidates, sink_tokens=1).keep == [[0, 4]]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("archive_width", [0, 5])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

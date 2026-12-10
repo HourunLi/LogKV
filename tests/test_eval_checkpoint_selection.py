@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def helpers(**extra):
     tree = ast.parse((ROOT / "eval.py").read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-             and node.name in {"_resolve_checkpoint_dir", "_load_lit_model_checkpoint", "_checkpoint_file_for_loading"}]
+    names = {"_probe_checkpoint_dir", "_resolve_checkpoint_dir", "_load_lit_model_checkpoint", "_checkpoint_file_for_loading"}
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
     scope = dict(Path=Path, os=os, time=time, _is_main=lambda: True, _dist_ready=lambda: False,
                  _rank_label=lambda: "CPU rank 0",
                  _broadcast_obj=lambda value, group=None: value, **extra)
