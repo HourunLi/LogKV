@@ -182,18 +182,20 @@ class Tracer:
         cut = al.cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens)
         if cut is None:
             return al._empty_selection(len(ends))
-        if self.admission_score == "predict_key":
-            # Each cache serves one request. The same scorer runs even when the flush has no needle.
-            tokens = cut.token_rows[0]
+        tokens = cut.token_rows[0]
+        order_scores = None
+        if self.admission_score != "cache":
+            # The same scorer runs even when the flush has no needle (each cache serves one request).
             keys = k[0][:, torch.as_tensor(tokens, device=k.device)].float()
-            scores = _predict_key_span_scores(keys, cut.positions[0][tokens], cut.length_rows[0].tolist())
-            host = scores.cpu().tolist()
-            if cues is not None:
-                host = al.add_cue_values(cut, host, *cues)
-            return al.choose_spans(cut, host, budget, sink_tokens)
-        scores = al.score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids,
-                                centroid_valid=centroid_valid, retention=retention)
-        host = scores.float().cpu().tolist()
+            predict = _predict_key_span_scores(keys, cut.positions[0][tokens], cut.length_rows[0].tolist()).cpu().tolist()
+        if self.admission_score == "predict_key":
+            host = predict  # predict_key values the spans
+        else:
+            scores = al.score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids,
+                                    centroid_valid=centroid_valid, retention=retention)
+            host = scores.float().cpu().tolist()
+            if self.admission_score == "hybrid":
+                order_scores = predict  # cache values the swaps; predict_key only orders attempts
         if cues is not None:
             host = al.add_cue_values(cut, host, *cues)
         layer = self.layer_of.get(id(self.current), -1)
@@ -207,7 +209,7 @@ class Tracer:
         if layer >= 0 and needle_spans and self.oracle(layer):
             for i in needle_spans:
                 chosen[i] = 1e30
-        selection = al.choose_spans(cut, chosen, budget, sink_tokens)
+        selection = al.choose_spans(cut, chosen, budget, sink_tokens, order_scores=order_scores)
         if layer >= 0:
             self._record(layer, k, v, cut, old, span_pos, lengths, host, needle_spans, needle_tokens,
                          selection, centroids, centroid_valid, beta_novelty)
@@ -485,7 +487,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             tracer.admission_score = "cache" if args.admission_ab else args.admission_score
             record = trace_sample(*sample_args)
             if args.admission_ab:
-                tracer.admission_score = "predict_key"
+                tracer.admission_score = args.admission_score if args.admission_score != "cache" else "predict_key"
                 predict_key = trace_sample(*sample_args)
         if args.admission_ab:
             if not record["correct"] and predict_key["correct"]:
@@ -501,7 +503,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             yield dict(index=sample["index"], task=args.task, length=args.length, tokens=len(ids),
                        prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), target=sample["outputs"],
                        checkpoint=lm.checkpoint_dir, alpha_exact_tokens=lm.log_kv_alpha_exact_tokens,
-                       cache=record, predict_key=predict_key, answer_change=change,
+                       cache=record, predict_key=predict_key, second_arm=tracer.admission_score, answer_change=change,
                        value_full_layers_gained=sorted(predict_layers - cache_layers),
                        value_full_layers_lost=sorted(cache_layers - predict_layers))
             continue
@@ -568,8 +570,9 @@ def main():
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     p.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
-    p.add_argument("--admission-score", choices=("cache", "predict_key"), default="cache",
-                   help="non-AB: score that drives exact-pool selection; records the per-flush needle timeline")
+    p.add_argument("--admission-score", choices=("cache", "predict_key", "hybrid"), default="cache",
+                   help="score that drives exact-pool selection (hybrid: predict_key orders attempts, cache values "
+                        "each swap); non-AB records the per-flush needle timeline, AB uses it as the second arm")
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()

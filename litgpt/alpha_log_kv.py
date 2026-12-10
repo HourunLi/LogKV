@@ -932,8 +932,9 @@ def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid
     return scores
 
 
-def choose_spans(cut, host_scores, budget, sink_tokens=0):
-    """Bounded whole-span greedy from host scores in candidate order."""
+def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None):
+    """Bounded whole-span greedy. host_scores value both sides of every swap; order_scores,
+    when given, only set the order candidates are tried (otherwise the value order is used)."""
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
     for positions, tokens, lengths, old_spans, closed_spans in zip(
@@ -946,6 +947,8 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0):
             mandatory.update(np.flatnonzero(positions[tokens[starts]] < sink_tokens).tolist())
         room = budget - sum(size[i] for i in mandatory)
         density = [score * 1.1 if pooled else score for score, pooled in zip(host_scores[offset:offset + n], old)]
+        order = density if order_scores is None else [
+            score * 1.1 if pooled else score for score, pooled in zip(order_scores[offset:offset + n], old)]
         chosen = mandatory | {i for i in range(n) if old[i]}
         room -= sum(size[i] for i in chosen - mandatory)
         victims = lambda: sorted(chosen - mandatory, key=lambda i: (density[i], -i))
@@ -957,7 +960,7 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0):
             room += size[i]
         # ponytail: bounded whole-span swaps, not an exact knapsack solver.
         # A short new span must pay for EVERY token in the whole spans evicted.
-        ranked = sorted((i for i in range(n) if i not in chosen), key=lambda i: (-density[i], i))
+        ranked = sorted((i for i in range(n) if i not in chosen), key=lambda i: (-order[i], i))
         victim_order = None
         for i in ranked:
             length = size[i]
