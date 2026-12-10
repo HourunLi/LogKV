@@ -355,6 +355,18 @@ def _local_tokenizer_dir(*directories):
     return None
 
 
+def _probe_model_paths(ev, cfg, checkpoint):
+    candidates = _mount_candidates(checkpoint or cfg["save_path"])
+    for candidate in candidates:
+        resolved = ev._probe_checkpoint_dir(str(candidate))
+        if (Path(resolved) / "lit_model.pth").is_file():
+            tokenizer_dir = _local_tokenizer_dir(cfg.get("tokenizer_dir"), resolved, cfg.get("ckpt_dir"))
+            return resolved, tokenizer_dir
+    checked = ", ".join(map(str, candidates))
+    raise FileNotFoundError(f"No lit_model.pth at {checked} or their step_* subdirectories. "
+                            "Pass --checkpoint with the weights directory on this machine.")
+
+
 def build_lm(args):
     ev = importlib.import_module("eval")
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
@@ -365,16 +377,17 @@ def build_lm(args):
         if name.startswith("log_kv_") and name in defaults:
             value = cfg.get(name)
             kwargs[name] = defaults[name] if value is None else value
-    candidates = _mount_candidates(args.checkpoint or cfg["save_path"])
-    for candidate in candidates:
-        checkpoint = ev._resolve_checkpoint_dir(str(candidate))
-        if (Path(checkpoint) / "lit_model.pth").is_file():
-            break
-    else:
-        checked = ", ".join(map(str, candidates))
-        raise FileNotFoundError(f"No lit_model.pth at {checked} or their step_* subdirectories. "
-                                "Pass --checkpoint with the weights directory on this machine.")
-    tokenizer_dir = _local_tokenizer_dir(cfg.get("tokenizer_dir"), checkpoint, cfg.get("ckpt_dir"))
+    paths = None
+    # Resolve mount fallbacks once. Per-rank stat results can make ranks enter different collectives.
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        try:
+            paths = _probe_model_paths(ev, cfg, args.checkpoint)
+        except OSError as error:
+            paths = error
+    paths = ev._broadcast_obj(paths)
+    if isinstance(paths, OSError):
+        raise paths
+    checkpoint, tokenizer_dir = paths
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=cfg.get("config_overrides"),
                     tokenizer_dir=tokenizer_dir, **kwargs)
     return ev, lm
@@ -422,12 +435,14 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
 
 
 def run_trace(args, rank, world_size):
-    hf_dir = _local_tokenizer_dir(args.hf_tokenizer)
-    if args.hf_tokenizer and hf_dir is None:
-        checked = ", ".join(map(str, _mount_candidates(args.hf_tokenizer)))
-        raise FileNotFoundError(f"No tokenizer.json or tokenizer.model at {checked}")
     ev, lm = build_lm(args)
     from transformers import AutoTokenizer
+    hf_dir = None
+    if args.hf_tokenizer:
+        hf_dir = ev._broadcast_obj(_local_tokenizer_dir(args.hf_tokenizer) if rank == 0 else None)
+        if hf_dir is None:
+            checked = ", ".join(map(str, _mount_candidates(args.hf_tokenizer)))
+            raise FileNotFoundError(f"No tokenizer.json or tokenizer.model at {checked}")
     hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir or lm.tokenizer_dir)
     if rank == 0 and not lm.log_kv_alpha_exact_tokens:
         print("note: Alpha is off in this config; only needle fate is traced")
@@ -472,6 +487,8 @@ def main():
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size == 1:
+        # Direct launches can inherit a parent job's rank without its process group.
+        os.environ["RANK"] = "0"
         run_trace(args, rank=0, world_size=1)
         return
     if torch.device(args.device).type == "cuda":

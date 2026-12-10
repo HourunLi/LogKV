@@ -2307,6 +2307,20 @@ class LogKVLM(LM):
     def tok_encode(self, string): return self.tokenizer.encode(string).tolist()
     def tok_decode(self, tokens): return self.tokenizer.decode(torch.tensor(tokens))
 
+def _probe_checkpoint_dir(checkpoint_dir: str) -> str:
+    """Select the exported checkpoint using the local filesystem."""
+    base = Path(os.path.expandvars(os.path.expanduser(checkpoint_dir)))
+    if (base / "lit_model.pth").exists():
+        print(f"Checkpoint weights: {base / 'lit_model.pth'}", flush=True)
+        return str(base)
+    step_dirs = [d for d in base.glob("step_*") if d.is_dir() and (d / "lit_model.pth").exists()]
+    if step_dirs:
+        max_dir = max(step_dirs, key=lambda d: int(d.name.split("_")[1]))
+        print(f"🔍 检测到分段 checkpoint，自动选择最新: {max_dir}")
+        return str(max_dir)
+    return checkpoint_dir
+
+
 def _resolve_checkpoint_dir(checkpoint_dir: str, group=None) -> str:
     """优先使用指定目录自身的 lit_model.pth；仅在它不存在时回退到最大的 step_* 保存点。
 
@@ -2315,24 +2329,7 @@ def _resolve_checkpoint_dir(checkpoint_dir: str, group=None) -> str:
     checkpoint**（评测结果静默不可比），或者一部分 rank 找不到权重直接退出、把其余
     rank 留在集合通信里等到超时。
     """
-    resolved: str | None = None
-    if _is_main():
-        base = Path(os.path.expandvars(os.path.expanduser(checkpoint_dir)))
-        if (base / "lit_model.pth").exists():
-            resolved = str(base)
-            print(f"Checkpoint weights: {base / 'lit_model.pth'}", flush=True)
-        else:
-            step_dirs = [
-                d for d in base.glob("step_*")
-                if d.is_dir() and (d / "lit_model.pth").exists()
-            ]
-            if step_dirs:
-                max_dir = max(step_dirs, key=lambda d: int(d.name.split("_")[1]))
-                print(f"🔍 检测到分段 checkpoint，自动选择最新: {max_dir}")
-                resolved = str(max_dir)
-            else:
-                resolved = checkpoint_dir
-
+    resolved = _probe_checkpoint_dir(checkpoint_dir) if _is_main() else None
     return _broadcast_obj(resolved, group=group)
 
 
