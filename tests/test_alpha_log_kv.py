@@ -168,6 +168,27 @@ def test_predict_key_admission_changes_selection_without_a_needle():
     assert tracer.select(*candidates, sink_tokens=1).keep == [[0, 4]]
 
 
+def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
+    from hashlib import sha256
+
+    from unused.niah_needle_trace import classify_answer_loss, match_replay_prompts
+
+    prompt = "Example answer prefix"
+    original = dict(index=7, prompt_hash=sha256(prompt.encode()).hexdigest(), target=["7"],
+                    cache={"correct": True}, predict_key={"correct": False})
+    wrong = dict(index=7, prompt="Different prompt")
+    with pytest.raises(ValueError, match=r"did not match for samples \[7\]"):
+        match_replay_prompts([original], [wrong])
+    same = dict(index=12, input="Example answer", gen_prefix="prefix")
+    assert match_replay_prompts([original], [wrong, same])[0]["prompt"] == prompt
+
+    events = [dict(flush_end=15, offered=[10, 11], pool_before=[], pool_after=[11]),
+              dict(flush_end=23, offered=[], pool_before=[11], pool_after=[])]
+    layer = classify_answer_loss(4, [10, 11], events)
+    assert layer["losses"] == [dict(position=10, reason="never_admitted", flush_end=15),
+                               dict(position=11, reason="evicted", flush_end=23)]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("archive_width", [0, 5])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

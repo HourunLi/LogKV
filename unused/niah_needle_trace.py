@@ -26,6 +26,9 @@ YAML. For each sample it reports:
 Score prefetching is disabled while tracing so that every selection runs inside the route.
 With --admission-ab, each prompt runs with the native selector and with predict_key scoring
 all candidate spans. Both runs use the same Alpha budget and start with an empty cache.
+Use --replay-ab AB.jsonl to trace answer tokens during predict_key prefill on the original
+regressions, restricted to layers where only cache kept the entire answer. Older A/B files
+can be paired with --prompts INPUT.jsonl (original RULER rows or rows with a rendered `prompt`).
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
@@ -43,6 +46,7 @@ import math
 import os
 import re
 import sys
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 
@@ -115,6 +119,8 @@ class Tracer:
         self.admission_ab = admission_ab
         self.admission_score = "cache"
         self.selection_flushes = 0
+        self.answer_trace = {}
+        self.answer_positions = set()
         self.layer_of: dict[int, int] = {}
         self.current = None
         self.reset_sample(set(), 0, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64))
@@ -157,12 +163,22 @@ class Tracer:
             return
         route, select = LogStructuredKVCache._alpha_route_flush, al.select_spans
 
-        def traced_route(cache, *args, **kwargs):
-            _ACTIVE[0].current = cache
+        def traced_route(cache, k, v, positions, positions_host, span_ends, *, record):
+            tracer = _ACTIVE[0]
+            tracer.current = cache
             try:
-                return route(cache, *args, **kwargs)
+                events = tracer.answer_trace.get(tracer.layer_of[id(cache)]) if tracer.answer_trace else None
+                if events is not None:
+                    before = tracer.answer_positions.intersection(cache._alpha_positions[0])
+                    offered = tracer.answer_positions.intersection(positions_host[0])
+                result = route(cache, k, v, positions, positions_host, span_ends, record=record)
+                if events is not None and (before or offered):
+                    after = tracer.answer_positions.intersection(cache._alpha_positions[0])
+                    events.append(dict(flush_end=int(max(positions_host[0])), offered=sorted(offered),
+                                       pool_before=sorted(before), pool_after=sorted(after)))
+                return result
             finally:
-                _ACTIVE[0].current = None
+                tracer.current = None
 
         def traced_select(*args, **kwargs):
             tracer = _ACTIVE[0]
@@ -182,15 +198,17 @@ class Tracer:
         cut = al.cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens)
         if cut is None:
             return al._empty_selection(len(ends))
+        chosen = None
         if self.admission_score == "predict_key":
             # Each cache serves one request. The same scorer runs even when the flush has no needle.
             tokens = cut.token_rows[0]
             keys = k[0][:, torch.as_tensor(tokens, device=k.device)].float()
             scores = _predict_key_span_scores(keys, cut.positions[0][tokens], cut.length_rows[0].tolist())
-            host = scores.cpu().tolist()
+            chosen = scores.cpu().tolist()
             if cues is not None:
-                host = al.add_cue_values(cut, host, *cues)
-            return al.choose_spans(cut, host, budget, sink_tokens)
+                chosen = al.add_cue_values(cut, chosen, *cues)
+            if self.admission_ab:
+                return al.choose_spans(cut, chosen, budget, sink_tokens)
         scores = al.score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids,
                                 centroid_valid=centroid_valid, retention=retention)
         host = scores.float().cpu().tolist()
@@ -203,7 +221,8 @@ class Tracer:
         span_pos = np.split(all_pos[tokens], np.cumsum(lengths)[:-1])
         needle_spans = [i for i, pos in enumerate(span_pos) if self.needle.intersection(pos.tolist())]
         needle_tokens = set(np.flatnonzero(np.isin(all_pos, list(self.needle))).tolist()) if needle_spans else set()
-        chosen = list(host)
+        if chosen is None:
+            chosen = list(host)
         if layer >= 0 and needle_spans and self.oracle(layer):
             for i in needle_spans:
                 chosen[i] = 1e30
@@ -315,7 +334,8 @@ def locate(prompt, offsets):
     return needle, value, match.group(2), s / max(len(prompt), 1)
 
 
-def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds):
+def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds,
+                 *, lost_layers=None):
     needle, value_tokens, value, depth = locate(prompt, offsets)
     tracer.selection_flushes = 0
     if tracer.admission_ab:
@@ -325,13 +345,19 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
         instruction_len = next((i for i, (a, b) in enumerate(offsets) if prompt[a:b].count(INSTRUCTION_END)), 0) + 1
         tracer.reset_sample(set(needle), instruction_len, np.asarray(ids, dtype=np.int64), kinds)
     snapshot = {}
+    tracer.answer_trace = {layer: [] for layer in lost_layers} if lost_layers is not None else {}
+    tracer.answer_positions = set(value_tokens)
     forward = model.forward
 
     def first_forward(*args, **kwargs):
         out = forward(*args, **kwargs)
         if not snapshot:  # The first call is the prefill.
             for i, block in enumerate(model.transformer.h):
-                snapshot[i] = needle_fate(block.attn.kv_cache, needle, value_tokens)
+                cache = block.attn.kv_cache
+                snapshot[i] = needle_fate(cache, needle, value_tokens)
+                if i in tracer.answer_trace:
+                    exact = set(cache._alpha_positions[0]) | set(cache._recent_pos_host[0][:cache.recent_count])
+                    snapshot[i]["missing_answer_positions"] = sorted(tracer.answer_positions - exact)
         return out
 
     model.forward = first_forward
@@ -340,6 +366,11 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
     finally:
         model.forward = forward
         reset()
+    if lost_layers is not None:
+        return [row["value_exact"] for row in snapshot.values()], [
+            classify_answer_loss(layer, snapshot[layer]["missing_answer_positions"], tracer.answer_trace[layer])
+            for layer in lost_layers
+        ]
     text = decode(out[len(ids):])
     correct = sum(a.lower() in text.lower() for a in answers) / max(len(answers), 1)
     if tracer.admission_ab:
@@ -355,6 +386,25 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
         "layers": [{"layer": i, **snapshot.get(i, {}), "flushes": tracer.flushes.get(i, [])}
                    for i in range(len(model.transformer.h))],
     }
+
+
+def classify_answer_loss(layer, missing, events):
+    losses = []
+    for position in missing:
+        for event in events:
+            if position in event["pool_after"]:
+                continue
+            if position in event["pool_before"]:
+                reason = "evicted"
+            elif position in event["offered"]:
+                reason = "never_admitted"
+            else:
+                continue
+            losses.append(dict(position=position, reason=reason, flush_end=event["flush_end"]))
+            break
+        else:
+            raise RuntimeError(f"layer {layer}: missing answer token {position} has no recorded loss")
+    return dict(layer=layer, losses=losses, flushes=events)
 
 
 def summarize(records, budgets=(256, 1024, 2048)):
@@ -442,6 +492,8 @@ def build_lm(args):
     if isinstance(paths, OSError):
         raise paths
     checkpoint, tokenizer_dir = paths
+    if args.replay_ab and Path(checkpoint).resolve() not in {p.resolve() for p in _mount_candidates(args.checkpoint)}:
+        raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=cfg.get("config_overrides"),
                     tokenizer_dir=tokenizer_dir, **kwargs)
     return ev, lm
@@ -454,6 +506,33 @@ def ruler_samples(args, hf_tokenizer):
     return generate_samples(get_haystack(type_haystack="essay"), max_seq_length=args.length, template=TEMPLATE,
                             type_haystack="essay", type_needle_k="words", type_needle_v=value_type,
                             num_samples=args.samples, TOKENIZER=hf_tokenizer)
+
+
+def render_prompt(sample):
+    if "prompt" in sample:
+        return sample["prompt"]
+    prefix = sample.get("gen_prefix") or ""
+    return sample["input"] + (" " + prefix if prefix else "")  # lm-eval's plain-text context
+
+
+def read_jsonl(path):
+    with open(path, encoding="utf-8") as src:
+        return [json.loads(line) for line in src if line.strip()]
+
+
+def match_replay_prompts(original, candidates):
+    regressions = [row for row in original if row["cache"]["correct"] and not row["predict_key"]["correct"]]
+    prompts = {}
+    for sample in candidates:
+        prompt = render_prompt(sample)
+        prompts[hashlib.sha256(prompt.encode()).hexdigest()] = prompt
+    missing = [row["index"] for row in regressions if row["prompt_hash"] not in prompts]
+    if missing:
+        raise ValueError(f"Original prompt_hash did not match for samples {missing}. "
+                         "Provide the original prompt text or RULER rows via --prompts. "
+                         "Legacy A/B JSONL stores only hashes, and legacy prompt generation may be unseeded.")
+    return [dict(index=row["index"], prompt=prompts[row["prompt_hash"]], outputs=row["target"], original=row)
+            for row in regressions]
 
 
 def trace_records(args, ev, lm, hf_tokenizer, samples):
@@ -471,8 +550,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                                   temperature=0.0, top_k=None, top_p=0.0, eos_id=lm.tokenizer.eos_id)
 
     for sample in samples:
-        prefix = sample.get("gen_prefix") or ""
-        prompt = sample["input"] + (" " + prefix if prefix else "")  # lm-eval's plain-text context
+        prompt = render_prompt(sample)
         ids = lm.tokenizer.encode(prompt).tolist()
         encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
         shift = len(ids) - len(encoded["input_ids"])
@@ -480,8 +558,24 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             raise RuntimeError("the eval tokenizer and the HF tokenizer disagree on this prompt")
         offsets = [(0, 0)] * shift + [tuple(o) for o in encoded["offset_mapping"]]
         sample_args = (lm.model, tracer, ids, offsets, prompt, sample["outputs"], lm.tokenizer.decode,
-                       generate, lm._reset_eval_cache, args.max_new, kind_of[np.asarray(ids, dtype=np.int64)])
+                       generate, lm._reset_eval_cache, 1 if args.replay_ab else args.max_new,
+                       kind_of[np.asarray(ids, dtype=np.int64)])
         with torch.no_grad():
+            if args.replay_ab:
+                original = sample["original"]
+                if len(ids) != original["tokens"]:
+                    raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
+                lost = sorted(set(original["cache"]["value_full_layers"]) -
+                              set(original["predict_key"]["value_full_layers"]))
+                tracer.admission_score = "predict_key"
+                exact, layers = trace_sample(*sample_args, lost_layers=lost)
+                if exact != original["predict_key"]["value_exact_per_layer"]:
+                    raise RuntimeError(f"sample {sample['index']}: prefill did not reproduce original retention: "
+                                       f"expected {original['predict_key']['value_exact_per_layer']}, got {exact}")
+                yield dict(index=sample["index"], prompt_hash=original["prompt_hash"], task=args.task,
+                           length=args.length, checkpoint=lm.checkpoint_dir,
+                           alpha_exact_tokens=lm.log_kv_alpha_exact_tokens, layers=layers)
+                continue
             tracer.admission_score = "cache" if args.admission_ab else args.admission_score
             record = trace_sample(*sample_args)
             if args.admission_ab:
@@ -499,7 +593,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             print(f"sample {sample['index']}: correct={int(record['correct'])}->{int(predict_key['correct'])} "
                   f"({change}) full_answer_prefill_layers={len(cache_layers)}->{len(predict_layers)}", flush=True)
             yield dict(index=sample["index"], task=args.task, length=args.length, tokens=len(ids),
-                       prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), target=sample["outputs"],
+                       prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), target=sample["outputs"],
                        checkpoint=lm.checkpoint_dir, alpha_exact_tokens=lm.log_kv_alpha_exact_tokens,
                        cache=record, predict_key=predict_key, answer_change=change,
                        value_full_layers_gained=sorted(predict_layers - cache_layers),
@@ -512,7 +606,30 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
 
 
 def run_trace(args, rank, world_size):
+    original = samples = None
+    if args.replay_ab:
+        metadata = [None]
+        if rank == 0:
+            original = read_jsonl(args.replay_ab)
+            if not original or not {"cache", "predict_key", "prompt_hash"} <= original[0].keys():
+                raise ValueError("--replay-ab expects a nonempty --admission-ab JSONL")
+            settings = {(row["checkpoint"], row["alpha_exact_tokens"], row["task"], row["length"]) for row in original}
+            if len(settings) != 1:
+                raise ValueError("--replay-ab requires one checkpoint, budget, task and length")
+            metadata[0] = (*settings.pop(), len(original))
+            archived = [row for row in original if "prompt" in row]
+            if args.prompts:
+                archived.extend(read_jsonl(args.prompts))
+            if archived:
+                samples = match_replay_prompts(original, archived)
+        if dist.is_initialized():
+            dist.broadcast_object_list(metadata, src=0)
+        args.checkpoint, original_budget, args.task, args.length, args.samples = metadata[0]
+        args.admission_ab = True  # Reuse the original A/B selection and prefill path.
+
     ev, lm = build_lm(args)
+    if args.replay_ab and lm.log_kv_alpha_exact_tokens != original_budget:
+        raise ValueError(f"original budget was P{original_budget}, config loaded P{lm.log_kv_alpha_exact_tokens}")
     if args.admission_ab and (not lm.log_kv_alpha_exact_tokens or lm.log_kv_dense_mode
                               or lm.log_kv_group_budgets_path or lm.log_kv_gamma_query_pool_tokens
                               or lm.log_kv_gamma_surprisal):
@@ -527,9 +644,15 @@ def run_trace(args, rank, world_size):
     hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir or lm.tokenizer_dir)
     if rank == 0 and not lm.log_kv_alpha_exact_tokens:
         print("note: Alpha is off in this config; only needle fate is traced")
-    samples = list(ruler_samples(args, hf_tokenizer)) if rank == 0 else None
-    if args.admission_ab and rank == 0 and len(samples) != args.samples:
-        raise RuntimeError(f"expected {args.samples} paired samples, got {len(samples)}")
+    if rank == 0:
+        if samples is None:
+            samples = list(ruler_samples(args, hf_tokenizer))
+            if original is not None:
+                samples = match_replay_prompts(original, samples)
+        if args.replay_ab:
+            print(f"Matched original prompt hashes for samples {[s['index'] for s in samples]}", flush=True)
+        elif args.admission_ab and len(samples) != args.samples:
+            raise RuntimeError(f"expected {args.samples} paired samples, got {len(samples)}")
     if world_size > 1:
         shards = [samples[i::world_size] for i in range(world_size)] if rank == 0 else None
         local = [None]
@@ -544,6 +667,8 @@ def run_trace(args, rank, world_size):
         if rank != 0:
             return
         records = sorted((record for shard in gathered for record in shard), key=lambda record: record["index"])
+    elif args.replay_ab:
+        records = list(records)  # Validate every replay before writing the report.
 
     saved = []
     with open(args.out, "w") as out:
@@ -551,7 +676,23 @@ def run_trace(args, rank, world_size):
             out.write(json.dumps(record) + "\n")
             out.flush()
             saved.append(record)
-    if args.admission_ab:
+    if args.replay_ab:
+        totals = Counter()
+        for record in saved:
+            per_sample = Counter()
+            print(f"sample {record['index']}: {len(record['layers'])} lost full-answer layers")
+            for layer in record["layers"]:
+                losses = layer["losses"]
+                reasons = {loss["reason"] for loss in losses}
+                status = next(iter(reasons)) if len(reasons) == 1 else "mixed"
+                per_sample[status] += 1
+                detail = ", ".join(f"token {loss['position']} {loss['reason']} at flush_end={loss['flush_end']}"
+                                   for loss in losses)
+                print(f"  layer {layer['layer']}: {detail}")
+            print(f"  layer counts: {dict(per_sample)}")
+            totals.update(per_sample)
+        print(f"total lost layers: {dict(totals)}")
+    elif args.admission_ab:
         summarize_admission_ab(saved)
     else:
         summarize(saved)
@@ -567,14 +708,25 @@ def main():
     p.add_argument("--samples", type=int, default=8, help="total samples across all ranks")
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
-    p.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
+    mode.add_argument("--replay-ab", help="trace original A/B regressions by prompt hash, only in lost full-answer layers")
+    p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--admission-score", choices=("cache", "predict_key"), default="cache",
                    help="non-AB: score that drives exact-pool selection; records the per-flush needle timeline")
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
-    if args.admission_ab and args.oracle != "none":
-        p.error("--admission-ab requires --oracle none")
+    if (args.admission_ab or args.replay_ab) and args.oracle != "none":
+        p.error("--admission-ab and --replay-ab require --oracle none")
+    if args.prompts and not args.replay_ab:
+        p.error("--prompts requires --replay-ab")
+    if args.replay_ab and args.checkpoint:
+        p.error("--replay-ab reads the exact checkpoint from the original A/B JSONL")
+    if args.replay_ab and Path(args.out).resolve() in {
+        Path(src).resolve() for src in (args.replay_ab, args.prompts) if src
+    }:
+        p.error("--out must differ from the original A/B and prompt files")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size == 1:

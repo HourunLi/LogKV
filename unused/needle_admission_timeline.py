@@ -3,8 +3,8 @@
 Reads the JSONL that unused/niah_needle_trace.py writes. Each record has per-layer `flushes`, an
 ordered list of the flushes in which the needle span competed, each with `needle_old` (already in
 the exact pool) and `needle_kept` (all needle tokens in the pool after this flush's selection). The
-exact pool swaps whole spans, so `needle_kept` is the admission/eviction signal for the value too
-(the value tokens are a subset of the needle span). For every layer of every regression sample this
+exact pool swaps whole spans. The value may cover only a subset of those spans, so this script
+measures whole-needle retention. For every layer of every regression sample this
 classifies the needle's fate as:
 
     never_admitted       it competed but `needle_kept` was never true  -> admission-time problem
@@ -67,8 +67,8 @@ def main():
 
     b = load(args.run)
     if b and "layers" not in next(iter(b.values())):
-        p.error("this run has no per-flush timeline (looks like an --admission-ab file). Re-run the trace "
-                "with --admission-score predict_key, and once with cache for --baseline.")
+        p.error("this analyzer expects whole-needle traces from --admission-score. For an A/B file, "
+                "use niah_needle_trace.py --replay-ab to trace lost answer tokens by prompt hash.")
     if args.regressions:
         regressions = [int(x) for x in args.regressions.split(",")]
     elif args.baseline:
