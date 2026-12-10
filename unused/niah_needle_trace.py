@@ -24,8 +24,10 @@ YAML. For each sample it reports:
   what better selection can buy.
 
 Score prefetching is disabled while tracing so that every selection runs inside the route.
-With --admission-ab, each prompt runs with the native selector and with predict_key scoring
-all candidate spans. Both runs use the same Alpha budget and start with an empty cache.
+With --admission-ab, each prompt runs with the native selector and the selected second arm.
+Both runs use the same Alpha budget and start with an empty cache. Use --ab-input AB.jsonl
+with --admission-ab --admission-score hybrid to rerun the archived prompts and compare all
+three policies by prompt hash.
 Use --replay-ab AB.jsonl to trace answer tokens during predict_key prefill in every layer
 where only cache kept the entire answer, regardless of answer correctness. Older A/B files
 can be paired with --prompts INPUT.jsonl (original RULER rows or rows with a rendered `prompt`).
@@ -503,20 +505,42 @@ def summarize(records, budgets=(256, 1024, 2048)):
             print(f"  {name:12s} median={int(np.median(first)):6d}  fraction that fits {fit}")
 
 
-def summarize_admission_ab(records):
-    rescued = [r["index"] for r in records if r["answer_change"] == "rescued"]
-    regressed = [r["index"] for r in records if r["answer_change"] == "regressed"]
-    print(f"A/B samples={len(records)}")
-    for policy in ("cache", "predict_key"):
-        correct = sum(r[policy]["correct"] for r in records)
-        full = sum(len(r[policy]["value_full_layers"]) for r in records)
-        total = sum(len(r[policy]["value_exact_per_layer"]) for r in records)
+def summarize_admission_ab(records, archived=None):
+    second_arm = records[0]["second_arm"] if records else "predict_key"
+    arms = {"cache": [r["cache"] for r in records], second_arm: [r["predict_key"] for r in records]}
+    comparisons = [("cache", second_arm)]
+    if archived is not None:
+        by_hash = {r["prompt_hash"]: r["predict_key"] for r in archived}
+        result_hashes = {r["prompt_hash"] for r in records}
+        if result_hashes != by_hash.keys() or len(records) != len(result_hashes):
+            raise ValueError("Hybrid results must contain exactly one row for each archived prompt_hash")
+        arms = {"cache": arms["cache"], "predict_key": [by_hash[r["prompt_hash"]] for r in records],
+                "hybrid": arms["hybrid"]}
+        comparisons = [("cache", "predict_key"), ("cache", "hybrid"), ("predict_key", "hybrid")]
+    heading = "Three-arm comparison by prompt_hash" if archived is not None else "A/B"
+    print(f"{heading} samples={len(records)}")
+    for policy, results in arms.items():
+        correct = sum(r["correct"] for r in results)
+        full = sum(len(r["value_full_layers"]) for r in results)
+        total = sum(len(r["value_exact_per_layer"]) for r in results)
         print(f"  {policy}: correct={correct}/{len(records)} full_answer_prefill_layers={full}/{total}")
-    print(f"answers rescued={len(rescued)} {rescued} regressed={len(regressed)} {regressed} "
-          f"net={len(rescued) - len(regressed):+d}")
-    gained = sum(len(r["value_full_layers_gained"]) for r in records)
-    lost = sum(len(r["value_full_layers_lost"]) for r in records)
-    print(f"full_answer_prefill_layers gained={gained} lost={lost} net={gained - lost:+d}")
+
+    for before, after in comparisons:
+        rescued, regressed = [], []
+        gained = lost = 0
+        for record, a, b in zip(records, arms[before], arms[after]):
+            if not a["correct"] and b["correct"]:
+                rescued.append(record["index"])
+            if a["correct"] and not b["correct"]:
+                regressed.append(record["index"])
+            a_layers, b_layers = set(a["value_full_layers"]), set(b["value_full_layers"])
+            gained += len(b_layers - a_layers)
+            lost += len(a_layers - b_layers)
+        if archived is not None:
+            print(f"{before} -> {after}")
+        print(f"answers rescued={len(rescued)} {rescued} regressed={len(regressed)} {regressed} "
+              f"net={len(rescued) - len(regressed):+d}")
+        print(f"full_answer_prefill_layers gained={gained} lost={lost} net={gained - lost:+d}")
 
 
 def _mount_candidates(directory):
@@ -569,7 +593,9 @@ def build_lm(args):
     if isinstance(paths, OSError):
         raise paths
     checkpoint, tokenizer_dir = paths
-    if args.replay_ab and Path(checkpoint).resolve() not in {p.resolve() for p in _mount_candidates(args.checkpoint)}:
+    if (args.replay_ab or args.ab_input) and Path(checkpoint).resolve() not in {
+        p.resolve() for p in _mount_candidates(args.checkpoint)
+    }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=cfg.get("config_overrides"),
                     tokenizer_dir=tokenizer_dir, **kwargs)
@@ -595,6 +621,26 @@ def render_prompt(sample):
 def read_jsonl(path):
     with open(path, encoding="utf-8") as src:
         return [json.loads(line) for line in src if line.strip()]
+
+
+def archived_ab_samples(records):
+    hashes = set()
+    samples = []
+    for row in records:
+        index = row["index"]
+        if row.get("second_arm", "predict_key") != "predict_key":
+            raise ValueError("--ab-input expects a cache versus pure predict_key archive")
+        prompt = row.get("prompt")
+        if not isinstance(prompt, str):
+            raise ValueError(f"sample {index}: A/B archive is missing the original prompt text")
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        if digest != row["prompt_hash"]:
+            raise ValueError(f"sample {index}: archived prompt_hash does not match prompt text")
+        if digest in hashes:
+            raise ValueError(f"sample {index}: duplicate prompt_hash in A/B archive: {digest}")
+        hashes.add(digest)
+        samples.append(dict(index=index, prompt=prompt, outputs=row["target"], original=row))
+    return samples
 
 
 def match_first_admission(losses, timeline):
@@ -651,6 +697,8 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
     for sample in samples:
         prompt = render_prompt(sample)
         ids = lm.tokenizer.encode(prompt).tolist()
+        if (args.replay_ab or args.ab_input) and len(ids) != sample["original"]["tokens"]:
+            raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
         encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
         shift = len(ids) - len(encoded["input_ids"])
         if shift < 0 or ids[shift:] != list(encoded["input_ids"]):
@@ -662,8 +710,6 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
         with torch.no_grad():
             if args.replay_ab:
                 original = sample["original"]
-                if len(ids) != original["tokens"]:
-                    raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
                 tracer.admission_score = "predict_key"
                 exact, layers = trace_sample(*sample_args, lost_layers=sample["lost_layers"],
                                              first_admission=sample["first_admission"])
@@ -676,6 +722,13 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                 continue
             tracer.admission_score = "cache" if args.admission_ab else args.admission_score
             record = trace_sample(*sample_args)
+            if args.ab_input:
+                original_cache = sample["original"]["cache"]
+                for field in ("correct", "value_tokens", "value_exact_per_layer", "value_full_layers"):
+                    if record[field] != original_cache[field]:
+                        raise RuntimeError(f"sample {sample['index']} ({sample['original']['prompt_hash']}): "
+                                           f"cache did not reproduce archived {field}: "
+                                           f"expected {original_cache[field]}, got {record[field]}")
             if args.admission_ab:
                 tracer.admission_score = args.admission_score if args.admission_score != "cache" else "predict_key"
                 predict_key = trace_sample(*sample_args)
@@ -705,30 +758,34 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
 
 def run_trace(args, rank, world_size):
     original = samples = timeline = None
-    if args.replay_ab:
+    if args.replay_ab or args.ab_input:
         metadata = [None]
         if rank == 0:
-            original = read_jsonl(args.replay_ab)
+            original = read_jsonl(args.replay_ab or args.ab_input)
             if not original or not {"cache", "predict_key", "prompt_hash"} <= original[0].keys():
-                raise ValueError("--replay-ab expects a nonempty --admission-ab JSONL")
+                raise ValueError("A/B input must be a nonempty --admission-ab JSONL")
             settings = {(row["checkpoint"], row["alpha_exact_tokens"], row["task"], row["length"]) for row in original}
             if len(settings) != 1:
-                raise ValueError("--replay-ab requires one checkpoint, budget, task and length")
+                raise ValueError("A/B input requires one checkpoint, budget, task and length")
             metadata[0] = (*settings.pop(), len(original))
-            archived = [row for row in original if "prompt" in row]
-            if args.prompts:
-                archived.extend(read_jsonl(args.prompts))
-            if args.first_admission_timeline:
-                timeline = read_jsonl(args.first_admission_timeline)
-            if archived:
-                samples = match_replay_prompts(original, archived, timeline)
+            if args.ab_input:
+                samples = archived_ab_samples(original)
+                print(f"Verified {len(samples)} archived prompt hashes", flush=True)
+            else:
+                archived = [row for row in original if "prompt" in row]
+                if args.prompts:
+                    archived.extend(read_jsonl(args.prompts))
+                if args.first_admission_timeline:
+                    timeline = read_jsonl(args.first_admission_timeline)
+                if archived:
+                    samples = match_replay_prompts(original, archived, timeline)
         if dist.is_initialized():
             dist.broadcast_object_list(metadata, src=0)
         args.checkpoint, original_budget, args.task, args.length, args.samples = metadata[0]
         args.admission_ab = True  # Reuse the original A/B selection and prefill path.
 
     ev, lm = build_lm(args)
-    if args.replay_ab and lm.log_kv_alpha_exact_tokens != original_budget:
+    if (args.replay_ab or args.ab_input) and lm.log_kv_alpha_exact_tokens != original_budget:
         raise ValueError(f"original budget was P{original_budget}, config loaded P{lm.log_kv_alpha_exact_tokens}")
     if args.admission_ab and (not lm.log_kv_alpha_exact_tokens or lm.log_kv_dense_mode
                               or lm.log_kv_group_budgets_path or lm.log_kv_gamma_query_pool_tokens
@@ -772,8 +829,8 @@ def run_trace(args, rank, world_size):
         if rank != 0:
             return
         records = sorted((record for shard in gathered for record in shard), key=lambda record: record["index"])
-    elif args.replay_ab:
-        records = list(records)  # Validate every replay before writing the report.
+    elif args.replay_ab or args.ab_input:
+        records = list(records)  # Validate every archived sample before writing the report.
 
     saved = []
     with open(args.out, "w") as out:
@@ -803,7 +860,7 @@ def run_trace(args, rank, world_size):
             print(f"cache on predict_key's candidates would keep every targeted token at its recorded flush "
                   f"in {rescued}/{totals['never_admitted']} layers")
     elif args.admission_ab:
-        summarize_admission_ab(saved)
+        summarize_admission_ab(saved, original if args.ab_input else None)
     else:
         summarize(saved)
 
@@ -819,8 +876,9 @@ def main():
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
-    mode.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
+    mode.add_argument("--admission-ab", action="store_true", help="compare cache with the selected second arm")
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
+    p.add_argument("--ab-input", help="with Hybrid A/B, reuse prompts and checkpoint from a pure predict_key A/B JSONL")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
     p.add_argument("--admission-score", choices=("cache", "predict_key", "hybrid"), default="cache",
@@ -831,14 +889,16 @@ def main():
     args = p.parse_args()
     if (args.admission_ab or args.replay_ab) and args.oracle != "none":
         p.error("--admission-ab and --replay-ab require --oracle none")
+    if args.ab_input and not (args.admission_ab and args.admission_score == "hybrid"):
+        p.error("--ab-input requires --admission-ab --admission-score hybrid")
     if args.prompts and not args.replay_ab:
         p.error("--prompts requires --replay-ab")
     if args.first_admission_timeline and not args.replay_ab:
         p.error("--first-admission-timeline requires --replay-ab")
-    if args.replay_ab and args.checkpoint:
-        p.error("--replay-ab reads the exact checkpoint from the original A/B JSONL")
-    if args.replay_ab and Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.prompts, args.first_admission_timeline) if src
+    if (args.replay_ab or args.ab_input) and args.checkpoint:
+        p.error("archived A/B runs read the exact checkpoint from the input JSONL")
+    if Path(args.out).resolve() in {
+        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.prompts, args.first_admission_timeline) if src
     }:
         p.error("--out must differ from the A/B, prompt and timeline inputs")
 

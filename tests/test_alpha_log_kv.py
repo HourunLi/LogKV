@@ -219,6 +219,36 @@ def test_first_admission_uses_real_whole_span_swap_cost_for_both_scores():
     assert cache["kept"] and cache["eviction_cost"] == pytest.approx(.66)
 
 
+def test_hybrid_archived_ab_validates_prompt_hash_and_pairs_results(capsys):
+    from hashlib import sha256
+
+    from unused.niah_needle_trace import archived_ab_samples, summarize_admission_ab
+
+    def result(correct, exact):
+        return dict(correct=correct, value_full_layers=[0] if exact else [], value_exact_per_layer=[int(exact)])
+
+    first = dict(index=3, prompt="first", prompt_hash=sha256(b"first").hexdigest(), target=["a"],
+                 cache=result(False, False), predict_key=result(True, True))
+    second = dict(index=4, prompt="second", prompt_hash=sha256(b"second").hexdigest(), target=["b"],
+                  cache=result(True, True), predict_key=result(False, False))
+    archived = [second, first]
+    assert [row["prompt"] for row in archived_ab_samples(archived)] == ["second", "first"]
+    with pytest.raises(ValueError, match="prompt_hash does not match"):
+        archived_ab_samples([dict(first, prompt="modified")])
+    with pytest.raises(ValueError, match="duplicate prompt_hash"):
+        archived_ab_samples([first, dict(first, index=5)])
+
+    summarize_admission_ab(
+        [dict(first, predict_key=result(False, True), second_arm="hybrid"),
+         dict(second, predict_key=result(True, True), second_arm="hybrid")],
+        archived,
+    )
+    output = capsys.readouterr().out
+    assert "hybrid: correct=1/2 full_answer_prefill_layers=2/2" in output
+    assert "cache -> hybrid\nanswers rescued=0 [] regressed=0 []" in output
+    assert "predict_key -> hybrid\nanswers rescued=1 [4] regressed=1 [3]" in output
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
 @pytest.mark.parametrize("archive_width", [0, 5])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
