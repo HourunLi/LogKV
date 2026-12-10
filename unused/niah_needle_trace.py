@@ -28,6 +28,8 @@ selection itself is unchanged unless --oracle is given.
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
+
+With torchrun, --samples is the total across all ranks.
 """
 from __future__ import annotations
 
@@ -39,16 +41,18 @@ import math
 import os
 import re
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import litgpt.alpha_log_kv as al  # noqa: E402
 from litgpt.log_kv_cache import LogStructuredKVCache  # noqa: E402
 
-NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids) for (\S+) is: (\S+)\.")
+NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids) for ([^.\r\n]+?) is: (\S+)\.")
 INSTRUCTION_END = "\n"  # The RULER instruction is the first line of the prompt.
 SCORES = ("cache", "variance", "novelty_tok", "predict_key", "instruction", "rarity", "cue", "cue_guard", "query_cue", "literal")
 CUE_TOKENS = 64  # The diagnostic cue score's opening region (the cache uses its own setting).
@@ -385,29 +389,7 @@ def ruler_samples(args, hf_tokenizer):
                             num_samples=args.samples, TOKENIZER=hf_tokenizer)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--config", required=True, help="experiment YAML, as for eval.sh")
-    p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*, either ModelArts mount)")
-    p.add_argument("--hf-tokenizer", help="HF tokenizer dir for sample generation (defaults to the model's tokenizer)")
-    p.add_argument("--task", choices=("niah_single_2", "niah_single_3"), default="niah_single_2")
-    p.add_argument("--length", type=int, default=32768)
-    p.add_argument("--samples", type=int, default=8)
-    p.add_argument("--max-new", type=int, default=32)
-    p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
-    p.add_argument("--device", default="cuda")
-    p.add_argument("--out", default="niah_needle_trace.jsonl")
-    args = p.parse_args()
-
-    hf_dir = _local_tokenizer_dir(args.hf_tokenizer)
-    if args.hf_tokenizer and hf_dir is None:
-        checked = ", ".join(map(str, _mount_candidates(args.hf_tokenizer)))
-        raise FileNotFoundError(f"No tokenizer.json or tokenizer.model at {checked}")
-    ev, lm = build_lm(args)
-    from transformers import AutoTokenizer
-    hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir or lm.tokenizer_dir)
-    if not getattr(lm, "log_kv_alpha_exact_tokens", 0):
-        print("note: Alpha is off in this config; only needle fate is traced")
+def trace_records(args, ev, lm, hf_tokenizer, samples):
     tracer = Tracer(args.oracle, lm.tokenizer.gamma_literal_texts)
     # Boundary kinds for the diagnostic cue score: 1 span end, 2 line end.
     kind_of = np.zeros(max(lm.tokenizer.vocab_size, lm.config.padded_vocab_size), dtype=np.int64)
@@ -420,28 +402,91 @@ def main():
         return ev.litgpt_generate(lm.model, prompt, max_returned_tokens=prompt.size(0) + max_new,
                                   temperature=0.0, top_k=None, top_p=0.0, eos_id=lm.tokenizer.eos_id)
 
-    records = []
+    for sample in samples:
+        prefix = sample.get("gen_prefix") or ""
+        prompt = sample["input"] + (" " + prefix if prefix else "")  # lm-eval's plain-text context
+        ids = lm.tokenizer.encode(prompt).tolist()
+        encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
+        shift = len(ids) - len(encoded["input_ids"])
+        if shift < 0 or ids[shift:] != list(encoded["input_ids"]):
+            raise RuntimeError("the eval tokenizer and the HF tokenizer disagree on this prompt")
+        offsets = [(0, 0)] * shift + [tuple(o) for o in encoded["offset_mapping"]]
+        with torch.no_grad():
+            record = trace_sample(lm.model, tracer, ids, offsets, prompt, sample["outputs"],
+                                  lm.tokenizer.decode, generate, lm._reset_eval_cache, args.max_new,
+                                  kind_of[np.asarray(ids, dtype=np.int64)])
+        record.update(task=args.task, length=args.length, oracle=args.oracle, index=sample["index"])
+        print(f"sample {sample['index']}: depth={record['depth']:.2f} correct={record['correct']} "
+              f"generated={record['generated'][:60]!r}", flush=True)
+        yield record
+
+
+def run_trace(args, rank, world_size):
+    hf_dir = _local_tokenizer_dir(args.hf_tokenizer)
+    if args.hf_tokenizer and hf_dir is None:
+        checked = ", ".join(map(str, _mount_candidates(args.hf_tokenizer)))
+        raise FileNotFoundError(f"No tokenizer.json or tokenizer.model at {checked}")
+    ev, lm = build_lm(args)
+    from transformers import AutoTokenizer
+    hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir or lm.tokenizer_dir)
+    if rank == 0 and not lm.log_kv_alpha_exact_tokens:
+        print("note: Alpha is off in this config; only needle fate is traced")
+    samples = list(ruler_samples(args, hf_tokenizer)) if rank == 0 else None
+    if world_size > 1:
+        shards = [samples[i::world_size] for i in range(world_size)] if rank == 0 else None
+        local = [None]
+        dist.scatter_object_list(local, shards, src=0)
+        samples = local[0]
+        print(f"rank {rank}/{world_size} on {args.device}: {len(samples)} samples", flush=True)
+
+    records = trace_records(args, ev, lm, hf_tokenizer, samples)
+    if world_size > 1:
+        gathered = [None] * world_size if rank == 0 else None
+        dist.gather_object(list(records), gathered, dst=0)
+        if rank != 0:
+            return
+        records = sorted((record for shard in gathered for record in shard), key=lambda record: record["index"])
+
+    saved = []
     with open(args.out, "w") as out:
-        for sample in ruler_samples(args, hf_tokenizer):
-            prefix = sample.get("gen_prefix") or ""
-            prompt = sample["input"] + (" " + prefix if prefix else "")  # lm-eval's plain-text context
-            ids = lm.tokenizer.encode(prompt).tolist()
-            encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
-            shift = len(ids) - len(encoded["input_ids"])
-            if shift < 0 or ids[shift:] != list(encoded["input_ids"]):
-                raise RuntimeError("the eval tokenizer and the HF tokenizer disagree on this prompt")
-            offsets = [(0, 0)] * shift + [tuple(o) for o in encoded["offset_mapping"]]
-            with torch.no_grad():
-                record = trace_sample(lm.model, tracer, ids, offsets, prompt, sample["outputs"],
-                                      lm.tokenizer.decode, generate, lm._reset_eval_cache, args.max_new,
-                                      kind_of[np.asarray(ids, dtype=np.int64)])
-            record.update(task=args.task, length=args.length, oracle=args.oracle, index=sample["index"])
+        for record in records:
             out.write(json.dumps(record) + "\n")
             out.flush()
-            records.append(record)
-            print(f"sample {sample['index']}: depth={record['depth']:.2f} correct={record['correct']} "
-                  f"generated={record['generated'][:60]!r}", flush=True)
-    summarize(records)
+            saved.append(record)
+    summarize(saved)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--config", required=True, help="experiment YAML, as for eval.sh")
+    p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*, either ModelArts mount)")
+    p.add_argument("--hf-tokenizer", help="HF tokenizer dir for sample generation (defaults to the model's tokenizer)")
+    p.add_argument("--task", choices=("niah_single_2", "niah_single_3"), default="niah_single_2")
+    p.add_argument("--length", type=int, default=32768)
+    p.add_argument("--samples", type=int, default=8, help="total samples across all ranks")
+    p.add_argument("--max-new", type=int, default=32)
+    p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
+    p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
+    p.add_argument("--out", default="niah_needle_trace.jsonl")
+    args = p.parse_args()
+
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    if world_size == 1:
+        run_trace(args, rank=0, world_size=1)
+        return
+    if torch.device(args.device).type == "cuda":
+        local_rank = int(os.environ["LOCAL_RANK"])
+        local_world_size = int(os.environ["LOCAL_WORLD_SIZE"])
+        visible = torch.cuda.device_count()
+        if local_world_size > visible:
+            p.error(f"torchrun launched {local_world_size} local ranks but only {visible} CUDA devices are visible")
+        torch.cuda.set_device(local_rank)
+        args.device = f"cuda:{local_rank}"
+    dist.init_process_group("gloo", timeout=timedelta(hours=12))
+    try:
+        run_trace(args, dist.get_rank(), dist.get_world_size())
+    finally:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
