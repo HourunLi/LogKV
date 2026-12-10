@@ -156,8 +156,8 @@ class Tracer:
         al.select_spans = lambda *args, **kwargs: _ACTIVE[0].select(*args, **kwargs)
 
     def select(self, k, v, old_spans, old_positions, new_positions, ends, old_width, budget, max_span,
-               *, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None):
-        cut = al.cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span)
+               *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None):
+        cut = al.cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens)
         if cut is None:
             return al._empty_selection(len(ends))
         scores = al.score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids,
@@ -176,7 +176,7 @@ class Tracer:
         if layer >= 0 and needle_spans and self.oracle(layer):
             for i in needle_spans:
                 chosen[i] = 1e30
-        selection = al.choose_spans(cut, chosen, budget)
+        selection = al.choose_spans(cut, chosen, budget, sink_tokens)
         if layer >= 0:
             self._record(layer, k, v, cut, old, span_pos, lengths, host, needle_spans, needle_tokens,
                          selection, centroids, centroid_valid, beta_novelty)
