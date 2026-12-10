@@ -53,6 +53,7 @@ INSTRUCTION_END = "\n"  # The RULER instruction is the first line of the prompt.
 SCORES = ("cache", "variance", "novelty_tok", "predict_key", "instruction", "rarity", "cue", "cue_guard", "query_cue", "literal")
 CUE_TOKENS = 64  # The diagnostic cue score's opening region (the cache uses its own setting).
 KEY_EMA_DECAY = 0.9  # predict_key: EMA weight on earlier keys (lambda^gap); most weight on the nearest.
+MODELARTS_MOUNTS = (Path("/home/ma-user/work/bucket-pangu-green/lihourun"), Path("/data/lihourun"))
 _ACTIVE: list = [None]  # The tracer the class-level patches report to.
 
 
@@ -333,6 +334,23 @@ def summarize(records, budgets=(256, 1024, 2048)):
             print(f"  {name:12s} median={int(np.median(first)):6d}  fraction that fits {fit}")
 
 
+def _mount_candidates(directory):
+    path = Path(os.path.expandvars(directory)).expanduser()
+    for root, alternate in (MODELARTS_MOUNTS, MODELARTS_MOUNTS[::-1]):
+        if path.is_relative_to(root):
+            return path, alternate / path.relative_to(root)
+    return (path,)
+
+
+def _local_tokenizer_dir(*directories):
+    for directory in directories:
+        if directory:
+            for path in _mount_candidates(directory):
+                if (path / "tokenizer.json").is_file() or (path / "tokenizer.model").is_file():
+                    return str(path)
+    return None
+
+
 def build_lm(args):
     ev = importlib.import_module("eval")
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
@@ -343,9 +361,18 @@ def build_lm(args):
         if name.startswith("log_kv_") and name in defaults:
             value = cfg.get(name)
             kwargs[name] = defaults[name] if value is None else value
-    checkpoint = ev._resolve_checkpoint_dir(args.checkpoint or cfg["save_path"])
+    candidates = _mount_candidates(args.checkpoint or cfg["save_path"])
+    for candidate in candidates:
+        checkpoint = ev._resolve_checkpoint_dir(str(candidate))
+        if (Path(checkpoint) / "lit_model.pth").is_file():
+            break
+    else:
+        checked = ", ".join(map(str, candidates))
+        raise FileNotFoundError(f"No lit_model.pth at {checked} or their step_* subdirectories. "
+                                "Pass --checkpoint with the weights directory on this machine.")
+    tokenizer_dir = _local_tokenizer_dir(cfg.get("tokenizer_dir"), checkpoint, cfg.get("ckpt_dir"))
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=cfg.get("config_overrides"),
-                    tokenizer_dir=cfg.get("tokenizer_dir"), **kwargs)
+                    tokenizer_dir=tokenizer_dir, **kwargs)
     return ev, lm
 
 
@@ -361,8 +388,8 @@ def ruler_samples(args, hf_tokenizer):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", required=True, help="experiment YAML, as for eval.sh")
-    p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*)")
-    p.add_argument("--hf-tokenizer", required=True, help="HF tokenizer dir used by lm-eval to build samples")
+    p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*, either ModelArts mount)")
+    p.add_argument("--hf-tokenizer", help="HF tokenizer dir for sample generation (defaults to the model's tokenizer)")
     p.add_argument("--task", choices=("niah_single_2", "niah_single_3"), default="niah_single_2")
     p.add_argument("--length", type=int, default=32768)
     p.add_argument("--samples", type=int, default=8)
@@ -372,9 +399,13 @@ def main():
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
 
-    from transformers import AutoTokenizer
-    hf_tokenizer = AutoTokenizer.from_pretrained(args.hf_tokenizer)
+    hf_dir = _local_tokenizer_dir(args.hf_tokenizer)
+    if args.hf_tokenizer and hf_dir is None:
+        checked = ", ".join(map(str, _mount_candidates(args.hf_tokenizer)))
+        raise FileNotFoundError(f"No tokenizer.json or tokenizer.model at {checked}")
     ev, lm = build_lm(args)
+    from transformers import AutoTokenizer
+    hf_tokenizer = AutoTokenizer.from_pretrained(hf_dir or lm.tokenizer_dir)
     if not getattr(lm, "log_kv_alpha_exact_tokens", 0):
         print("note: Alpha is off in this config; only needle fate is traced")
     tracer = Tracer(args.oracle, lm.tokenizer.gamma_literal_texts)
