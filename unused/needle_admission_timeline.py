@@ -66,6 +66,9 @@ def main():
     args = p.parse_args()
 
     b = load(args.run)
+    if b and "layers" not in next(iter(b.values())):
+        p.error("this run has no per-flush timeline (looks like an --admission-ab file). Re-run the trace "
+                "with --admission-score predict_key, and once with cache for --baseline.")
     if args.regressions:
         regressions = [int(x) for x in args.regressions.split(",")]
     elif args.baseline:

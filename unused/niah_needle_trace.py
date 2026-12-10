@@ -482,7 +482,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
         sample_args = (lm.model, tracer, ids, offsets, prompt, sample["outputs"], lm.tokenizer.decode,
                        generate, lm._reset_eval_cache, args.max_new, kind_of[np.asarray(ids, dtype=np.int64)])
         with torch.no_grad():
-            tracer.admission_score = "cache"
+            tracer.admission_score = "cache" if args.admission_ab else args.admission_score
             record = trace_sample(*sample_args)
             if args.admission_ab:
                 tracer.admission_score = "predict_key"
@@ -568,6 +568,8 @@ def main():
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     p.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
+    p.add_argument("--admission-score", choices=("cache", "predict_key"), default="cache",
+                   help="non-AB: score that drives exact-pool selection; records the per-flush needle timeline")
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
