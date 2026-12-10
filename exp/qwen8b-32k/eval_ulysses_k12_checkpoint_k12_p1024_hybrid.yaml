@@ -1,0 +1,8 @@
+config: eval_ulysses_copy_pool_k12_p0_per_token.yaml
+eval_tag: ulysses_k12_checkpoint_k12_p1024_hybrid
+log_kv_alpha_exact_tokens: 1024
+log_kv_alpha_hybrid: true
+log_kv_beta_novelty: true
+# K * B_prime = 8736 across the three routes. Reserve room for Alpha's exact pool
+# within the direct-int8 byte ceiling at each of the six evaluation lengths.
+log_kv_B_prime: 728

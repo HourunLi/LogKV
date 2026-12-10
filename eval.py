@@ -1274,6 +1274,7 @@ class LogKVLM(LM):
         arch_name: str | None = None,
         ulysses_size: int = 1,
         eval_prefill_chunk: int | None = None,
+        log_kv_alpha_hybrid: bool = False,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1320,6 +1321,9 @@ class LogKVLM(LM):
         self.log_kv_semantic_replay_updates = log_kv_semantic_replay_updates
         self.log_kv_alpha_exact_tokens = log_kv_alpha_exact_tokens
         self.log_kv_alpha_span_max_tokens = log_kv_alpha_span_max_tokens
+        self.log_kv_alpha_hybrid = log_kv_alpha_hybrid
+        if log_kv_alpha_hybrid and (log_kv_dense_mode or swa_window_size is not None or not log_kv_alpha_exact_tokens):
+            raise ValueError("log_kv_alpha_hybrid requires the Alpha span pool during evaluation")
         self.log_kv_beta_novelty = bool(log_kv_beta_novelty)
         self.log_kv_beta_adaptive_merge = bool(log_kv_beta_adaptive_merge)
         self.log_kv_gamma_level0_reinsert = bool(log_kv_gamma_level0_reinsert)
@@ -1521,6 +1525,7 @@ class LogKVLM(LM):
             semantic_replay_updates=self.log_kv_semantic_replay_updates,
             alpha_exact_tokens=self.log_kv_alpha_exact_tokens,
             alpha_span_max_tokens=self.log_kv_alpha_span_max_tokens,
+            alpha_hybrid=self.log_kv_alpha_hybrid,
             beta_novelty=self.log_kv_beta_novelty,
             beta_adaptive_merge=self.log_kv_beta_adaptive_merge,
             gamma_level0_reinsert=self.log_kv_gamma_level0_reinsert,
@@ -2475,6 +2480,7 @@ def main(
     config: str | None = None,
     # Base architecture for legacy checkpoints without model_config.yaml; never inferred from experiment tags.
     arch_name: str | None = None,
+    log_kv_alpha_hybrid: bool = False,
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2531,6 +2537,7 @@ def main(
     log_kv_semantic_replay_updates = bool(_o("log_kv_semantic_replay_updates", log_kv_semantic_replay_updates))
     log_kv_alpha_exact_tokens = int(_o("log_kv_alpha_exact_tokens", log_kv_alpha_exact_tokens))
     log_kv_alpha_span_max_tokens = int(_o("log_kv_alpha_span_max_tokens", log_kv_alpha_span_max_tokens))
+    log_kv_alpha_hybrid = bool(_o("log_kv_alpha_hybrid", log_kv_alpha_hybrid))
     log_kv_beta_novelty = bool(_o("log_kv_beta_novelty", log_kv_beta_novelty))
     log_kv_beta_adaptive_merge = bool(_o("log_kv_beta_adaptive_merge", log_kv_beta_adaptive_merge))
     log_kv_gamma_level0_reinsert = bool(_o("log_kv_gamma_level0_reinsert", log_kv_gamma_level0_reinsert))
@@ -2751,6 +2758,7 @@ def main(
             log_kv_semantic_replay_updates=log_kv_semantic_replay_updates,
             log_kv_alpha_exact_tokens=log_kv_alpha_exact_tokens,
             log_kv_alpha_span_max_tokens=log_kv_alpha_span_max_tokens,
+            log_kv_alpha_hybrid=log_kv_alpha_hybrid,
             log_kv_beta_novelty=log_kv_beta_novelty,
             log_kv_beta_adaptive_merge=log_kv_beta_adaptive_merge,
             log_kv_gamma_level0_reinsert=log_kv_gamma_level0_reinsert,
@@ -2942,6 +2950,7 @@ def main(
                     "log_kv_semantic_replay_updates": log_kv_semantic_replay_updates,
                     "log_kv_alpha_exact_tokens": log_kv_alpha_exact_tokens,
                     "log_kv_alpha_span_max_tokens": log_kv_alpha_span_max_tokens,
+                    "log_kv_alpha_hybrid": log_kv_alpha_hybrid,
                     "log_kv_beta_novelty": log_kv_beta_novelty,
                     "log_kv_beta_adaptive_merge": log_kv_beta_adaptive_merge,
                     "log_kv_gamma_level0_reinsert": log_kv_gamma_level0_reinsert,

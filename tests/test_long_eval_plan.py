@@ -89,6 +89,25 @@ def _overrides(pass_args):
     return json.loads(pass_args.split(" ", 1)[1].rsplit(" --limit ", 1)[0])
 
 
+@pytest.mark.parametrize(("clusters", "width"), [(12, 728), (24, 364), (48, 182)])
+def test_k12_checkpoint_hybrid_long_eval_launch(tmp_path, clusters, width):
+    tag = f"ulysses_k12_checkpoint_k{clusters}_p1024_hybrid"
+    config = ROOT / "exp/qwen8b-32k" / f"eval_{tag}.yaml"
+    done, passes = _launcher(tmp_path, config)
+    assert done.returncode == 0, done.stderr
+    assert [out.split("/")[-1] for out, *_ in passes] == [
+        "long32k", "long64k", "long128k", "long256k", "long512k", "long1m",
+    ]
+    for out, _, _, _, _, _, args in passes:
+        assert f"/qwen8b-256k-ulysses-k12-gb8-2k/evaluate/{tag}/" in out
+        assert "--log_kv_alpha_hybrid true" in args
+        assert "--log_kv_alpha_exact_tokens 1024" in args
+        assert "--log_kv_copy_pool_tokens 0" in args
+        assert f"--log_kv_cluster_k_max {clusters}" in args
+        assert f"--log_kv_B_prime {width}" in args
+        assert "--ulysses_size 1" in args
+
+
 def test_the_launcher_runs_one_pass_per_length(tmp_path):
     config = tmp_path / "long.yaml"
     config.write_text("checkpoint_dir: /ckpt\noutput_path: /out\neval_lengths: [32k, 64k, 128k, 256k]\nlimit: 100\n"

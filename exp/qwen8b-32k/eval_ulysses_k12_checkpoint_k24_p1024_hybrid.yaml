@@ -1,0 +1,4 @@
+config: eval_ulysses_k12_checkpoint_k12_p1024_hybrid.yaml
+eval_tag: ulysses_k12_checkpoint_k24_p1024_hybrid
+log_kv_cluster_k_max: 24
+log_kv_B_prime: 364

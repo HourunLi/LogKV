@@ -793,8 +793,56 @@ def add_cue_values(cut, host_scores, stream, stops, *, new_values=None, old_widt
     return (np.asarray(host_scores, dtype=np.float64) + np.concatenate(values)).tolist() if values else list(host_scores)
 
 
+def _predict_key_error(keys, positions):
+    """Energy-normalized Key error against the causal EMA over earlier candidates."""
+    order = np.argsort(positions, kind="stable")
+    inverse = np.empty_like(order)
+    inverse[order] = np.arange(len(order))
+    keys = keys.float().index_select(1, torch.as_tensor(order, device=keys.device))
+    length = keys.size(1)
+    decay, block = 0.9, 128
+    padded = torch.nn.functional.pad(keys, (0, 0, 0, (-length) % block))
+    blocks = padded.unflatten(1, (-1, block))
+    # Scale cumsums within blocks to avoid overflow on long candidate lists.
+    weights = (decay ** torch.arange(block, device=keys.device, dtype=keys.dtype))[:, None]
+    prefix = (blocks / weights).cumsum(dim=2) * weights
+    blocks_ids = torch.arange(blocks.size(1), device=keys.device)
+    distance = blocks_ids[:, None] - blocks_ids[None, :]
+    block_weights = torch.where(distance > 0, decay ** ((distance - 1).clamp_min(0) * block).float(), 0.)
+    history = torch.einsum("ij,gjd->gid", block_weights, prefix[:, :, -1])
+    local = torch.cat((torch.zeros_like(prefix[:, :, :1]), prefix[:, :, :-1]), dim=2)
+    prediction = (local + history[:, :, None] * weights).flatten(1, 2)[:, :length]
+    normalization = (1. - decay ** torch.arange(length, device=keys.device, dtype=keys.dtype)) / (1. - decay)
+    prediction = prediction / normalization.clamp_min(1.)[None, :, None]
+    error = (keys - prediction).square().mean(-1) / keys.square().mean(-1).clamp_min(1e-12)
+    error[:, 0] = 0.
+    return error.index_select(1, torch.as_tensor(inverse, device=keys.device))
+
+
+def predict_key_order_scores(k, cut):
+    """Predictive order for Alpha spans. Average the top token quarter and top two KV groups."""
+    result = []
+    for row, (positions, tokens, lengths) in enumerate(zip(cut.positions, cut.token_rows, cut.length_rows)):
+        if not len(lengths):
+            continue
+        indices = torch.as_tensor(tokens, device=k.device)
+        error = _predict_key_error(k[row].index_select(1, indices), positions[tokens])
+        sizes = torch.as_tensor(lengths, device=k.device)
+        starts = sizes.cumsum(0) - sizes
+        offsets = torch.arange(int(lengths.max()), device=k.device)
+        gather = (starts[:, None] + offsets).clamp_max(len(tokens) - 1)
+        candidates = error[:, gather].masked_fill(offsets >= sizes[:, None], -torch.inf)
+        quota = (sizes // 4).clamp_min(1)
+        top = candidates.topk(max(1, int(lengths.max()) // 4), dim=-1).values
+        top = top.masked_fill(offsets[:top.size(-1)] >= quota[:, None], 0.)
+        per_group = top.sum(-1) / quota
+        result.append(per_group.topk(min(2, error.size(0)), dim=0).values.mean(0))
+    return torch.cat(result)
+
+
 def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width, budget, max_span,
-                 *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None):
+                 *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None,
+                 hybrid=False):
     """Indices refer to [padded old pool | current flush], shared across KV groups.
 
     A final unfinished span is mandatory until a boundary or the length cap.
@@ -808,10 +856,16 @@ def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width,
         return _empty_selection(len(ends))
     scores = score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids, centroid_valid=centroid_valid,
                          retention=retention)
-    scores = scores.cpu().tolist()
+    order_scores = None
+    if hybrid:
+        scores, order_scores = torch.stack((scores, predict_key_order_scores(k, cut))).cpu().tolist()
+    else:
+        scores = scores.cpu().tolist()
     if cues is not None:
         scores = add_cue_values(cut, scores, *cues)
-    return choose_spans(cut, scores, budget, sink_tokens)
+        if order_scores is not None:
+            order_scores = add_cue_values(cut, order_scores, *cues)
+    return choose_spans(cut, scores, budget, sink_tokens, order_scores=order_scores)
 
 
 def cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens=0):

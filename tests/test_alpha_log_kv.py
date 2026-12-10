@@ -168,6 +168,23 @@ def test_predict_key_admission_changes_selection_without_a_needle():
     assert tracer.select(*candidates, sink_tokens=1).keep == [[0, 4]]
 
 
+def test_hybrid_order_scores_match_the_diagnostic_across_ema_blocks():
+    import numpy as np
+
+    from litgpt.alpha_log_kv import SpanCut, predict_key_order_scores
+    from unused.niah_needle_trace import _predict_key_span_scores
+
+    generator = torch.Generator().manual_seed(17)
+    keys = torch.randn(1, 4, 323, 16, generator=generator)
+    lengths = np.array([1, 4, 63, 64, 64, 64, 63])
+    positions = torch.randperm(323, generator=generator).numpy()
+    cut = SpanCut([positions], [np.arange(323)], [lengths], [np.zeros(len(lengths), dtype=bool)],
+                  [np.ones(len(lengths), dtype=bool)])
+    expected = _predict_key_span_scores(keys[0], positions, lengths.tolist())
+    actual = predict_key_order_scores(keys, cut)
+    torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-6)
+
+
 def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
     from hashlib import sha256
 

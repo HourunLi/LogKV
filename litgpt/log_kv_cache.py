@@ -747,6 +747,7 @@ class LogStructuredKVCache(nn.Module):
         copy_pool_tokens: int = 0,
         copy_pool_policy: str = "per_token",
         copy_pool_seed: int = 0,
+        alpha_hybrid: bool = False,
     ) -> None:
         super().__init__()
 
@@ -762,6 +763,10 @@ class LogStructuredKVCache(nn.Module):
         self.allocate_second_order = bool(allocate_second_order)
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
+        self.alpha_hybrid = alpha_hybrid
+        if alpha_hybrid and (not semantic_clusters or not alpha_exact_tokens or group_budgets_path
+                             or gamma_query_pool_tokens or copy_pool_tokens):
+            raise ValueError("Alpha hybrid requires the standard semantic span pool")
         self.copy_pool_tokens = copy_pool_tokens
         self.copy_pool_policy = copy_pool_policy
         self.copy_pool_seed = copy_pool_seed
@@ -4334,7 +4339,7 @@ class LogStructuredKVCache(nn.Module):
         """
         from litgpt.alpha_log_kv import cut_spans, score_spans
         self._alpha_prefetch = None
-        if self.group_budgets:
+        if self.group_budgets or self.alpha_hybrid:
             return
         take = self.semantic_flush_granularity
         cuda = self.recent_k_raw.is_cuda
@@ -4674,7 +4679,7 @@ class LogStructuredKVCache(nn.Module):
                                             positions_host, span_ends, old_width, self.alpha_exact_tokens,
                                             self.alpha_span_max_tokens, sink_tokens=self.sink_tokens, beta_novelty=self.beta_novelty,
                                             centroids=self.centroid, centroid_valid=self.alive, cues=cues,
-                                            retention=self._retention_for_selection())
+                                            retention=self._retention_for_selection(), hybrid=self.alpha_hybrid)
 
         counts = list(map(len, selected.archive))
         width = max(counts, default=0)

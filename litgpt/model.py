@@ -649,6 +649,7 @@ class GPT(nn.Module):
         copy_pool_tokens: int = 0,
         copy_pool_policy: str = "per_token",
         copy_pool_seed: int = 0,
+        alpha_hybrid: bool = False,
     ) -> None:
         """Initialize log-structured KV caches for all attention layers.
 
@@ -762,6 +763,7 @@ class GPT(nn.Module):
                 retention_head=retention_head,
                 copy_pool_tokens=copy_pool_tokens,
                 copy_pool_policy=copy_pool_policy,
+                alpha_hybrid=alpha_hybrid,
                 copy_pool_seed=copy_pool_seed,
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
@@ -1880,6 +1882,7 @@ class CausalSelfAttention(nn.Module):
         copy_pool_tokens: int = 0,
         copy_pool_policy: str = "per_token",
         copy_pool_seed: int = 0,
+        alpha_hybrid: bool = False,
     ) -> "LogStructuredKVCache":
         """Build a log-structured KV cache with strict O(B * log(N)) memory.
 
@@ -1955,6 +1958,7 @@ class CausalSelfAttention(nn.Module):
             semantic_replay_updates=semantic_replay_updates,
             alpha_exact_tokens=alpha_exact_tokens,
             alpha_span_max_tokens=alpha_span_max_tokens,
+            alpha_hybrid=alpha_hybrid,
             beta_novelty=beta_novelty,
             beta_adaptive_merge=beta_adaptive_merge,
             gamma_level0_reinsert=gamma_level0_reinsert,
