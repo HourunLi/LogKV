@@ -175,12 +175,18 @@ def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
 
     prompt = "Example answer prefix"
     original = dict(index=7, prompt_hash=sha256(prompt.encode()).hexdigest(), target=["7"],
-                    cache={"correct": True}, predict_key={"correct": False})
+                    cache={"correct": True, "value_full_layers": [2, 4]},
+                    predict_key={"correct": True, "value_full_layers": [2, 6]})
+    only_accuracy_loss = dict(index=8, prompt_hash="not archived",
+                              cache={"correct": True, "value_full_layers": [2]},
+                              predict_key={"correct": False, "value_full_layers": [2]})
     wrong = dict(index=7, prompt="Different prompt")
     with pytest.raises(ValueError, match=r"did not match for samples \[7\]"):
         match_replay_prompts([original], [wrong])
     same = dict(index=12, input="Example answer", gen_prefix="prefix")
-    assert match_replay_prompts([original], [wrong, same])[0]["prompt"] == prompt
+    replay, = match_replay_prompts([original, only_accuracy_loss], [wrong, same])
+    assert replay["prompt"] == prompt
+    assert replay["lost_layers"] == [4]
 
     events = [dict(flush_end=15, offered=[10, 11], pool_before=[], pool_after=[11]),
               dict(flush_end=23, offered=[], pool_before=[11], pool_after=[])]

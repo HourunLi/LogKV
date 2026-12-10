@@ -26,8 +26,8 @@ YAML. For each sample it reports:
 Score prefetching is disabled while tracing so that every selection runs inside the route.
 With --admission-ab, each prompt runs with the native selector and with predict_key scoring
 all candidate spans. Both runs use the same Alpha budget and start with an empty cache.
-Use --replay-ab AB.jsonl to trace answer tokens during predict_key prefill on the original
-regressions, restricted to layers where only cache kept the entire answer. Older A/B files
+Use --replay-ab AB.jsonl to trace answer tokens during predict_key prefill in every layer
+where only cache kept the entire answer, regardless of answer correctness. Older A/B files
 can be paired with --prompts INPUT.jsonl (original RULER rows or rows with a rendered `prompt`).
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
@@ -521,18 +521,22 @@ def read_jsonl(path):
 
 
 def match_replay_prompts(original, candidates):
-    regressions = [row for row in original if row["cache"]["correct"] and not row["predict_key"]["correct"]]
+    losses = []
+    for row in original:
+        layers = sorted(set(row["cache"]["value_full_layers"]) - set(row["predict_key"]["value_full_layers"]))
+        if layers:
+            losses.append((row, layers))
     prompts = {}
     for sample in candidates:
         prompt = render_prompt(sample)
         prompts[hashlib.sha256(prompt.encode()).hexdigest()] = prompt
-    missing = [row["index"] for row in regressions if row["prompt_hash"] not in prompts]
+    missing = [row["index"] for row, _ in losses if row["prompt_hash"] not in prompts]
     if missing:
         raise ValueError(f"Original prompt_hash did not match for samples {missing}. "
                          "Provide the original prompt text or RULER rows via --prompts. "
                          "Legacy A/B JSONL stores only hashes, and legacy prompt generation may be unseeded.")
-    return [dict(index=row["index"], prompt=prompts[row["prompt_hash"]], outputs=row["target"], original=row)
-            for row in regressions]
+    return [dict(index=row["index"], prompt=prompts[row["prompt_hash"]], outputs=row["target"],
+                 original=row, lost_layers=layers) for row, layers in losses]
 
 
 def trace_records(args, ev, lm, hf_tokenizer, samples):
@@ -565,10 +569,8 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                 original = sample["original"]
                 if len(ids) != original["tokens"]:
                     raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
-                lost = sorted(set(original["cache"]["value_full_layers"]) -
-                              set(original["predict_key"]["value_full_layers"]))
                 tracer.admission_score = "predict_key"
-                exact, layers = trace_sample(*sample_args, lost_layers=lost)
+                exact, layers = trace_sample(*sample_args, lost_layers=sample["lost_layers"])
                 if exact != original["predict_key"]["value_exact_per_layer"]:
                     raise RuntimeError(f"sample {sample['index']}: prefill did not reproduce original retention: "
                                        f"expected {original['predict_key']['value_exact_per_layer']}, got {exact}")
@@ -651,6 +653,7 @@ def run_trace(args, rank, world_size):
                 samples = match_replay_prompts(original, samples)
         if args.replay_ab:
             print(f"Matched original prompt hashes for samples {[s['index'] for s in samples]}", flush=True)
+            print(f"Tracing {sum(len(s['lost_layers']) for s in samples)} lost full-answer sample-layers", flush=True)
         elif args.admission_ab and len(samples) != args.samples:
             raise RuntimeError(f"expected {args.samples} paired samples, got {len(samples)}")
     if world_size > 1:
@@ -710,7 +713,7 @@ def main():
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--admission-ab", action="store_true", help="compare actual cache and predict_key span admission")
-    mode.add_argument("--replay-ab", help="trace original A/B regressions by prompt hash, only in lost full-answer layers")
+    mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--admission-score", choices=("cache", "predict_key"), default="cache",
                    help="non-AB: score that drives exact-pool selection; records the per-flush needle timeline")
