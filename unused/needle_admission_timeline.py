@@ -17,6 +17,13 @@ Give the predict_key (B) run; optionally the baseline (A) run to pick regression
 the needle's rank under a chosen score and the candidate count, to show the pool pressure.
 
     python unused/needle_admission_timeline.py predict_key.jsonl --baseline cache.jsonl --score predict_key
+
+Use --layer-gains to screen layers where only predict_key kept the complete answer after prefill:
+
+    python unused/needle_admission_timeline.py predict_key.jsonl --baseline cache.jsonl --layer-gains
+
+An --admission-ab archive can replace predict_key.jsonl in this mode. Without the cache trace,
+the archive identifies the gained layers but cannot supply their flush rankings.
 """
 from __future__ import annotations
 
@@ -26,9 +33,13 @@ import statistics as st
 from collections import Counter
 
 
-def load(path):
-    with open(path) as f:
-        return {r["index"]: r for r in (json.loads(line) for line in f if line.strip())}
+def load(path, *, strict=False):
+    with open(path, encoding="utf-8") as src:
+        rows = [json.loads(line) for line in src if line.strip()]
+    by_index = {row["index"]: row for row in rows}
+    if strict and (not rows or len(by_index) != len(rows)):
+        raise ValueError(f"{path}: expected nonempty JSONL with unique sample indices")
+    return by_index
 
 
 def is_correct(record) -> bool:
@@ -56,14 +67,105 @@ def classify(layer):
     return "admitted_then_evicted", (drop if drop is not None else len(flushes) - 1)
 
 
+def answer_retention(record):
+    layers = {row["layer"]: row for row in record["layers"]}
+    if not layers or len(layers) != len(record["layers"]):
+        raise ValueError("expected a complete trace with unique layer indices")
+    value_tokens = {row["value_tokens"] for row in layers.values()}
+    if len(value_tokens) != 1 or min(value_tokens) <= 0:
+        raise ValueError("expected the same positive answer token count in every layer")
+    return value_tokens.pop(), {i: row["value_exact"] for i, row in layers.items()}
+
+
+def first_needle_miss(layer):
+    # The saved ranks concern spans overlapping the needle, whose non-answer tokens can also be lost.
+    return next((flush for flush in layer["flushes"] if not flush["needle_kept"]), {})
+
+
+def screen_layer_gains(run, baseline):
+    archived = "predict_key" in next(iter(run.values()))
+    if baseline is None and not archived:
+        raise ValueError("--layer-gains needs --baseline CACHE.jsonl when run is a predict_key timeline")
+    if baseline is not None and baseline.keys() != run.keys():
+        raise ValueError("cache and predict_key inputs must cover the same sample indices")
+
+    rows = []
+    for index, pred in sorted(run.items()):
+        cache = baseline[index] if baseline is not None else None
+        try:
+            for record in (cache, pred):
+                if record is not None and (record.get("oracle", "none") != "none"
+                                           or record.get("alpha_exact_tokens", 1024) != 1024):
+                    raise ValueError("expected answers traced at P1024 without oracle selection")
+            if cache is not None:
+                for field in ("task", "length", "tokens", "prompt_hash", "checkpoint"):
+                    if field in cache and field in pred and cache[field] != pred[field]:
+                        raise ValueError(f"cache and predict_key disagree on {field}")
+            if archived:
+                if pred.get("second_arm", "predict_key") != "predict_key" or pred["alpha_exact_tokens"] != 1024:
+                    raise ValueError("expected a P1024 cache versus pure predict_key A/B archive")
+                gained = sorted(set(pred["predict_key"]["value_full_layers"]) - set(pred["cache"]["value_full_layers"]))
+                if cache is not None:
+                    exact = pred["cache"]["value_exact_per_layer"]
+                    if answer_retention(cache) != (pred["cache"]["value_tokens"], dict(enumerate(exact))):
+                        raise ValueError("cache timeline differs from the archived cache answer retention")
+                    if (cache["value"] not in pred["target"] or cache["depth"] != pred["cache"]["depth"]
+                            or is_correct(cache) != is_correct(pred["cache"])):
+                        raise ValueError("cache timeline differs from the archived answer, depth or correctness")
+            else:
+                if (cache["value"], cache["depth"]) != (pred["value"], pred["depth"]):
+                    raise ValueError("cache and predict_key disagree on answer or depth")
+                cache_tokens, cache_exact = answer_retention(cache)
+                pred_tokens, pred_exact = answer_retention(pred)
+                if cache_tokens != pred_tokens or cache_exact.keys() != pred_exact.keys():
+                    raise ValueError("cache and predict_key disagree on answer token count or layer indices")
+                gained = sorted(i for i in pred_exact if pred_exact[i] == pred_tokens and cache_exact[i] < cache_tokens)
+
+            cache_layers = {row["layer"]: row for row in cache["layers"]} if cache is not None else {}
+            for i in gained:
+                flush = first_needle_miss(cache_layers[i]) if cache is not None else {}
+                ranks, needed = flush.get("ranks", {}), flush.get("tokens_needed", {})
+                rows.append((index, i, flush.get("flush_end"), flush.get("candidates"), ranks.get("cache"),
+                             ranks.get("predict_key"), needed.get("cache"), needed.get("predict_key")))
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"sample {index}: {exc}. Use whole-needle traces for --baseline.") from exc
+
+    if baseline is None:
+        print("Cache flush rankings unavailable. Supply the corresponding --baseline cache timeline.")
+    elif any("prompt_hash" not in pred or "prompt_hash" not in baseline[i] for i, pred in run.items()):
+        print("Legacy timeline without prompt_hash: paired by sample index and checked shared sample fields.")
+    print("Ranks/tokens_needed at the first cache flush with needle_kept=false (proxy for answer loss).")
+    print("sample\tlayer\tflush_end\tcandidates\tcache_rank\tpredict_key_rank\tcache_tokens_needed"
+          "\tpredict_key_tokens_needed\tfits_P1024")
+    counts = Counter()
+    for row in rows:
+        needed = row[-1]
+        fit = "unknown" if needed is None else "yes" if needed <= 1024 else "no"
+        counts[fit] += 1
+        print("\t".join("NA" if cell is None else str(cell) for cell in (*row, fit)))
+    print(f"\nSamples={len(run)}; gained full-answer sample-layers={len(rows)}")
+    print(f"P1024 ranking estimate: fits={counts['yes']}  exceeds={counts['no']}  unknown={counts['unknown']}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("run", help="the predict_key (B) niah_needle_trace JSONL")
-    p.add_argument("--baseline", help="the cache (A) JSONL; regressions = correct in A, wrong in B")
+    p.add_argument("run", help="the predict_key (B) niah_needle_trace JSONL or an A/B archive with --layer-gains")
+    p.add_argument("--baseline", help="the cache (A) whole-needle timeline")
     p.add_argument("--regressions", help="comma-separated sample indices, if no baseline is given")
     p.add_argument("--score", default="predict_key", help="score whose needle rank to show at an eviction")
     p.add_argument("--per-layer", action="store_true", help="also print every regression sample-layer")
+    p.add_argument("--layer-gains", action="store_true", help="screen predict_key-only full-answer layers at P1024")
     args = p.parse_args()
+
+    if args.layer_gains:
+        if args.regressions:
+            p.error("--layer-gains compares all samples and cannot be combined with --regressions")
+        try:
+            screen_layer_gains(load(args.run, strict=True),
+                               load(args.baseline, strict=True) if args.baseline else None)
+        except (OSError, ValueError, KeyError) as exc:
+            p.error(str(exc))
+        return
 
     b = load(args.run)
     if b and "layers" not in next(iter(b.values())):
