@@ -281,6 +281,30 @@ def test_first_admission_uses_real_whole_span_swap_cost_for_both_scores():
     assert cache["kept"] and cache["eviction_cost"] == pytest.approx(.66)
 
 
+@pytest.mark.parametrize("score, closed, answer_span, reason, margin", [
+    (.5, True, 1, "score_threshold", -1.5),
+    (.1, True, 0, "evicted", 1.14),
+    (.1, False, 0, "capacity", None),
+])
+def test_cache_swap_trace_captures_native_rejection_or_eviction(score, closed, answer_span, reason, margin):
+    import numpy as np
+
+    from litgpt.alpha_log_kv import choose_spans, cut_spans
+    from unused.niah_needle_trace import describe_cache_miss
+
+    cut = cut_spans([[(6, True)]], [list(range(6))], [[10, 11]], [[False, closed]], 6, 64)
+    trace = []
+    selection = choose_spans(cut, [score, .9], 6, diagnostics=trace)
+    assert selection.keep == choose_spans(cut, [score, .9], 6).keep
+    spans = [np.arange(6), np.array([10, 11])]
+    miss, = describe_cache_miss(spans, cut.old_rows[0], [answer_span], {int(spans[answer_span][0])}, selection, trace[0])
+    assert miss["reason"] == reason
+    assert miss["score_margin"] == pytest.approx(margin)
+    assert miss["room_tokens"] == (4 if reason == "capacity" else 0)
+    assert miss["trimmed_for_mandatory"] == (reason == "capacity")
+    assert [v["positions"] for v in miss["victims"]] == ([] if reason == "capacity" else [list(range(6))])
+
+
 def test_hybrid_archived_ab_validates_prompt_hash_and_pairs_results(capsys):
     from hashlib import sha256
 

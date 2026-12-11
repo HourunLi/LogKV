@@ -36,6 +36,8 @@ and compare both scores on the exact candidates at each recorded rejection.
 Use --replay-cache-gains AB.jsonl for a cache-only prefill on prompts where predict_key kept
 the full answer in additional layers. Record both ranks at the first answer-token miss in each
 such layer, and report how often the predictive density order fits the archived P1024 budget.
+Add --cache-gain-timeline TIMELINE.jsonl to replay only the saved P1024 crossovers and any
+--control-layer SAMPLE LAYER pairs. Record the native selector's actual swaps at the saved miss.
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
@@ -52,6 +54,7 @@ import json
 import math
 import os
 import re
+import statistics
 import sys
 from collections import Counter
 from datetime import timedelta
@@ -117,6 +120,15 @@ def _predict_key_span_scores(keys, positions, lengths):
     return _top_groups(_top_quarter(_predict_key_error(keys, positions), lengths))
 
 
+def swap_attempt_details(span, attempt, spans, old, densities):
+    total_score = densities[span] * len(spans[span])
+    victims = [dict(span=i, positions=spans[i], incumbent=bool(old[i]), cost=densities[i] * len(spans[i]))
+               for i in attempt["victims"]]
+    return dict(room_tokens=attempt["room"], available_tokens=attempt["available"], victims=victims,
+                eviction_cost=attempt["cost"], score_margin=total_score - attempt["cost"],
+                accepted=attempt["accepted"])
+
+
 def compare_admission(cut, predict_scores, cache_scores, budget, sink_tokens, answer_positions):
     lengths = cut.length_rows[0].tolist()
     positions = cut.positions[0][cut.token_rows[0]]
@@ -144,11 +156,7 @@ def compare_admission(cut, predict_scores, cache_scores, budget, sink_tokens, an
                           total_score=total_score, kept=kept)
             attempt = attempts.get(i)
             if attempt is not None:
-                victims = [dict(span=j, positions=spans[j], incumbent=bool(cut.old_rows[0][j]),
-                                cost=densities[j] * lengths[j]) for j in attempt["victims"]]
-                detail.update(room_tokens=attempt["room"], available_tokens=attempt["available"], victims=victims,
-                              eviction_cost=attempt["cost"], score_margin=total_score - attempt["cost"],
-                              accepted=attempt["accepted"])
+                detail.update(swap_attempt_details(i, attempt, spans, cut.old_rows[0], densities))
                 if not attempt["accepted"]:
                     detail["rejection"] = "capacity" if attempt["available"] < lengths[i] else "score_threshold"
                 if attempt["accepted"] and not kept:
@@ -156,6 +164,35 @@ def compare_admission(cut, predict_scores, cache_scores, budget, sink_tokens, an
                                                        if swap["accepted"] and i in swap["victims"])
             target[policy] = detail
     return selections["predict_key"], list(targets.values())
+
+
+def describe_cache_miss(span_pos, old, answer_spans, answers, selection, diagnostics):
+    spans = [p.tolist() for p in span_pos]
+    selected = set(selection.positions[0])
+    attempts, densities = diagnostics["attempts"], diagnostics["densities"]
+    misses = []
+    for span in answer_spans:
+        lost = (answers - selected).intersection(spans[span])
+        if not lost:
+            continue
+        evictor = next((i for i, a in attempts.items() if a["accepted"] and span in a["victims"]), None)
+        trigger = span if evictor is None else evictor
+        attempt = attempts[trigger]
+        if evictor is not None:
+            reason = "evicted"
+        elif attempt["available"] < len(spans[span]):
+            reason = "capacity"
+        else:
+            reason = "score_threshold"
+        detail = swap_attempt_details(trigger, attempt, spans, old, densities)
+        if reason == "capacity":
+            detail["score_margin"] = None
+        # An incumbent appears in the attempt order only if the mandatory tail displaced it first.
+        misses.append(dict(answer_span=span, answer_positions=sorted(lost), answer_incumbent=bool(old[span]),
+                           trimmed_for_mandatory=bool(old[span] and span in attempts),
+                           reason=reason, trigger_span=trigger, trigger_positions=spans[trigger],
+                           **detail))
+    return misses
 
 
 class Tracer:
@@ -169,6 +206,7 @@ class Tracer:
         self.selection_flushes = 0
         self.answer_trace = {}
         self.cache_gain_layers = None
+        self.cache_gain_targets = {}
         self.answer_positions = set()
         self.admission_targets = {}
         self.admission_decisions = {}
@@ -304,10 +342,15 @@ class Tracer:
         if layer >= 0 and needle_spans and self.oracle(layer):
             for i in needle_spans:
                 chosen[i] = 1e30
-        selection = al.choose_spans(cut, chosen, budget, sink_tokens, order_scores=order_scores)
+        saved_miss = self.cache_gain_targets.get(layer, {}).get("first_answer_miss")
+        diagnostics = [] if needle_spans and saved_miss and int(all_pos[tokens].max()) == saved_miss["flush_end"] else None
+        selection = al.choose_spans(cut, chosen, budget, sink_tokens, order_scores=order_scores, diagnostics=diagnostics)
         if layer >= 0:
             self._record(layer, k, v, cut, old, span_pos, lengths, host, needle_spans, needle_tokens,
                          selection, centroids, centroid_valid, beta_novelty)
+        if diagnostics is not None:
+            self.flushes[layer][-1]["cache_swaps"] = describe_cache_miss(
+                span_pos, old, needle_spans, self.answer_positions, selection, diagnostics[0])
         return selection
 
     @torch.no_grad()
@@ -413,10 +456,11 @@ def locate(prompt, offsets):
 
 
 def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds,
-                 *, lost_layers=None, first_admission=None, cache_gain_layers=None):
+                 *, lost_layers=None, first_admission=None, cache_gain_layers=None, cache_gain_targets=None):
     needle, value_tokens, value, depth = locate(prompt, offsets)
     tracer.selection_flushes = 0
     tracer.cache_gain_layers = cache_gain_layers
+    tracer.cache_gain_targets = cache_gain_targets or {}
     if tracer.admission_ab or cache_gain_layers is not None:
         if not value_tokens or value not in answers:
             raise ValueError(f"could not locate the full answer {answers!r} in the needle span ({value!r})")
@@ -678,6 +722,78 @@ def validate_cache_gain_coverage(expected, records):
         raise RuntimeError("merged cache timeline must cover every requested prompt hash and layer exactly once")
 
 
+def cache_gain_keys(samples):
+    return {(s["index"], s["original"]["prompt_hash"], layer) for s in samples for layer in s["cache_gain_layers"]}
+
+
+def select_cache_swap_targets(samples, timeline, controls, expected_hits):
+    validate_cache_gain_coverage(cache_gain_keys(samples), timeline)
+    control_keys = {tuple(pair) for pair in controls}
+    if len(control_keys) != len(controls):
+        raise ValueError("duplicate --control-layer pair")
+    found_controls = set()
+    by_hash = {}
+    hits = 0
+    for row in timeline:
+        key = row["index"], row["layer"]
+        needed = (row["first_answer_miss"] or {}).get("tokens_needed", {})
+        cache, predict = needed.get("cache"), needed.get("predict_key")
+        if key in control_keys:
+            if cache is None or predict is None or max(cache, predict) > 1024:
+                raise ValueError(f"control {key} must fit P1024 under both ranking scores")
+            group = "control"
+            found_controls.add(key)
+        elif cache is not None and predict is not None and cache > 1024 >= predict:
+            group = "hit"
+            hits += 1
+        else:
+            continue
+        by_hash.setdefault(row["prompt_hash"], {})[row["layer"]] = dict(row, group=group)
+    if found_controls != control_keys:
+        raise ValueError(f"controls missing from the timeline: {sorted(control_keys - found_controls)}")
+    if not hits or (expected_hits is not None and hits != expected_hits):
+        raise ValueError(f"timeline contains {hits} P1024 hits (expected {expected_hits or 'at least one'})")
+    selected = []
+    for sample in samples:
+        targets = by_hash.get(sample["original"]["prompt_hash"])
+        if targets:
+            selected.append(dict(sample, cache_gain_layers=sorted(targets), cache_gain_targets=targets))
+    print(f"Selected {hits} P1024 hits and {len(found_controls)} controls", flush=True)
+    return selected
+
+
+def summarize_cache_swaps(records):
+    for group in ("hit", "control"):
+        rows = [r for r in records if r["group"] == group]
+        if not rows:
+            continue
+        print(f"{group}: sample_layers={len(rows)} prompts={len({r['prompt_hash'] for r in rows})}")
+        swaps = []
+        for row in rows:
+            # One accepted swap can remove more than one answer span.
+            distinct = {s["trigger_span"]: s for s in row["first_answer_miss"]["cache_swaps"]}
+            swaps.extend(distinct.values())
+        for reason in ("score_threshold", "capacity", "evicted"):
+            attempts = [s for s in swaps if s["reason"] == reason]
+            if not attempts:
+                print(f"  {reason}: attempts=0")
+                continue
+            room = statistics.median(s["room_tokens"] for s in attempts)
+            cost = statistics.median(s["eviction_cost"] for s in attempts)
+            victim_tokens = statistics.median(sum(len(v["positions"]) for v in s["victims"]) for s in attempts)
+            incumbent_tokens = statistics.median(sum(len(v["positions"]) for v in s["victims"] if v["incumbent"])
+                                                for s in attempts)
+            print(f"  {reason}: attempts={len(attempts)} median_free_slots={room:g} "
+                  f"median_victim_tokens={victim_tokens:g} median_incumbent_tokens={incumbent_tokens:g} "
+                  f"median_victim_cost={cost:.6g}")
+            if reason != "capacity":
+                margin = [s["score_margin"] for s in attempts]
+                relative_margin = [s["score_margin"] / s["eviction_cost"] for s in attempts if s["eviction_cost"] > 0]
+                normalized = f" median_margin_over_cost={statistics.median(relative_margin):+.2%}" if relative_margin else ""
+                print(f"    score_margin median={statistics.median(margin):+.6g} "
+                      f"range=[{min(margin):+.6g}, {max(margin):+.6g}]{normalized}")
+
+
 def match_first_admission(losses, timeline):
     by_index = {row["index"]: row for row in timeline}
     if len(by_index) != len(timeline) or by_index.keys() != {row["index"] for row, _, _ in losses}:
@@ -757,14 +873,24 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                 continue
             if args.replay_cache_gains:
                 original = sample["original"]
-                exact, misses = trace_sample(*sample_args, cache_gain_layers=sample["cache_gain_layers"])
+                targets = sample.get("cache_gain_targets", {})
+                exact, misses = trace_sample(*sample_args, cache_gain_layers=sample["cache_gain_layers"],
+                                             cache_gain_targets=targets)
                 if exact != original["cache"]["value_exact_per_layer"]:
                     raise RuntimeError(f"sample {sample['index']}: cache prefill did not reproduce archived retention")
                 for layer, miss in misses.items():
                     needed = miss["tokens_needed"]["predict_key"] if miss is not None else None
                     fit = "unknown" if needed is None else "fits" if needed <= 1024 else "exceeds"
-                    yield dict(index=sample["index"], prompt_hash=original["prompt_hash"], layer=layer,
-                               first_answer_miss=miss, p1024=fit)
+                    record = dict(index=sample["index"], prompt_hash=original["prompt_hash"], layer=layer,
+                                  first_answer_miss=miss, p1024=fit)
+                    if layer in targets:
+                        saved = targets[layer]["first_answer_miss"]
+                        if (not miss or not miss.get("cache_swaps") or miss["flush_end"] != saved["flush_end"]
+                                or any(miss[field][score] != saved[field][score] for field in ("ranks", "tokens_needed")
+                                       for score in ("cache", "predict_key"))):
+                            raise RuntimeError(f"sample {sample['index']} layer {layer}: first cache miss differs from timeline")
+                        record["group"] = targets[layer]["group"]
+                    yield record
                 continue
             tracer.admission_score = "cache" if args.admission_ab else args.admission_score
             record = trace_sample(*sample_args)
@@ -820,12 +946,16 @@ def run_trace(args, rank, world_size):
                 if metadata[0][1] != 1024:
                     raise ValueError("--replay-cache-gains requires a P1024 archive")
                 samples = cache_gain_samples(original)
-                expected_gains = {(s["index"], s["original"]["prompt_hash"], layer)
-                                  for s in samples for layer in s["cache_gain_layers"]}
+                expected_gains = cache_gain_keys(samples)
                 count = len(expected_gains)
                 if not count or (args.expected_gain_layers is not None and count != args.expected_gain_layers):
                     raise ValueError(f"archive contains {count} predict_key-only full-answer sample-layers"
                                      f" (expected {args.expected_gain_layers or 'at least one'})")
+                if args.cache_gain_timeline:
+                    samples = select_cache_swap_targets(samples, read_jsonl(args.cache_gain_timeline),
+                                                        args.control_layer, args.expected_hits)
+                    expected_gains = cache_gain_keys(samples)
+                    count = len(expected_gains)
                 print(f"Replaying cache prefill for {len(samples)} archived prompts, recording {count} sample-layers",
                       flush=True)
             elif args.ab_input:
@@ -905,7 +1035,9 @@ def run_trace(args, rank, world_size):
             out.write(json.dumps(record) + "\n")
             out.flush()
             saved.append(record)
-    if args.replay_cache_gains:
+    if args.cache_gain_timeline:
+        summarize_cache_swaps(saved)
+    elif args.replay_cache_gains:
         counts = Counter(r["p1024"] for r in saved)
         print(f"P1024 ranking estimate: fits={counts['fits']} exceeds={counts['exceeds']} "
               f"unknown={counts['unknown']} total={len(saved)}")
@@ -951,6 +1083,10 @@ def main():
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
     mode.add_argument("--replay-cache-gains", help="record cache-only prefill ranks where predict_key alone kept the full answer")
     p.add_argument("--expected-gain-layers", type=int, help="require this many sample-layers with --replay-cache-gains")
+    p.add_argument("--cache-gain-timeline", help="with --replay-cache-gains, trace swaps for saved P1024 crossovers")
+    p.add_argument("--control-layer", nargs=2, type=int, metavar=("SAMPLE", "LAYER"), action="append", default=[],
+                   help="also trace this both-fit sample-layer from --cache-gain-timeline")
+    p.add_argument("--expected-hits", type=int, help="require this many P1024 crossovers in --cache-gain-timeline")
     p.add_argument("--ab-input", help="with Hybrid A/B, reuse prompts and checkpoint from a pure predict_key A/B JSONL")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
@@ -966,6 +1102,10 @@ def main():
         p.error("--replay-cache-gains requires --admission-score cache")
     if args.expected_gain_layers is not None and (not args.replay_cache_gains or args.expected_gain_layers < 1):
         p.error("--expected-gain-layers must be positive and requires --replay-cache-gains")
+    if args.cache_gain_timeline and not args.replay_cache_gains:
+        p.error("--cache-gain-timeline requires --replay-cache-gains")
+    if (args.control_layer or args.expected_hits is not None) and not args.cache_gain_timeline:
+        p.error("--control-layer and --expected-hits require --cache-gain-timeline")
     if args.ab_input and not (args.admission_ab and args.admission_score == "hybrid"):
         p.error("--ab-input requires --admission-ab --admission-score hybrid")
     if args.prompts and not args.replay_ab:
@@ -975,7 +1115,7 @@ def main():
     if (args.replay_ab or args.ab_input or args.replay_cache_gains) and args.checkpoint:
         p.error("archived A/B runs read the exact checkpoint from the input JSONL")
     if Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains,
+        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains, args.cache_gain_timeline,
                                         args.prompts, args.first_admission_timeline) if src
     }:
         p.error("--out must differ from the A/B, prompt and timeline inputs")
