@@ -141,7 +141,8 @@ GPU 作业需读取同一个共享目录。缓存按生成代码、tokenizer、�
   相同点在两档使用相同文本，YaRN 设置不同。旧的 <=256K 曲线继续使用原来的 256K 文档集合。
   独立的 `long_ppl_512k`、`long_ppl_1m` 也可用 `EVAL_SUITES=ppl` 选择，来源为 `LONG_PPL_DATA`。
 - LongBench v2：沿用全部原始问题，在各档窗口下评测。不能把所有短样本都称作实际 1M 输入。
-- InfiniteBench：目前只注册到 256K，新长度默认不加入；显式要求时会报错，避免制造名为 1M 的短输入评测。
+- InfiniteBench 目前只注册到 256K。任务清单含多个类别时，512K 和 1M 只运行支持这些长度的任务。
+  若只选 InfiniteBench 且所选长度都超过 256K，启动器会报错。
 
 生成明细同时记录原始、截断后 prompt 长度和截去的 token 数。比较不同方法时核对实际输入、
 样本数、权重路径和 `log_kv_dense_mode`。本次入口复用已有权重；8B 的完整 Dense KV 在 1M 时需要

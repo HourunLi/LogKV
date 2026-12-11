@@ -39,8 +39,28 @@ def test_new_passes_have_the_right_windows_factors_and_tasks():
     assert [p["main"] for p in mixed] == [
         ["longbench2_256k", "infinitebench_256k"], ["longbench2_512k"], ["longbench2_1m"],
     ]
+    ultra = plan.plan("512k,1m", suites="infinitebench,longbench2")
+    assert [p["main"] for p in ultra] == [["longbench2_512k"], ["longbench2_1m"]]
     with pytest.raises(ValueError, match="InfiniteBench"):
         plan.plan("1m", suites="infinitebench")
+
+
+@pytest.mark.parametrize(("config", "lengths"), [
+    ("eval_ulysses_copy_pool_k12_p1024_per_token.yaml", "1m"),
+    ("eval_ulysses_k12_checkpoint_k24_p1024_hybrid.yaml", "512k,1m"),
+])
+def test_ultra_only_launch_filters_inherited_infinitebench(tmp_path, config, lengths):
+    from test_long_eval_plan import _launcher
+
+    path = ROOT / "exp" / "qwen8b-32k" / config
+    done, passes = _launcher(tmp_path, path, env={"EVAL_LENGTHS": lengths, "EVAL_MAIN": "0"})
+    assert done.returncode == 0, done.stderr
+    assert "InfiniteBench" in done.stderr
+    assert [Path(p[0]).name for p in passes] == [f"long{length}" for length in lengths.split(",")]
+    for length, entry in zip(lengths.split(","), passes):
+        assert entry[2] == (f"babilong_{length},long_ppl_{length},long_ppl_books_{length},"
+                            f"niah_turns_{length},longbench2_{length}")
+        assert len(entry[3].split(",")) == 12 and "ruler_qa_squad" not in entry[3]
 
 
 def test_both_models_have_the_same_evaluation_entries():

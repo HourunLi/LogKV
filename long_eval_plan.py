@@ -20,8 +20,8 @@ ruler_qa_squad, whose 1204 SQuAD paragraphs cannot fill it), babilong, ppl (long
 the default suites ppl, books and infinitebench are optional: eval.py leaves them out, with the reason, when
 their data is not given (or their files are not whole). LongBench v2 must run at every selected length;
 missing or incomplete data is an error with a download command. Named suites must run.
-InfiniteBench is registered through 256K and runs only at those supported lengths. Asking for it with only
-512K/1M selected is an error. RULER uses the documented extended protocols at 512K/1M.
+InfiniteBench is registered through 256K and runs only at those supported lengths. Selecting it as the
+only suite for 512K/1M is an error. RULER uses the documented extended protocols at 512K/1M.
 
     python long_eval_plan.py <lengths> <suites or ""> <yarn_mode> <niah_only 0/1> <base overrides json or ""> <output dir> [skip]
 
@@ -90,7 +90,7 @@ def plan(lengths: str, suites: str = "", yarn_mode: str = "per_length", niah_onl
         raise ValueError(f"YARN_MODE must be per_length or fixed; got {yarn_mode!r}")
     if niah_only:
         chosen = [s for s in chosen if s == "ruler"] or ["ruler"]
-    if suites and "infinitebench" in chosen and all(LENGTHS[n] > INFINITEBENCH_MAX for n in names):
+    if chosen == ["infinitebench"] and all(LENGTHS[n] > INFINITEBENCH_MAX for n in names):
         raise ValueError("InfiniteBench is registered only through 256k; select other suites for 512k/1m")
     longest = max(LENGTHS[n] for n in names)
     passes = []
@@ -122,11 +122,15 @@ def main(argv: list[str]) -> None:
         print(",".join(measured(argv[1], argv[2], json.loads(argv[3]))))
         return
     lengths, suites, yarn_mode, niah_only, base, output_dir, *rest = argv
-    if not suites and niah_only != "1" and any(n in ("512k", "1m") for n in lengths.lower().split(",")):
-        print("[long-eval] InfiniteBench has no registered 512K/1M protocol; omitted at those lengths", file=sys.stderr)
     skip = {t for t in (rest[0] if rest else "").split(",") if t}
-    for p in plan(lengths, suites, yarn_mode or "per_length", niah_only == "1",
-                  json.loads(base) if base else {}, output_dir, skip):
+    passes = plan(lengths, suites, yarn_mode or "per_length", niah_only == "1",
+                  json.loads(base) if base else {}, output_dir, skip)
+    requested_suites = parse_list(suites, SUITES, "EVAL_SUITES") if suites else SUITES
+    requested_lengths = parse_list(lengths, tuple(LENGTHS), "EVAL_LENGTHS")
+    if (niah_only != "1" and "infinitebench" in requested_suites
+            and any(LENGTHS[name] > INFINITEBENCH_MAX for name in requested_lengths)):
+        print("[long-eval] InfiniteBench has no registered 512K/1M protocol; omitted at those lengths", file=sys.stderr)
+    for p in passes:
         print("|".join([p["output_dir"], json.dumps(p["config_overrides"]), json.dumps(p["ruler_lengths"]),
                          ",".join(p["main"]) or "none", ",".join(p["niah"]) or "none", ",".join(p["optional"])]))
 
