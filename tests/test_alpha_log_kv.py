@@ -185,6 +185,29 @@ def test_hybrid_order_scores_match_the_diagnostic_across_ema_blocks():
     torch.testing.assert_close(actual, expected, rtol=2e-5, atol=1e-6)
 
 
+def test_hybrid_ab_trace_accepts_cache_selector_keyword(monkeypatch):
+    from unused import niah_needle_trace as trace
+
+    cache_type = type("Cache", (), {"_alpha_route_flush": lambda *args, **kwargs: None})
+    monkeypatch.setattr(trace, "LogStructuredKVCache", cache_type)
+    monkeypatch.setattr(trace, "_ACTIVE", [None])
+    monkeypatch.setattr(trace.al, "select_spans", select_spans)
+    monkeypatch.setattr(trace.al, "score_spans", lambda *args, **kwargs: torch.full((2,), 0.5))
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.install(SimpleNamespace(transformer=SimpleNamespace(h=[])))
+
+    keys = torch.tensor([[[[1., 0.], [-1., 0.]]]])
+    candidates = (keys, keys, [[]], [[]], [[0, 1]], [[True, True]], 0, 1, 1)
+    assert trace.al.select_spans(*candidates, hybrid=True).keep == [[0]]
+    tracer.admission_score = "hybrid"
+    assert trace.al.select_spans(*candidates, hybrid=False).keep == [[1]]
+    assert tracer.selection_flushes == 2
+
+    tracer.admission_ab = False
+    tracer.admission_score = "cache"
+    assert trace.al.select_spans(*candidates, hybrid=True).keep == [[1]]
+
+
 def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
     from hashlib import sha256
 

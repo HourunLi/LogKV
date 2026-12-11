@@ -227,13 +227,13 @@ class Tracer:
             finally:
                 tracer.current = None
 
-        def traced_select(*args, **kwargs):
+        def traced_select(*args, hybrid=False, **kwargs):
             tracer = _ACTIVE[0]
             if tracer.admission_ab:
                 tracer.selection_flushes += 1
                 if tracer.admission_score == "cache":
-                    return select(*args, **kwargs)
-            return tracer.select(*args, **kwargs)
+                    return select(*args, hybrid=False, **kwargs)
+            return tracer.select(*args, hybrid=hybrid, **kwargs)
 
         LogStructuredKVCache._alpha_route_flush = traced_route
         LogStructuredKVCache._alpha_prefetch_scores = lambda cache: None
@@ -241,7 +241,8 @@ class Tracer:
         al.select_spans = traced_select
 
     def select(self, k, v, old_spans, old_positions, new_positions, ends, old_width, budget, max_span,
-               *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None):
+               *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None,
+               hybrid=False):
         cut = al.cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens)
         if cut is None:
             return al._empty_selection(len(ends))
@@ -255,6 +256,10 @@ class Tracer:
             predict = _predict_key_span_scores(keys, cut.positions[0][tokens], cut.length_rows[0].tolist()).cpu().tolist()
             if cues is not None:
                 predict = al.add_cue_values(cut, predict, *cues)
+        elif hybrid:
+            order_scores = al.predict_key_order_scores(k, cut).cpu().tolist()
+            if cues is not None:
+                order_scores = al.add_cue_values(cut, order_scores, *cues)
         if self.admission_score == "predict_key":
             chosen = predict  # predict_key values and orders the spans
             if self.admission_ab:
