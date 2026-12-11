@@ -33,6 +33,9 @@ where only cache kept the entire answer, regardless of answer correctness. Older
 can be paired with --prompts INPUT.jsonl (original RULER rows or rows with a rendered `prompt`).
 Add --first-admission-timeline TIMELINE.jsonl to replay only layers with first-admission losses
 and compare both scores on the exact candidates at each recorded rejection.
+Use --replay-cache-gains AB.jsonl for a cache-only prefill on prompts where predict_key kept
+the full answer in additional layers. Record both ranks at the first answer-token miss in each
+such layer, and report how often the predictive density order fits the archived P1024 budget.
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
@@ -165,6 +168,7 @@ class Tracer:
         self.admission_score = "cache"
         self.selection_flushes = 0
         self.answer_trace = {}
+        self.cache_gain_layers = None
         self.answer_positions = set()
         self.admission_targets = {}
         self.admission_decisions = {}
@@ -229,6 +233,10 @@ class Tracer:
 
         def traced_select(*args, hybrid=False, **kwargs):
             tracer = _ACTIVE[0]
+            if tracer.cache_gain_layers is not None:
+                layer = tracer.layer_of.get(id(tracer.current))
+                if layer not in tracer.cache_gain_layers:
+                    return select(*args, hybrid=hybrid, **kwargs)
             if tracer.admission_ab:
                 tracer.selection_flushes += 1
                 if tracer.admission_score == "cache":
@@ -405,15 +413,17 @@ def locate(prompt, offsets):
 
 
 def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds,
-                 *, lost_layers=None, first_admission=None):
+                 *, lost_layers=None, first_admission=None, cache_gain_layers=None):
     needle, value_tokens, value, depth = locate(prompt, offsets)
     tracer.selection_flushes = 0
-    if tracer.admission_ab:
+    tracer.cache_gain_layers = cache_gain_layers
+    if tracer.admission_ab or cache_gain_layers is not None:
         if not value_tokens or value not in answers:
             raise ValueError(f"could not locate the full answer {answers!r} in the needle span ({value!r})")
-    else:
+    if not tracer.admission_ab:
         instruction_len = next((i for i, (a, b) in enumerate(offsets) if prompt[a:b].count(INSTRUCTION_END)), 0) + 1
-        tracer.reset_sample(set(needle), instruction_len, np.asarray(ids, dtype=np.int64), kinds)
+        ranked_positions = value_tokens if cache_gain_layers is not None else needle
+        tracer.reset_sample(set(ranked_positions), instruction_len, np.asarray(ids, dtype=np.int64), kinds)
     snapshot = {}
     tracer.answer_trace = {layer: [] for layer in lost_layers} if lost_layers is not None else {}
     tracer.answer_positions = set(value_tokens)
@@ -430,7 +440,7 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
         if not snapshot:  # The first call is the prefill.
             for i, block in enumerate(model.transformer.h):
                 cache = block.attn.kv_cache
-                snapshot[i] = needle_fate(cache, needle, value_tokens)
+                snapshot[i] = needle_fate(cache, needle if cache_gain_layers is None else (), value_tokens)
                 if i in tracer.answer_trace:
                     exact = set(cache._alpha_positions[0]) | set(cache._recent_pos_host[0][:cache.recent_count])
                     snapshot[i]["missing_answer_positions"] = sorted(tracer.answer_positions - exact)
@@ -455,6 +465,10 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
                 layer["first_admission"] = [tracer.admission_decisions[index, end]
                                             for end in sorted(tracer.admission_targets[index])]
         return [row["value_exact"] for row in snapshot.values()], layers
+    if cache_gain_layers is not None:
+        misses = {i: next((f for f in tracer.flushes.get(i, []) if not f["needle_kept"]), None)
+                  for i in cache_gain_layers}
+        return [row["value_exact"] for row in snapshot.values()], misses
     text = decode(out[len(ids):])
     correct = sum(a.lower() in text.lower() for a in answers) / max(len(answers), 1)
     if tracer.admission_ab:
@@ -598,7 +612,7 @@ def build_lm(args):
     if isinstance(paths, OSError):
         raise paths
     checkpoint, tokenizer_dir = paths
-    if (args.replay_ab or args.ab_input) and Path(checkpoint).resolve() not in {
+    if (args.replay_ab or args.ab_input or args.replay_cache_gains) and Path(checkpoint).resolve() not in {
         p.resolve() for p in _mount_candidates(args.checkpoint)
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
@@ -634,7 +648,7 @@ def archived_ab_samples(records):
     for row in records:
         index = row["index"]
         if row.get("second_arm", "predict_key") != "predict_key":
-            raise ValueError("--ab-input expects a cache versus pure predict_key archive")
+            raise ValueError("expected a cache versus pure predict_key archive")
         prompt = row.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError(f"sample {index}: A/B archive is missing the original prompt text")
@@ -646,6 +660,22 @@ def archived_ab_samples(records):
         hashes.add(digest)
         samples.append(dict(index=index, prompt=prompt, outputs=row["target"], original=row))
     return samples
+
+
+def cache_gain_samples(records):
+    samples = []
+    for sample in archived_ab_samples(records):
+        row = sample["original"]
+        gained = set(row["predict_key"]["value_full_layers"]) - set(row["cache"]["value_full_layers"])
+        if gained:
+            samples.append(dict(sample, cache_gain_layers=sorted(gained)))
+    return samples
+
+
+def validate_cache_gain_coverage(expected, records):
+    reported = [(r["index"], r["prompt_hash"], r["layer"]) for r in records]
+    if set(reported) != expected or len(reported) != len(expected):
+        raise RuntimeError("merged cache timeline must cover every requested prompt hash and layer exactly once")
 
 
 def match_first_admission(losses, timeline):
@@ -702,7 +732,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
     for sample in samples:
         prompt = render_prompt(sample)
         ids = lm.tokenizer.encode(prompt).tolist()
-        if (args.replay_ab or args.ab_input) and len(ids) != sample["original"]["tokens"]:
+        if (args.replay_ab or args.ab_input or args.replay_cache_gains) and len(ids) != sample["original"]["tokens"]:
             raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
         encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
         shift = len(ids) - len(encoded["input_ids"])
@@ -710,7 +740,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             raise RuntimeError("the eval tokenizer and the HF tokenizer disagree on this prompt")
         offsets = [(0, 0)] * shift + [tuple(o) for o in encoded["offset_mapping"]]
         sample_args = (lm.model, tracer, ids, offsets, prompt, sample["outputs"], lm.tokenizer.decode,
-                       generate, lm._reset_eval_cache, 1 if args.replay_ab else args.max_new,
+                       generate, lm._reset_eval_cache, 1 if args.replay_ab or args.replay_cache_gains else args.max_new,
                        kind_of[np.asarray(ids, dtype=np.int64)])
         with torch.no_grad():
             if args.replay_ab:
@@ -724,6 +754,17 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                 yield dict(index=sample["index"], prompt_hash=original["prompt_hash"], task=args.task,
                            length=args.length, checkpoint=lm.checkpoint_dir,
                            alpha_exact_tokens=lm.log_kv_alpha_exact_tokens, layers=layers)
+                continue
+            if args.replay_cache_gains:
+                original = sample["original"]
+                exact, misses = trace_sample(*sample_args, cache_gain_layers=sample["cache_gain_layers"])
+                if exact != original["cache"]["value_exact_per_layer"]:
+                    raise RuntimeError(f"sample {sample['index']}: cache prefill did not reproduce archived retention")
+                for layer, miss in misses.items():
+                    needed = miss["tokens_needed"]["predict_key"] if miss is not None else None
+                    fit = "unknown" if needed is None else "fits" if needed <= 1024 else "exceeds"
+                    yield dict(index=sample["index"], prompt_hash=original["prompt_hash"], layer=layer,
+                               first_answer_miss=miss, p1024=fit)
                 continue
             tracer.admission_score = "cache" if args.admission_ab else args.admission_score
             record = trace_sample(*sample_args)
@@ -763,17 +804,31 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
 
 def run_trace(args, rank, world_size):
     original = samples = timeline = None
-    if args.replay_ab or args.ab_input:
+    expected_gains = None
+    archive_path = args.replay_ab or args.ab_input or args.replay_cache_gains
+    if archive_path:
         metadata = [None]
         if rank == 0:
-            original = read_jsonl(args.replay_ab or args.ab_input)
+            original = read_jsonl(archive_path)
             if not original or not {"cache", "predict_key", "prompt_hash"} <= original[0].keys():
                 raise ValueError("A/B input must be a nonempty --admission-ab JSONL")
             settings = {(row["checkpoint"], row["alpha_exact_tokens"], row["task"], row["length"]) for row in original}
             if len(settings) != 1:
                 raise ValueError("A/B input requires one checkpoint, budget, task and length")
             metadata[0] = (*settings.pop(), len(original))
-            if args.ab_input:
+            if args.replay_cache_gains:
+                if metadata[0][1] != 1024:
+                    raise ValueError("--replay-cache-gains requires a P1024 archive")
+                samples = cache_gain_samples(original)
+                expected_gains = {(s["index"], s["original"]["prompt_hash"], layer)
+                                  for s in samples for layer in s["cache_gain_layers"]}
+                count = len(expected_gains)
+                if not count or (args.expected_gain_layers is not None and count != args.expected_gain_layers):
+                    raise ValueError(f"archive contains {count} predict_key-only full-answer sample-layers"
+                                     f" (expected {args.expected_gain_layers or 'at least one'})")
+                print(f"Replaying cache prefill for {len(samples)} archived prompts, recording {count} sample-layers",
+                      flush=True)
+            elif args.ab_input:
                 samples = archived_ab_samples(original)
                 print(f"Verified {len(samples)} archived prompt hashes", flush=True)
             else:
@@ -787,15 +842,19 @@ def run_trace(args, rank, world_size):
         if dist.is_initialized():
             dist.broadcast_object_list(metadata, src=0)
         args.checkpoint, original_budget, args.task, args.length, args.samples = metadata[0]
-        args.admission_ab = True  # Reuse the original A/B selection and prefill path.
+        if not args.replay_cache_gains:
+            args.admission_ab = True  # Reuse the original A/B selection and prefill path.
 
     ev, lm = build_lm(args)
-    if (args.replay_ab or args.ab_input) and lm.log_kv_alpha_exact_tokens != original_budget:
+    if archive_path and lm.log_kv_alpha_exact_tokens != original_budget:
         raise ValueError(f"original budget was P{original_budget}, config loaded P{lm.log_kv_alpha_exact_tokens}")
-    if args.admission_ab and (not lm.log_kv_alpha_exact_tokens or lm.log_kv_dense_mode
-                              or lm.log_kv_group_budgets_path or lm.log_kv_gamma_query_pool_tokens
-                              or lm.log_kv_gamma_surprisal):
-        raise ValueError("--admission-ab requires the standard Alpha span selector and a single prefill forward")
+    if (args.admission_ab or args.replay_cache_gains) and (
+        not lm.log_kv_alpha_exact_tokens or lm.log_kv_dense_mode or lm.log_kv_group_budgets_path
+        or lm.log_kv_gamma_query_pool_tokens or lm.log_kv_gamma_surprisal
+    ):
+        raise ValueError("A/B and cache gain replay require the standard Alpha span selector and a single prefill forward")
+    if args.replay_cache_gains and lm.log_kv_alpha_hybrid:
+        raise ValueError("--replay-cache-gains requires native cache selection")
     from transformers import AutoTokenizer
     hf_dir = None
     if args.hf_tokenizer:
@@ -833,17 +892,24 @@ def run_trace(args, rank, world_size):
         dist.gather_object(list(records), gathered, dst=0)
         if rank != 0:
             return
-        records = sorted((record for shard in gathered for record in shard), key=lambda record: record["index"])
-    elif args.replay_ab or args.ab_input:
+        records = sorted((record for shard in gathered for record in shard),
+                         key=lambda record: (record["index"], record.get("layer", -1)))
+    elif archive_path:
         records = list(records)  # Validate every archived sample before writing the report.
 
+    if expected_gains is not None:
+        validate_cache_gain_coverage(expected_gains, records)
     saved = []
     with open(args.out, "w") as out:
         for record in records:
             out.write(json.dumps(record) + "\n")
             out.flush()
             saved.append(record)
-    if args.replay_ab:
+    if args.replay_cache_gains:
+        counts = Counter(r["p1024"] for r in saved)
+        print(f"P1024 ranking estimate: fits={counts['fits']} exceeds={counts['exceeds']} "
+              f"unknown={counts['unknown']} total={len(saved)}")
+    elif args.replay_ab:
         totals = Counter()
         for record in saved:
             per_sample = Counter()
@@ -883,6 +949,8 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--admission-ab", action="store_true", help="compare cache with the selected second arm")
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
+    mode.add_argument("--replay-cache-gains", help="record cache-only prefill ranks where predict_key alone kept the full answer")
+    p.add_argument("--expected-gain-layers", type=int, help="require this many sample-layers with --replay-cache-gains")
     p.add_argument("--ab-input", help="with Hybrid A/B, reuse prompts and checkpoint from a pure predict_key A/B JSONL")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
@@ -892,18 +960,23 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
-    if (args.admission_ab or args.replay_ab) and args.oracle != "none":
-        p.error("--admission-ab and --replay-ab require --oracle none")
+    if (args.admission_ab or args.replay_ab or args.replay_cache_gains) and args.oracle != "none":
+        p.error("A/B and archived replay require --oracle none")
+    if args.replay_cache_gains and args.admission_score != "cache":
+        p.error("--replay-cache-gains requires --admission-score cache")
+    if args.expected_gain_layers is not None and (not args.replay_cache_gains or args.expected_gain_layers < 1):
+        p.error("--expected-gain-layers must be positive and requires --replay-cache-gains")
     if args.ab_input and not (args.admission_ab and args.admission_score == "hybrid"):
         p.error("--ab-input requires --admission-ab --admission-score hybrid")
     if args.prompts and not args.replay_ab:
         p.error("--prompts requires --replay-ab")
     if args.first_admission_timeline and not args.replay_ab:
         p.error("--first-admission-timeline requires --replay-ab")
-    if (args.replay_ab or args.ab_input) and args.checkpoint:
+    if (args.replay_ab or args.ab_input or args.replay_cache_gains) and args.checkpoint:
         p.error("archived A/B runs read the exact checkpoint from the input JSONL")
     if Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.prompts, args.first_admission_timeline) if src
+        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains,
+                                        args.prompts, args.first_admission_timeline) if src
     }:
         p.error("--out must differ from the A/B, prompt and timeline inputs")
 

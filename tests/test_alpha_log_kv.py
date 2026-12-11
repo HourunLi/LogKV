@@ -243,6 +243,28 @@ def test_answer_replay_matches_prompt_hash_and_distinguishes_token_losses():
         match_replay_prompts([original], [same], timeline)
 
 
+def test_cache_gain_replay_selects_only_predict_key_gains_and_checks_coverage():
+    from hashlib import sha256
+
+    from unused.niah_needle_trace import cache_gain_samples, validate_cache_gain_coverage
+
+    row = dict(index=3, prompt="original", prompt_hash=sha256(b"original").hexdigest(), target=["7"],
+               cache={"value_full_layers": [2, 4]}, predict_key={"value_full_layers": [2, 6]})
+    no_gain = dict(row, index=4, prompt="another", prompt_hash=sha256(b"another").hexdigest(),
+                   predict_key={"value_full_layers": [2]})
+    sample, = cache_gain_samples([no_gain, row])
+    assert sample["index"] == 3
+    assert sample["cache_gain_layers"] == [6]
+
+    recorded = dict(index=3, prompt_hash=row["prompt_hash"], layer=6)
+    expected = {(3, row["prompt_hash"], 6)}
+    validate_cache_gain_coverage(expected, [recorded])
+    with pytest.raises(RuntimeError, match="exactly once"):
+        validate_cache_gain_coverage(expected, [recorded, recorded])
+    with pytest.raises(RuntimeError, match="exactly once"):
+        validate_cache_gain_coverage(expected, [dict(recorded, layer=4)])
+
+
 def test_first_admission_uses_real_whole_span_swap_cost_for_both_scores():
     from litgpt.alpha_log_kv import cut_spans
     from unused.niah_needle_trace import compare_admission
