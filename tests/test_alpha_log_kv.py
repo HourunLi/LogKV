@@ -329,6 +329,34 @@ def test_relaxed_generation_admits_eligible_span_without_tracking_an_answer(monk
     assert tracer.select(*candidates).positions == [[0, 2]]
 
 
+def test_relax_flush_replay_records_admission_then_eviction(monkeypatch):
+    from unused import niah_needle_trace as trace
+
+    keys = torch.ones(1, 1, 4, 2)
+    candidates = (keys, keys, [[(1, True)] * 2], [[0, 1]], [[2, 3]], [[True, True]], 2, 2, 1)
+    monkeypatch.setattr(trace.al, "score_spans", lambda *a, **kw: torch.tensor([10., 10., 10.8, 10.7]))
+    monkeypatch.setattr(trace, "_predict_key_span_scores", lambda *a: torch.tensor([1., 1., 3., 2.]))
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.current = object()
+    tracer.layer_of[id(tracer.current)] = 17
+    tracer.target_flushes = {(17, 3)}
+    assert tracer.select(*candidates).positions == [[0, 1]]
+    native = tracer.admission_decisions[17, 3]["candidates"][2]
+    assert native["eligible_for_relax10"] and native["cost_factor"] == 1
+    assert not native["attempt"]["accepted"] and native["attempt"]["effective_margin"] == pytest.approx(-0.2, abs=1e-6)
+
+    tracer.admission_score = "relax10"
+    assert tracer.select(*candidates).positions == [[0, 3]]
+    recorded = tracer.admission_decisions[17, 3]["candidates"]
+    target = recorded[2]
+    assert target["ranks"] == {"cache": 3, "predict_key": 1}
+    assert target["tokens_needed"] == {"cache": 3, "predict_key": 1}
+    assert target["attempt"]["accepted"] and target["attempt"]["effective_margin"] == pytest.approx(0.9, abs=1e-6)
+    evictor = recorded[target["evicted_by_span"]]
+    assert evictor["positions"] == [3] and evictor["attempt"]["order"] > target["attempt"]["order"]
+    assert not target["kept"]
+
+
 def test_generation_span_trace_detects_eviction_after_first_token():
     import numpy as np
 
