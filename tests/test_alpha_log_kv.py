@@ -316,6 +316,56 @@ def test_local_relaxation_compares_final_pool_and_all_candidates():
     assert choose_spans(cut, [10., 10., 9.9, 0.], 2, swap_cost_factors=[1, 1, .9, 1]).positions == [old_positions]
 
 
+def test_relaxed_generation_admits_eligible_span_without_tracking_an_answer(monkeypatch):
+    from unused import niah_needle_trace as trace
+
+    keys = torch.ones(1, 1, 4, 2)
+    candidates = (keys, keys, [[(1, True)] * 2], [[0, 1]], [[2, 3]], [[True, True]], 2, 2, 1)
+    monkeypatch.setattr(trace.al, "score_spans", lambda *a, **kw: torch.tensor([10., 10., 10.8, 10.7]))
+    monkeypatch.setattr(trace, "_predict_key_span_scores", lambda *a: torch.tensor([1., 2., 3., 0.]))
+    tracer = trace.Tracer("none", admission_ab=True)
+    assert trace.al.select_spans(*candidates).positions == [[0, 1]]
+    tracer.admission_score = "relax10"
+    assert tracer.select(*candidates).positions == [[0, 2]]
+
+
+def test_generation_span_trace_detects_eviction_after_first_token():
+    import numpy as np
+
+    from unused.niah_needle_trace import Tracer, trace_sample
+
+    pool = SimpleNamespace(_alpha_positions=[[]], _recent_pos_host=[[]], recent_count=0, alpha_exact_tokens=1024)
+
+    class Decoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.transformer = SimpleNamespace(h=[SimpleNamespace(attn=SimpleNamespace(kv_cache=pool))])
+
+        def forward(self, index):
+            pool._alpha_positions[0] = [0, 1] if index == 0 else [0]
+
+    model = Decoder()
+    tracer = Tracer("none", admission_ab=True)
+    prompt = "One of the special magic numbers for Alice is: 7."
+    offsets = [(0, prompt.index("7")), (prompt.index("7"), len(prompt))]
+
+    def generate(tokens, count):
+        model(0)
+        tracer.answer_trace[0].append({"flush_end": 1, "pool_after": [0, 1]})
+        model(1)
+        return torch.cat((tokens, torch.tensor([7, 7])))
+
+    target = dict(layer=0, flush_end=1, positions=[0, 1], answer_positions=[1], token_ids=[4, 7])
+    record = trace_sample(model, tracer, [4, 7], offsets, prompt, ["7"], lambda _: "7", generate,
+                          lambda: pool._alpha_positions[0].clear(), 2, np.zeros(2), generation_spans=[target])
+    span, = record["tracked_spans"]
+    assert record["correct"] and span["at_saved_flush"] == [0, 1]
+    assert span["pool_positions_by_generation_step"] == [[0, 1], [0]]
+    assert not span["answer_kept_through_generation"] and span["final_pool_positions"] == [0]
+    assert pool._alpha_positions == [[]]
+
+
 @pytest.mark.parametrize("score, closed, answer_span, reason, margin", [
     (.5, True, 1, "score_threshold", -1.5),
     (.1, True, 0, "evicted", 1.14),
