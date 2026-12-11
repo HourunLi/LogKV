@@ -11,12 +11,13 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from litgpt.log_kv_cache import LogStructuredKVCache
 
 
-def _case(groups, device="cpu", dtype=torch.float32, capped=False, mixed=True):
+def _case(groups, device="cpu", dtype=torch.float32, capped=False, mixed=True, seed_stop=False):
     torch.manual_seed(71)
     shape = (2, groups, 64, 8)
     cache = LogStructuredKVCache(
         shape, shape, B=3, recent_size=4, device=device, dtype=dtype,
         semantic_clusters=True, cluster_k_max=8, allocate_second_order=False,
+        semantic_seed_stop=seed_stop,
         semantic_capacity_hard_cap_mult=0.5 if capped else 0.,
         seg_gap_max=2, seg_block_level=1, semantic_flush_granularity=4,
         cos_cache=torch.ones(128, 8, device=device), sin_cache=torch.zeros(128, 8, device=device),
@@ -63,13 +64,14 @@ def _plan(case, orphans=None, jobs=None):
 )])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("capped", [False, True])
-def test_batched_orphans_match_independent_lanes_and_replay(device, dtype, capped):
+@pytest.mark.parametrize("seed_stop", [False, True])
+def test_batched_orphans_match_independent_lanes_and_replay(device, dtype, capped, seed_stop):
     if (device == "cpu" and dtype == torch.bfloat16 and os.environ.get("TRITON_INTERPRET") == "1"
             and os.environ.get("LOGKV_TRITON_CPU") == "1"):
         # Recording and op-log replay split ladder writes differently, so some
         # carries round in Triton and some in Torch.
         pytest.xfail("the Triton interpreter truncates fp32->bf16; CUDA Triton and Torch round to nearest")
-    case = _case(4, device, dtype, capped)
+    case = _case(4, device, dtype, capped, seed_stop=seed_stop)
     cache, keys, values, positions, host, orphans, novelty, direct = case
     centroid = cache.centroid.clone()
     created, jobs = _plan(case)
@@ -138,8 +140,9 @@ def test_orphan_planning_ops_and_host_transfers_do_not_scale_with_lanes(mixed):
 )])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("ragged", [False, True])
-def test_one_transfer_attach_matches_two_phase_planner(device, dtype, ragged):
-    case = _case(4, device, dtype)
+@pytest.mark.parametrize("seed_stop", [False, True])
+def test_one_transfer_attach_matches_two_phase_planner(device, dtype, ragged, seed_stop):
+    case = _case(4, device, dtype, seed_stop=seed_stop)
     cache, keys, values, positions, host = case[:5]
     # Shuffle positions inside each row: planning must follow positions, not offsets.
     generator = torch.Generator().manual_seed(5)
@@ -170,3 +173,63 @@ def test_one_transfer_attach_matches_two_phase_planner(device, dtype, ragged):
     for name in ("_semantic_n_total", "_semantic_alive", "_semantic_p_hi_c", "_semantic_counts", "_semantic_level0_phase"):
         assert getattr(fast, name) == getattr(reference, name), name
     assert torch.equal(lengths, ref_lengths) and torch.equal(log, ref_log)
+
+
+def _empty_cache(device, seed_stop, k_max=24):
+    return LogStructuredKVCache(
+        (1, 1, 128, 8), (1, 1, 128, 8), B=3, recent_size=4, device=device, dtype=torch.float32,
+        semantic_clusters=True, cluster_k_max=k_max, allocate_second_order=False,
+        semantic_seed_stop=seed_stop, seg_gap_max=2, seg_block_level=1, semantic_flush_granularity=4,
+        cos_cache=torch.ones(256, 8, device=device), sin_cache=torch.zeros(256, 8, device=device),
+        rope_n_elem=8,
+    )
+
+
+def _flush(cache, one_transfer, keys, start):
+    values = torch.zeros_like(keys)
+    positions = torch.arange(start, start + keys.size(2), device=keys.device).view(1, -1)
+    host = positions.cpu().tolist()
+    with patch.object(LogStructuredKVCache, "_semantic_attach_one_transfer", one_transfer):
+        cache._semantic_route_three_phase(keys, values, positions, host, record=False)
+
+
+def _live(cache):
+    alive = cache._semantic_alive[0][0]
+    return sorted(cache._semantic_n_total[0][0][c] for c in range(len(alive)) if alive[c])
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+)])
+@pytest.mark.parametrize("one_transfer", [True, False])
+def test_seed_stop_collapses_identical_cold_start(device, one_transfer):
+    # 32 identical keys into an empty cache. The baseline fills every free slot
+    # (24 clusters; the first holds its seed plus the 32-24 leftovers = 9), while
+    # seed-stop opens exactly one cluster for all 32.
+    keys = torch.ones(1, 1, 32, 8, device=device)
+
+    baseline = _empty_cache(device, seed_stop=False)
+    _flush(baseline, one_transfer, keys, 0)
+    totals = _live(baseline)
+    assert len(totals) == 24 and sum(totals) == 32 and max(totals) == 9
+
+    stopped = _empty_cache(device, seed_stop=True)
+    _flush(stopped, one_transfer, keys, 0)
+    assert _live(stopped) == [32]
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+)])
+@pytest.mark.parametrize("one_transfer", [True, False])
+def test_seed_stop_second_flush_opens_one_cluster(device, one_transfer):
+    # A distinct pattern arriving in a later flush opens exactly one more
+    # cluster: R^2 = cluster_lambda_rel * s_h = 1, and ||B - A||^2 = 100 > 1.
+    cache = _empty_cache(device, seed_stop=True)
+    a = torch.zeros(1, 1, 16, 8, device=device)
+    b = torch.zeros(1, 1, 16, 8, device=device)
+    b[..., 0] = 10.0
+    _flush(cache, one_transfer, a, 0)
+    assert _live(cache) == [16]
+    _flush(cache, one_transfer, b, 16)
+    assert _live(cache) == [16, 16]

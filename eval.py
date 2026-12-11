@@ -1238,6 +1238,7 @@ class LogKVLM(LM):
         log_kv_semantic_capacity_hard_cap_mult: float = 0.0,
         log_kv_semantic_legacy_route: bool = False,
         log_kv_semantic_unified_route: bool = False,
+        log_kv_semantic_seed_stop: bool = False,
         log_kv_semantic_merge_passes: int = 1,
         log_kv_semantic_anchor_mode: str = "multi",
         log_kv_semantic_pack_backend: str = "auto",
@@ -1314,6 +1315,7 @@ class LogKVLM(LM):
         self.log_kv_semantic_capacity_hard_cap_mult = float(log_kv_semantic_capacity_hard_cap_mult)
         self.log_kv_semantic_legacy_route = bool(log_kv_semantic_legacy_route)
         self.log_kv_semantic_unified_route = bool(log_kv_semantic_unified_route)
+        self.log_kv_semantic_seed_stop = bool(log_kv_semantic_seed_stop)
         self.log_kv_semantic_merge_passes = int(log_kv_semantic_merge_passes)
         self.log_kv_semantic_anchor_mode = log_kv_semantic_anchor_mode
         self.log_kv_semantic_pack_backend = log_kv_semantic_pack_backend
@@ -1518,6 +1520,7 @@ class LogKVLM(LM):
             semantic_capacity_hard_cap_mult=self.log_kv_semantic_capacity_hard_cap_mult,
             semantic_legacy_route=self.log_kv_semantic_legacy_route,
             semantic_unified_route=self.log_kv_semantic_unified_route,
+            semantic_seed_stop=self.log_kv_semantic_seed_stop,
             semantic_merge_passes=self.log_kv_semantic_merge_passes,
             semantic_anchor_mode=self.log_kv_semantic_anchor_mode,
             semantic_pack_backend=self.log_kv_semantic_pack_backend,
@@ -2394,6 +2397,7 @@ def main(
     log_kv_semantic_capacity_hard_cap_mult: float = 0.0,
     log_kv_semantic_legacy_route: bool = False,
     log_kv_semantic_unified_route: bool = False,
+    log_kv_semantic_seed_stop: bool = False,
     log_kv_semantic_merge_passes: int = 1,
     log_kv_semantic_anchor_mode: str = "multi",
     log_kv_semantic_pack_backend: str = "auto",
@@ -2605,6 +2609,9 @@ def main(
     log_kv_semantic_unified_route = bool(
         _o("log_kv_semantic_unified_route", log_kv_semantic_unified_route)
     )
+    log_kv_semantic_seed_stop = bool(
+        _o("log_kv_semantic_seed_stop", log_kv_semantic_seed_stop)
+    )
     log_kv_semantic_merge_passes = int(_o("log_kv_semantic_merge_passes", log_kv_semantic_merge_passes))
     tokenizer_dir = _o("tokenizer_dir", tokenizer_dir)
     limit = _o("limit", limit)
@@ -2678,6 +2685,7 @@ def main(
                 f"hard_cap_mult={log_kv_semantic_capacity_hard_cap_mult}, "
                 f"legacy_route={log_kv_semantic_legacy_route}, "
                 f"unified_route={log_kv_semantic_unified_route}, "
+                f"seed_stop={log_kv_semantic_seed_stop}, "
                 f"merge_passes={log_kv_semantic_merge_passes}, "
                 f"anchors={log_kv_semantic_anchor_mode}, pack={log_kv_semantic_pack_backend}, "
                 f"centroid={log_kv_semantic_centroid_backend}, "
@@ -2751,6 +2759,7 @@ def main(
             log_kv_semantic_capacity_hard_cap_mult=log_kv_semantic_capacity_hard_cap_mult,
             log_kv_semantic_legacy_route=log_kv_semantic_legacy_route,
             log_kv_semantic_unified_route=log_kv_semantic_unified_route,
+            log_kv_semantic_seed_stop=log_kv_semantic_seed_stop,
             log_kv_semantic_merge_passes=log_kv_semantic_merge_passes,
             log_kv_semantic_anchor_mode=log_kv_semantic_anchor_mode,
             log_kv_semantic_pack_backend=log_kv_semantic_pack_backend,

@@ -713,6 +713,7 @@ class LogStructuredKVCache(nn.Module):
         semantic_capacity_hard_cap_mult: float = 0.0,
         semantic_legacy_route: bool = False,
         semantic_unified_route: bool = False,
+        semantic_seed_stop: bool = False,
         semantic_merge_passes: int = 1,
         semantic_anchor_mode: str = "multi",
         semantic_pack_backend: str = "auto",
@@ -869,6 +870,13 @@ class LogStructuredKVCache(nn.Module):
         self.semantic_centroid_backend = semantic_centroid_backend
         self.semantic_replay_updates = bool(semantic_replay_updates)
         self.semantic_unified_route = bool(semantic_unified_route)
+        # Opt-in: during a flush, stop opening new clusters once every remaining
+        # orphan is within the attach radius R^2 = cluster_lambda_rel * s_h of an
+        # already-opened seed. Default False keeps the baseline that fills every
+        # free slot. The radius-coverage guarantee holds only when seeding stops
+        # on distance; when the free-slot cap is reached, leftover orphans still
+        # route to their nearest kept cluster but may sit beyond R^2.
+        self.semantic_seed_stop = bool(semantic_seed_stop)
         self.semantic_merge_passes = int(semantic_merge_passes)
         if self.semantic_merge_passes < 1:
             raise ValueError("semantic_merge_passes must be >= 1")
@@ -5406,16 +5414,29 @@ class LogStructuredKVCache(nn.Module):
 
             nxt = s_winner.gather(2, perm).masked_fill(~orphan, -float("inf")).argmax(-1)
             picks = [nxt]
+            # Farthest-point coverage per pick: the first seed always opens (it
+            # holds an orphan no live cluster absorbed); each later pick carries
+            # its squared distance to the nearest earlier seed.
+            pick_cover = [x.new_full(nxt.shape, float("inf"))]
             dist = distance_to(nxt).masked_fill_(~orphan, -float("inf"))
             for _ in range(n_seed - 1):
                 # Mask previous picks even for identical keys, so each
                 # newly opened cluster reserves a distinct orphan token.
                 dist.scatter_(2, nxt[..., None], -float("inf"))
                 nxt = dist.argmax(-1)
+                pick_cover.append(dist.gather(2, nxt[..., None]).squeeze(-1))
                 picks.append(nxt)
                 dist = torch.minimum(dist, distance_to(nxt))
             picked = torch.stack(picks, -1)
             used = torch.arange(n_seed, device=dev) < torch.minimum(n_free_t, orphan.sum(-1))[..., None]
+            if self.semantic_seed_stop:
+                # Open a new cluster only while the farthest remaining orphan is
+                # beyond R^2 = cluster_lambda_rel * s_h of every kept seed.
+                # Coverage is non-increasing across picks, so this trims a prefix
+                # of `used`; rejected seeds fall to the spare column (below) and
+                # route to their nearest kept seed / live cluster.
+                r2 = (self.cluster_lambda_rel * lanes(self.s_h))[..., None]
+                used = used & (torch.stack(pick_cover, -1) > r2)
             target = torch.where(used, slots_t[..., :n_seed], self.K_max)
             mu.scatter_(2, target[..., None].expand(-1, -1, -1, dim),
                         x.gather(2, picked[..., None].expand(-1, -1, -1, dim)))
@@ -5529,10 +5550,15 @@ class LogStructuredKVCache(nn.Module):
             mu = self.centroid[bi, gi]  # advanced indexing owns this temporary
             rows = torch.arange(len(lanes), device=dev)
             picked = torch.empty((len(lanes), 0), device=dev, dtype=torch.long)
+            kept = torch.ones((len(lanes), 0), device=dev, dtype=torch.bool)
+            cand = _upload(candidates, dev)
             if n_seed:
                 novelty = s_winner[bi[:, None], gi[:, None], idx].masked_fill(~valid, -float("inf"))
                 nxt = novelty.argmax(-1)
                 picks = [nxt]
+                # First seed always opens; each later pick carries its squared
+                # distance to the nearest earlier seed (farthest-point coverage).
+                pick_cover = [x.new_full((len(lanes),), float("inf"))]
                 dist = (x - x[rows, nxt].unsqueeze(1)).square().sum(-1)
                 dist.masked_fill_(~valid, -float("inf"))
                 for _ in range(n_seed - 1):
@@ -5540,43 +5566,62 @@ class LogStructuredKVCache(nn.Module):
                     # newly opened cluster reserves a distinct orphan token.
                     dist.scatter_(1, nxt[:, None], -float("inf"))
                     nxt = dist.argmax(-1)
+                    pick_cover.append(dist.gather(1, nxt[:, None]).squeeze(1))
                     picks.append(nxt)
                     dist = torch.minimum(dist, (x - x[rows, nxt].unsqueeze(1)).square().sum(-1))
                 picked = torch.stack(picks, dim=1)
+                kept = picked.new_ones(picked.shape, dtype=torch.bool)
+                if self.semantic_seed_stop:
+                    # Open a new cluster only while the farthest remaining orphan
+                    # is beyond R^2 = cluster_lambda_rel * s_h of every kept seed.
+                    # Rejected seed slots are dropped from candidate assignment
+                    # here, and from cluster creation / capacity accounting below.
+                    r2 = self.cluster_lambda_rel * self.s_h[bi, gi]
+                    kept = torch.stack(pick_cover, dim=1) > r2[:, None]
                 sr, sc, sj = _upload(np.asarray(seed_slots, dtype=np.int64).reshape(-1, 3), dev).unbind(-1)
                 mu[sr, sc] = x[sr, picked[sr, sj]]
+                cand[sr, sc] = kept[sr, sj]
 
             # Exact differences, not the GEMM expansion: the bits must not
             # depend on how many lanes or orphans share this call.
             distances = torch.cdist(x, mu, compute_mode="donot_use_mm_for_euclid_dist")
-            distances.masked_fill_(~_upload(candidates, dev)[:, None, :], float("inf"))
+            distances.masked_fill_(~cand[:, None, :], float("inf"))
             choices = distances.argmin(-1) if cap == math.inf else distances.argsort(dim=-1, stable=True).flatten(1)
-            # One device-to-host transfer for ALL seeds and assignments. No
-            # device scalar extraction or host round trip inside a lane loop.
-            decisions = torch.cat((picked, choices), dim=1).cpu().numpy()
+            # One device-to-host transfer for ALL seeds, the kept-seed mask and
+            # assignments. No device scalar extraction or host round trip.
+            decisions = torch.cat((picked, kept.long(), choices), dim=1).cpu().numpy()
             for row, (b, g, orph, free) in enumerate(lanes):
                 lane = b * n_groups + g
                 result = decisions[row]
-                seeds = result[:len(free)]
+                nf = len(free)
+                seeds = result[:nf]
+                # The kept-seed mask rides in [n_seed : 2*n_seed]; a rejected seed
+                # opens no cluster, so its orphan joins `rest` and routes to its
+                # nearest kept seed / live cluster via the masked choices below.
+                kept_row = result[n_seed:n_seed + nf].astype(np.bool_)
+                free_used = [c for c, keep in zip(free, kept_row) if keep]
+                seed_used = seeds[kept_row]
                 seeded = np.zeros(len(orph), dtype=np.bool_)
-                seeded[seeds] = True
-                for c in free:
+                seeded[seed_used] = True
+                for c in free_used:
                     new_clusters.add((lane, c))
                     direct.pop((b, g, c), None)
-                parts.append((np.full(len(free), lane), np.asarray(free, dtype=np.int64), orph[seeds],
-                              np.full(len(free), -1)))
+                parts.append((np.full(len(free_used), lane), np.asarray(free_used, dtype=np.int64),
+                              orph[seed_used], np.full(len(free_used), -1)))
                 rest = np.flatnonzero(~seeded)
+                base = 2 * n_seed
                 if cap == math.inf:
-                    chosen = result[n_seed + rest]
+                    chosen = result[base + rest]
                 else:
                     sizes = {key[2]: len(value) for key, value in direct.items() if key[:2] == (b, g)}
                     room = {
-                        c: max(0, int(cap) - self._semantic_n_total[b][g][c] - (1 if c in free else sizes.get(c, 0)))
-                        for c in self._semantic_live_clusters(b, g) + free
+                        c: max(0, int(cap) - self._semantic_n_total[b][g][c]
+                               - (1 if c in free_used else sizes.get(c, 0)))
+                        for c in self._semantic_live_clusters(b, g) + free_used
                     }
                     chosen = np.empty(len(rest), dtype=np.int64)
                     for n, t in enumerate(rest.tolist()):
-                        start = n_seed + t * self.K_max
+                        start = base + t * self.K_max
                         order = result[start:start + self.K_max].tolist()
                         # ponytail: when all clusters are full, exceed the cap
                         # at the nearest one to preserve tokens; strict rejection
