@@ -38,15 +38,19 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 精确池�
 
 ### 当前进度
 
-按 2026-12-08 最近一次确认的 ModelArts 作业状态记录。
+截至 2026-12-10，根据 ModelArts 记录和本轮确认整理各组作业的最新已知状态。
 
-| 状态 | 作业 |
-| --- | --- |
-| 已完成 | 64 卡 K12 零池 CPT、16 卡 K24 训评 smoke，以及数字、UUID、Gi、Multikey oracle 与留存重放、QA2 Dense 等 [32K 对照](#k12-32k-精确池诊断)和 [Multikey span 配对](#multikey-span-诊断) |
-| 最后确认在跑 | 64 卡 K24 `P=1024 per_token` 正式 CPT，完成后接续长评 |
-| 已开始，结果待回收 | 复用 K12 最终权重的五组 64K–1M 长评，包括三组 K12 主对照和两组 K24 迁移对照。[运行命令](#精确池运行命令) |
-| 待跑 | K24 8 卡[空共享顶层 A/B](#跳过空共享顶层与-8-卡-ab) |
-| 后续验证 | K12 8 卡空共享顶层 A/B 和 [K24 共享题干 A/B](#共享题干评分与-8-卡-ab) |
+| 作业类型 | 作业 | 最近确认状态 | 启动命令 |
+| --- | --- | --- | --- |
+| 正式训练 | 64 卡 K24 `P=1024 per_token` 256K CPT，2,000 步后自动接长评 | 12-08 最后确认在跑，待回收 checkpoint 与评测结果 | [K24 `majob.sh`](#精确池运行命令) |
+| 冻结权重评测 | 五组副本池长评，K12 路由三组、K24 路由两组，64K–1M | 12-08 已启动，待回收结果 | [五组 `eval.sh`](#精确池运行命令) |
+| 冻结权重评测 | K12 checkpoint + K12 路由，`P=1024 copy_pool/span` | 已启动，待回收结果 | [K12 span 命令](#副本池-span-长评) |
+| 冻结权重评测 | K12 checkpoint + K24 路由，`P=1024 copy_pool/span` | 已启动，待回收结果 | [K24 span 命令](#副本池-span-长评) |
+| 冻结权重评测 | Alpha `cache` 与 Hybrid，K12 checkpoint + K24 路由，`P=1024`，32K–1M | 命令已就绪，本轮计划配对运行 | [K24 Alpha 配对命令](#alpha-hybrid-长评) |
+| 性能验证 | K24 8 卡空共享顶层 A/B | 待跑，评测部分等正式 checkpoint | [8 卡 A/B 命令](#跳过空共享顶层与-8-卡-ab) |
+
+64 卡 K12 零池 CPT 和 16 卡 K24 训评 smoke 已完成。K12 的最终权重用于表中各组冻结权重评测。
+K12 8 卡空共享顶层 A/B 和 [K24 共享题干 A/B](#共享题干评分与-8-卡-ab) 留作后续性能验证。
 
 - **K12 32K 首次合并诊断已完成。** 数字和 UUID 各筛 16 条，Dense 全部答对，各追踪 2 条零池 LogKV 错例。
   只有 `P=1024` 在两项任务里都达标。按 token 失真排序时，各有同层同 KV group 在两条错例上都保住至少
@@ -133,7 +137,7 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。主线使用完整样本，长文本每任务默认上限 100 条。
 结果写入 `evaluate/ulysses_zero_pool_k12/`。 [正式评测配置](exp/qwen8b-32k/eval_ulysses_k12.yaml)
 
-当前精确池对照复用已完成的 K12 权重，零池与 `P=1024` 各组都使用相同的 64K–1M 五档长评。[精确池运行命令](#精确池运行命令)
+五组副本池主对照复用已完成的 K12 权重，使用 64K–1M 五档长评。[精确池运行命令](#精确池运行命令)
 
 Smoke 的主线只取 PIQA 和 32K `niah_single_2` 各 1 条，六档长文本各评 1 条 `niah_turns`，验证长上下文预填充和
 在同一份 KV 缓存上逐轮生成。结果写入 `evaluate/ulysses_zero_pool_k12_smoke_long/long<L>/`。
@@ -230,7 +234,7 @@ prefill 和长文本 PPL 的张量峰值约 24–25 GiB，评测阶段可按 30 
 
 ### 精确池运行命令
 
-**五组长评已开始。** 每条命令对应一个独立 ModelArts 作业，复用同一个 K12 CPT 最终 checkpoint，跑 64K、128K、256K、512K、1M
+**五组长评于 12-08 确认已开始。** 每条命令对应一个独立 ModelArts 作业，复用同一个 K12 CPT 最终 checkpoint，跑 64K、128K、256K、512K、1M
 各档支持的全部长文本任务。五组均为一卡一条，实际输入超过 32K tokens 时自动分块。两组迁移评测在推理时使用 K24 路由。
 [长文本数据准备](docs/eval-512k-1m.md) · [评测指标](docs/evaluation-metrics.md)
 
@@ -253,12 +257,35 @@ EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 DIAG_ARGS='--log_kv_copy_pool_tok
 回收结果时按任务、长度和样本配对，优先看 `niah_multikey_1/2/3` 的救回和丢失，核对 1M 的单卡峰值显存和实际输入长度。
 `P=0 → 1024 per_token` 衡量精确池收益，`1024 per_token → 1024 random` 对照失真排序与随机准入。
 
-K24 精确池训评另用以下入口。16 卡 smoke 已结束，配置为训练 1 步并评每任务 1 条。64 卡正式作业最后确认在跑，配置为训练 2,000 步后接续长评。
+K24 精确池训评另用以下入口。16 卡 smoke 已结束，配置为训练 1 步并评每任务 1 条。64 卡正式作业最后确认在跑，配置为训练 2,000 步后接续长评。正式 checkpoint 写入 `qwen8b-256k-ulysses-k24-gb8-2k-copy-pool`，自动评测结果写入该目录的 `evaluate/ulysses_copy_pool_k24/`。
 
 ```bash
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml
 ```
+
+### 副本池 span 长评
+
+两组均已启动，复用 K12 CPT 最终权重，分别使用 K12 和 K24 路由。副本池 `span` 在实际合并后，以高失真 token 为锚点组段，按每个 KV group 的 `P=1024` 槽数保留副本。以下是 K12 的 256K–1M 命令和 K24 的默认六档入口。结果分别写入 checkpoint 下的 `evaluate/ulysses_copy_pool_k12_p1024_span/` 和 `evaluate/ulysses_k12_checkpoint_k24_p1024_span/`。
+
+```bash
+EVAL_LENGTHS=256k,512k,1m EVAL_MAIN=0 \
+  bash eval.sh exp/qwen8b-32k/eval_ulysses_copy_pool_k12_p1024_span.yaml
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_span.yaml
+```
+
+### Alpha Hybrid 长评
+
+本轮使用 `qwen8b-256k-ulysses-k12-gb8-2k` 的权重和 K24 推理路由，配对评测 Alpha `cache` 与 Hybrid。两组均为 `P=1024`、`B′=364`，各跑 32K、64K、128K、256K、512K、1M，每张卡独立处理一条请求。
+
+Alpha 在归档前按连续片段做准入。`cache` 用原生分数决定尝试顺序、换出对象和置换门槛。Hybrid 用 `predict_key` 决定尝试顺序，置换双方仍按 `cache` 分数估值。配对结果用来衡量同一个 Alpha 池中尝试顺序的影响。按任务和长度对齐结果，支持逐样本输出的任务再比较答题救回与回退。
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_hybrid.yaml
+```
+
+结果分别写入 checkpoint 下的 `evaluate/ulysses_k12_checkpoint_k24_p1024_alpha_cache/` 和 `evaluate/ulysses_k12_checkpoint_k24_p1024_hybrid/`。
 
 ### K12 32K 精确池诊断
 
@@ -419,7 +446,7 @@ bash eval_copy_pool_k24_long.sh 1024 span
 
 **第二批的 89 个留存损失。** 在 `cache` 保住完整答案而 `predict_key` 丢失的样本×层中，73 个仅发生首次未入池，16 个仅发生后续淘汰，混合为 0。73 个首次拒绝均有足够的可释放空间，全部卡在整段分数门槛。答案片段的中位排名为候选的前 41%，中位差额为 7.96 个 `predict_key` 分数单位，拟换出的已入池 token 数中位数为 33。固定每次更新开始时的候选、K/V、聚类和池状态，改用 `cache` 评分后，62/73 个样本×层在对应更新中保住所有被追踪的答案 token，11 个仍被拒绝。这是选定失败案例的当次入池结果。后续生成仍由端到端配对评估。
 
-**待验证的解释与方案。** 局部 Key 预测误差能标出少数突出的 token。把段内最高四分之一的误差均值乘以整段长度，会把这部分证据赋给整段，候选和待换出片段的相对价值可能因此改变。先在已有 `first_admission_comparison.jsonl` 中比较两种评分的尝试顺序、受害片段长度和目标总分与换出成本的比值。若仍需区分排序和估值，优先测试一个混合策略，用 `predict_key` 排尝试顺序，`cache` 选待换出片段并计算双方的置换价值。在相同 prompt 上检查完整答案留存及答题救回/回退。[英文讨论稿与实现方案](docs/alpha-predict-key-discussion.md)
+**Hybrid 已完成 1.7B 配对。** Hybrid 用 `predict_key` 排尝试顺序，`cache` 选待换出片段并计算双方的置换价值。在 seed 42 的同一批 32 条 prompt 上，答对数从 `cache` 的 4 条升至 6 条，救回 2 条、回退 0 条，完整答案留存从 169 降至 127 个样本×层。下一步在同一 8B K12 checkpoint 上用 K24 路由配对比较 Alpha `cache` 与 Hybrid。[长评命令](#alpha-hybrid-长评) · [英文讨论稿](docs/alpha-predict-key-discussion.md)
 
 ### 重放与训练计时
 
