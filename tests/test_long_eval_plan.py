@@ -89,6 +89,27 @@ def _overrides(pass_args):
     return json.loads(pass_args.split(" ", 1)[1].rsplit(" --limit ", 1)[0])
 
 
+def test_k24_seed_stop_matches_the_p1024_baseline_launch(tmp_path):
+    configs = ROOT / "exp/qwen8b-32k"
+    lengths = "64k,128k,256k,512k,1m"
+    done, baseline = _launcher(tmp_path, configs / "eval_ulysses_k12_checkpoint_k24_cache_probe.yaml",
+                               env={"EVAL_LENGTHS": lengths, "EVAL_MAIN": "0"})
+    assert done.returncode == 0, done.stderr
+    done, seed_stop = _launcher(tmp_path, configs / "eval_ulysses_k12_checkpoint_k24_p1024_seed_stop.yaml")
+    assert done.returncode == 0, done.stderr
+    assert len(baseline) == len(seed_stop) == 5
+    for length, old, new in zip(lengths.split(","), baseline, seed_stop):
+        old_output, new_output = Path(old[0]), Path(new[0])
+        assert old_output.name == new_output.name == f"long{length}"
+        assert new_output.parent.name == "ulysses_k12_checkpoint_k24_p1024_seed_stop"
+        assert old_output.parent != new_output.parent
+        assert old_output.parent.parent == new_output.parent.parent
+        assert old[1:-1] == new[1:-1]
+        assert "--log_kv_copy_pool_tokens 1024" in old[-1]
+        assert "--log_kv_semantic_seed_stop false" in old[-1]
+        assert new[-1] == old[-1].replace("--log_kv_semantic_seed_stop false", "--log_kv_semantic_seed_stop true")
+
+
 @pytest.mark.parametrize(("clusters", "width"), [(12, 728), (24, 364), (48, 182)])
 def test_k12_checkpoint_hybrid_long_eval_launch(tmp_path, clusters, width):
     tag = f"ulysses_k12_checkpoint_k{clusters}_p1024_hybrid"

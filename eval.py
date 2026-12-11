@@ -2952,6 +2952,7 @@ def main(
                     "log_kv_semantic_capacity_hard_cap_mult": log_kv_semantic_capacity_hard_cap_mult,
                     "log_kv_semantic_legacy_route": log_kv_semantic_legacy_route,
                     "log_kv_semantic_unified_route": log_kv_semantic_unified_route,
+                    "log_kv_semantic_seed_stop": log_kv_semantic_seed_stop,
                     "log_kv_semantic_merge_passes": log_kv_semantic_merge_passes,
                     "log_kv_semantic_anchor_mode": log_kv_semantic_anchor_mode,
                     "log_kv_semantic_pack_backend": log_kv_semantic_pack_backend,

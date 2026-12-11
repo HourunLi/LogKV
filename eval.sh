@@ -253,6 +253,7 @@ emit("SWA_WINDOW_SIZE", "" if swa is None else int(swa))
 emit("LOG_KV_SEMANTIC", str(bool(cfg.get("log_kv_semantic_clusters", False))).lower())
 emit("LOG_KV_SEMANTIC_LEGACY_ROUTE", str(bool(cfg.get("log_kv_semantic_legacy_route", False))).lower())
 emit("LOG_KV_SEMANTIC_UNIFIED_ROUTE", str(bool(cfg.get("log_kv_semantic_unified_route", False))).lower())
+emit("LOG_KV_SEMANTIC_SEED_STOP", str(bool(cfg.get("log_kv_semantic_seed_stop", False))).lower())
 emit("LOG_KV_SEMANTIC_MERGE_PASSES", int(value_or("log_kv_semantic_merge_passes", 1)))
 emit("LOG_KV_SEMANTIC_ANCHOR_MODE", value_or("log_kv_semantic_anchor_mode", "multi"))
 emit("LOG_KV_SEMANTIC_PACK_BACKEND", value_or("log_kv_semantic_pack_backend", "auto"))
@@ -481,6 +482,7 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_semantic_clusters true
         --log_kv_semantic_legacy_route "${LOG_KV_SEMANTIC_LEGACY_ROUTE}"
         --log_kv_semantic_unified_route "${LOG_KV_SEMANTIC_UNIFIED_ROUTE}"
+        --log_kv_semantic_seed_stop "${LOG_KV_SEMANTIC_SEED_STOP}"
         --log_kv_semantic_merge_passes "${LOG_KV_SEMANTIC_MERGE_PASSES}"
         --log_kv_semantic_anchor_mode "${LOG_KV_SEMANTIC_ANCHOR_MODE}"
         --log_kv_semantic_pack_backend "${LOG_KV_SEMANTIC_PACK_BACKEND}"

@@ -1,0 +1,4 @@
+config: eval_ulysses_k12_checkpoint_k24_cache_probe.yaml
+eval_tag: ulysses_k12_checkpoint_k24_p1024_seed_stop
+eval_lengths: [64k, 128k, 256k, 512k, 1m]
+log_kv_semantic_seed_stop: true
