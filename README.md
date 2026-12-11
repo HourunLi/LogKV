@@ -278,7 +278,7 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_span.yaml
 
 本轮使用 `qwen8b-256k-ulysses-k12-gb8-2k` 的权重和 K24 推理路由，配对评测 Alpha `cache` 与 Hybrid。两组均为 `P=1024`、`B′=364`，各跑 32K、64K、128K、256K、512K、1M，每张卡独立处理一条请求。
 
-Alpha 在归档前按连续片段做准入。`cache` 用原生分数决定尝试顺序、换出对象和置换门槛。Hybrid 用 `predict_key` 决定尝试顺序，置换双方仍按 `cache` 分数估值。配对结果用来衡量同一个 Alpha 池中尝试顺序的影响。按任务和长度对齐结果，支持逐样本输出的任务再比较答题救回与回退。
+Alpha 在归档前按连续片段做准入。`cache` 用原生分数决定尝试顺序、换出对象和置换门槛。Hybrid 用 `predict_key` 决定尝试顺序，置换双方仍按 `cache` 分数估值。配对结果用来衡量同一个 Alpha 池中尝试顺序的影响。按任务和长度对齐结果，支持逐样本输出的任务按[检索策略诊断流程](#检索策略诊断流程)统计。
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml
@@ -430,6 +430,11 @@ bash eval_copy_pool_k24_long.sh 1024 span
 
 片段成员和槽位索引在 CPU 上维护，每层每个 KV group 至多记录 `P` 个常驻成员。
 `persistent_cache_bytes` 统计模型缓存张量的存储字节，片段的 Python 对象占用额外的主机内存。
+
+### 检索策略诊断流程
+
+1. **先用配对生成评估答题效果。** 固定 checkpoint、prompt、上下文长度、KV 预算和解码设置，让新策略实际执行缓存决策。按样本 ID 或 prompt hash 对齐，报告两组答对数、答题救回、回退和净增。即使答对数相同，也核对两组答对的样本是否一致。
+2. **再追踪留存和缓存事件来解释答题变化。** 优先检查救回和回退的样本，并选答题结果一致的样本作对照。查看答案 token 在哪些层被保留、在哪次入池或淘汰时发生变化。完整答案留存层数和候选排名用于定位机制，策略效果优先根据实际生成的答案判断。需要验证某一层或某条规则时，重放相同 prompt，每次只改一个因素。
 
 ### Qwen3-1.7B Alpha 精确片段池的 `predict_key` 入池诊断
 
