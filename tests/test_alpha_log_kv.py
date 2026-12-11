@@ -281,6 +281,41 @@ def test_first_admission_uses_real_whole_span_swap_cost_for_both_scores():
     assert cache["kept"] and cache["eviction_cost"] == pytest.approx(.66)
 
 
+def test_local_relaxation_compares_final_pool_and_all_candidates():
+    import numpy as np
+
+    from litgpt.alpha_log_kv import choose_spans, cut_spans
+    from unused.niah_needle_trace import per_span_tokens_needed, replay_relaxed_swaps
+
+    # At equal density each span counts only its own length and strictly better spans.
+    needed = per_span_tokens_needed(np.array([2., 1., 2., 3.]), [4, 3, 2, 1])
+    assert needed.tolist() == [5, 10, 3, 1]
+    old_positions = [0, 1]
+    cut = cut_spans([[(1, True)] * 2], [old_positions], [[2, 3]], [[True, True]], 2, 1)
+    host = [10., 10., 10.8, 10.7]
+    baseline = choose_spans(cut, host, 2)
+    assert baseline.positions == [old_positions]
+    spans = [np.array([i]) for i in range(4)]
+    cache_needed = per_span_tokens_needed(np.array([11., 11., 10.8, 10.7]), [1] * 4)
+
+    def replay(predict_needed):
+        return replay_relaxed_swaps(cut, host, 2, 0, baseline,
+                                    dict(cache=cache_needed, predict_key=np.array(predict_needed)),
+                                    spans, old_positions, {2}, np.arange(4) + 100)
+
+    rescued = replay([3, 1, 2, 4])
+    answer, = rescued["added_spans"]
+    assert answer["answer_positions"] == [2] and answer["token_ids"] == [102]
+    # Both qualify. The second candidate displaces the answer accepted earlier in this flush.
+    churn = replay([3, 4, 1, 2])
+    other, = churn["added_spans"]
+    assert other["positions"] == [3] and other["answer_positions"] == [] and churn["eligible_spans"] == 2
+    assert churn["displaced_preflush_positions"] == [1] and churn["lost_spans"][0]["token_ids"] == [101]
+    assert baseline.positions == [old_positions] and not replay([1, 2, 3, 4])["added_spans"]
+    # Equal to 90% still fails the strict swap comparison.
+    assert choose_spans(cut, [10., 10., 9.9, 0.], 2, swap_cost_factors=[1, 1, .9, 1]).positions == [old_positions]
+
+
 @pytest.mark.parametrize("score, closed, answer_span, reason, margin", [
     (.5, True, 1, "score_threshold", -1.5),
     (.1, True, 0, "evicted", 1.14),

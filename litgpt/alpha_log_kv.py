@@ -986,10 +986,11 @@ def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid
     return scores
 
 
-def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, diagnostics=None):
+def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, diagnostics=None, swap_cost_factors=None):
     """Bounded whole-span greedy. host_scores value both sides of every swap; order_scores,
     when given, only set the order candidates are tried (otherwise the value order is used).
-    Optional diagnostics record the actual per-row swap attempts."""
+    Optional diagnostics record the actual per-row swap attempts. In a counterfactual replay,
+    swap_cost_factors scales only the incoming candidate's acceptance threshold."""
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
     for positions, tokens, lengths, old_spans, closed_spans in zip(
@@ -1034,7 +1035,8 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
                     loss += density[j] * size[j]
                     if available >= length:
                         break
-            accepted = available >= length and (not remove or density[i] * length > loss)
+            threshold = loss if swap_cost_factors is None else loss * swap_cost_factors[offset + i]
+            accepted = available >= length and (not remove or density[i] * length > threshold)
             if diagnostics is not None:
                 attempts[i] = dict(room=room, available=available, victims=remove, cost=loss, accepted=accepted)
             if accepted:

@@ -38,6 +38,9 @@ the full answer in additional layers. Record both ranks at the first answer-toke
 such layer, and report how often the predictive density order fits the archived P1024 budget.
 Add --cache-gain-timeline TIMELINE.jsonl to replay only the saved P1024 crossovers and any
 --control-layer SAMPLE LAYER pairs. Record the native selector's actual swaps at the saved miss.
+Alternatively --relax-cache-swaps takes those saved swap rows and compares two final selections
+on each recorded flush. Only candidates crossing the budget under predictive ranking get a
+10% discount on the eviction cost. The native selection drives every subsequent flush.
 
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
@@ -195,6 +198,36 @@ def describe_cache_miss(span_pos, old, answer_spans, answers, selection, diagnos
     return misses
 
 
+def per_span_tokens_needed(density, lengths):
+    """Token mass at strictly higher density plus the candidate's own length, as in _record."""
+    descending = np.argsort(-density)
+    sorted_negative = -density[descending]
+    prefix = np.r_[0, np.cumsum(np.asarray(lengths)[descending])]
+    return prefix[np.searchsorted(sorted_negative, -density, side="left")] + lengths
+
+
+def replay_relaxed_swaps(cut, host, budget, sink_tokens, baseline, needed, span_pos, old_positions, answers, ids):
+    qualified = (needed["cache"] > budget) & (needed["predict_key"] <= budget)
+    alternative = al.choose_spans(cut, host, budget, sink_tokens,
+                                  swap_cost_factors=np.where(qualified, 0.9, 1.0).tolist())
+    native, relaxed = set(baseline.positions[0]), set(alternative.positions[0])
+    old_positions = set(old_positions)
+    added, lost = [], []
+    for i, span in enumerate(span_pos):
+        positions = span.tolist()
+        before, after = positions[0] in native, positions[0] in relaxed
+        if before == after:
+            continue
+        detail = dict(span=i, positions=positions, token_ids=ids[span].tolist(),
+                      answer_positions=sorted(answers.intersection(positions)),
+                      preflush_pool_positions=sorted(old_positions.intersection(positions)),
+                      eligible=bool(qualified[i]), cache_tokens_needed=int(needed["cache"][i]),
+                      predict_key_tokens_needed=int(needed["predict_key"][i]))
+        (added if after else lost).append(detail)
+    return dict(cost_factor=0.9, eligible_spans=int(qualified.sum()), added_spans=added, lost_spans=lost,
+                displaced_preflush_positions=sorted((native - relaxed) & old_positions))
+
+
 class Tracer:
     """Wraps Alpha selection; records needle ranks and optionally forces the needle in."""
 
@@ -207,6 +240,7 @@ class Tracer:
         self.answer_trace = {}
         self.cache_gain_layers = None
         self.cache_gain_targets = {}
+        self.relax_cache_swaps = False
         self.answer_positions = set()
         self.admission_targets = {}
         self.admission_decisions = {}
@@ -346,16 +380,21 @@ class Tracer:
         diagnostics = [] if needle_spans and saved_miss and int(all_pos[tokens].max()) == saved_miss["flush_end"] else None
         selection = al.choose_spans(cut, chosen, budget, sink_tokens, order_scores=order_scores, diagnostics=diagnostics)
         if layer >= 0:
-            self._record(layer, k, v, cut, old, span_pos, lengths, host, needle_spans, needle_tokens,
-                         selection, centroids, centroid_valid, beta_novelty)
+            needed = self._record(layer, k, v, cut, old, span_pos, lengths, host, needle_spans, needle_tokens,
+                                  selection, centroids, centroid_valid, beta_novelty,
+                                  rank_all=diagnostics is not None and self.relax_cache_swaps)
         if diagnostics is not None:
             self.flushes[layer][-1]["cache_swaps"] = describe_cache_miss(
                 span_pos, old, needle_spans, self.answer_positions, selection, diagnostics[0])
+            if self.relax_cache_swaps:
+                self.flushes[layer][-1]["relaxed_selection"] = replay_relaxed_swaps(
+                    cut, host, budget, sink_tokens, selection, needed, span_pos, old_positions[0],
+                    self.answer_positions, self.ids)
         return selection
 
     @torch.no_grad()
     def _record(self, layer, k, v, cut, old, span_pos, lengths, host, needle_spans, needle_tokens,
-                selection, centroids, centroid_valid, beta_novelty):
+                selection, centroids, centroid_valid, beta_novelty, *, rank_all=False):
         tokens = torch.as_tensor(cut.token_rows[0], device=k.device)
         positions = np.concatenate(span_pos)
         if layer not in self.instruction_keys and self.instruction_len:
@@ -410,14 +449,18 @@ class Tracer:
             "needle_kept": bool(needle_tokens) and needle_tokens <= kept, "needle_len": needle_len,
             "ranks": {}, "tokens_needed": {},
         }
+        all_needed = {} if rank_all else None
         for name, value in scores.items():
             density = value.float() * bonus
+            if rank_all and name in ("cache", "predict_key"):
+                all_needed[name] = per_span_tokens_needed(density.cpu().numpy(), lengths)
             best = max(float(density[i]) for i in needle_spans)
             above = density > best
             entry["ranks"][name] = int(above.sum()) + 1
             # Exact-pool tokens a pure density order needs to hold the needle span.
             entry["tokens_needed"][name] = int(length_t[above].sum()) + needle_len
         self.flushes.setdefault(layer, []).append(entry)
+        return all_needed
 
 
 @torch.no_grad()
@@ -726,8 +769,14 @@ def cache_gain_keys(samples):
     return {(s["index"], s["original"]["prompt_hash"], layer) for s in samples for layer in s["cache_gain_layers"]}
 
 
-def select_cache_swap_targets(samples, timeline, controls, expected_hits):
-    validate_cache_gain_coverage(cache_gain_keys(samples), timeline)
+def select_cache_swap_targets(samples, timeline, controls, expected_hits, *, saved_swaps=False):
+    gains = cache_gain_keys(samples)
+    if saved_swaps:
+        keys = {(r["index"], r["prompt_hash"], r["layer"]) for r in timeline}
+        if not keys <= gains or len(keys) != len(timeline):
+            raise ValueError("saved swaps must be unique archived gain layers with matching prompt hashes")
+    else:
+        validate_cache_gain_coverage(gains, timeline)
     control_keys = {tuple(pair) for pair in controls}
     if len(control_keys) != len(controls):
         raise ValueError("duplicate --control-layer pair")
@@ -747,7 +796,11 @@ def select_cache_swap_targets(samples, timeline, controls, expected_hits):
             group = "hit"
             hits += 1
         else:
+            if saved_swaps:
+                raise ValueError(f"unexpected saved swap layer {key}")
             continue
+        if saved_swaps and (group != row.get("group") or not row["first_answer_miss"].get("cache_swaps")):
+            raise ValueError(f"saved native swap or group missing or inconsistent for {key}")
         by_hash.setdefault(row["prompt_hash"], {})[row["layer"]] = dict(row, group=group)
     if found_controls != control_keys:
         raise ValueError(f"controls missing from the timeline: {sorted(control_keys - found_controls)}")
@@ -794,6 +847,21 @@ def summarize_cache_swaps(records):
                       f"range=[{min(margin):+.6g}, {max(margin):+.6g}]{normalized}")
 
 
+def summarize_relaxed_swaps(records):
+    for group in ("hit", "control", "total"):
+        rows = [r["first_answer_miss"]["relaxed_selection"] for r in records if group == "total" or r["group"] == group]
+        if not rows:
+            continue
+        added = [s for row in rows for s in row["added_spans"]]
+        lost = [s for row in rows for s in row["lost_spans"]]
+        rescued = sum(bool(s["answer_positions"]) for s in added)
+        damaged = sum(bool(s["answer_positions"]) for s in lost)
+        displaced = sum(len(row["displaced_preflush_positions"]) for row in rows)
+        print(f"{group}: sample_layers={len(rows)} answer_spans_rescued={rescued} answer_spans_lost={damaged} "
+              f"additional_other_spans={len(added) - rescued} lost_other_spans={len(lost) - damaged} "
+              f"displaced_native_tokens={sum(len(s['positions']) for s in lost)} displaced_preflush_tokens={displaced}")
+
+
 def match_first_admission(losses, timeline):
     by_index = {row["index"]: row for row in timeline}
     if len(by_index) != len(timeline) or by_index.keys() != {row["index"] for row, _, _ in losses}:
@@ -834,6 +902,7 @@ def match_replay_prompts(original, candidates, timeline=None):
 def trace_records(args, ev, lm, hf_tokenizer, samples):
     literal_texts = None if args.admission_ab else lm.tokenizer.gamma_literal_texts
     tracer = Tracer(args.oracle, literal_texts, admission_ab=args.admission_ab)
+    tracer.relax_cache_swaps = bool(args.relax_cache_swaps)
     # Boundary kinds for the diagnostic cue score: 1 span end, 2 line end.
     kind_of = np.zeros(max(lm.tokenizer.vocab_size, lm.config.padded_vocab_size), dtype=np.int64)
     kind_of[list(lm.tokenizer.alpha_span_boundary_ids)] = 1
@@ -890,6 +959,9 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                                        for score in ("cache", "predict_key"))):
                             raise RuntimeError(f"sample {sample['index']} layer {layer}: first cache miss differs from timeline")
                         record["group"] = targets[layer]["group"]
+                        if args.relax_cache_swaps and (miss["cache_swaps"] != saved["cache_swaps"]
+                                                       or "relaxed_selection" not in miss):
+                            raise RuntimeError(f"sample {sample['index']} layer {layer}: native swap replay mismatch")
                     yield record
                 continue
             tracer.admission_score = "cache" if args.admission_ab else args.admission_score
@@ -951,9 +1023,11 @@ def run_trace(args, rank, world_size):
                 if not count or (args.expected_gain_layers is not None and count != args.expected_gain_layers):
                     raise ValueError(f"archive contains {count} predict_key-only full-answer sample-layers"
                                      f" (expected {args.expected_gain_layers or 'at least one'})")
-                if args.cache_gain_timeline:
-                    samples = select_cache_swap_targets(samples, read_jsonl(args.cache_gain_timeline),
-                                                        args.control_layer, args.expected_hits)
+                target_file = args.cache_gain_timeline or args.relax_cache_swaps
+                if target_file:
+                    samples = select_cache_swap_targets(samples, read_jsonl(target_file),
+                                                        args.control_layer, args.expected_hits,
+                                                        saved_swaps=bool(args.relax_cache_swaps))
                     expected_gains = cache_gain_keys(samples)
                     count = len(expected_gains)
                 print(f"Replaying cache prefill for {len(samples)} archived prompts, recording {count} sample-layers",
@@ -1035,7 +1109,9 @@ def run_trace(args, rank, world_size):
             out.write(json.dumps(record) + "\n")
             out.flush()
             saved.append(record)
-    if args.cache_gain_timeline:
+    if args.relax_cache_swaps:
+        summarize_relaxed_swaps(saved)
+    elif args.cache_gain_timeline:
         summarize_cache_swaps(saved)
     elif args.replay_cache_gains:
         counts = Counter(r["p1024"] for r in saved)
@@ -1083,10 +1159,13 @@ def main():
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
     mode.add_argument("--replay-cache-gains", help="record cache-only prefill ranks where predict_key alone kept the full answer")
     p.add_argument("--expected-gain-layers", type=int, help="require this many sample-layers with --replay-cache-gains")
-    p.add_argument("--cache-gain-timeline", help="with --replay-cache-gains, trace swaps for saved P1024 crossovers")
+    timeline_mode = p.add_mutually_exclusive_group()
+    timeline_mode.add_argument("--cache-gain-timeline", help="with --replay-cache-gains, trace swaps for saved P1024 crossovers")
+    timeline_mode.add_argument("--relax-cache-swaps", metavar="SWAPS.jsonl",
+                               help="replay a local 10%% threshold relaxation at these saved native swaps")
     p.add_argument("--control-layer", nargs=2, type=int, metavar=("SAMPLE", "LAYER"), action="append", default=[],
-                   help="also trace this both-fit sample-layer from --cache-gain-timeline")
-    p.add_argument("--expected-hits", type=int, help="require this many P1024 crossovers in --cache-gain-timeline")
+                   help="also trace this both-fit sample-layer from the swap timeline")
+    p.add_argument("--expected-hits", type=int, help="require this many P1024 crossovers in the swap timeline")
     p.add_argument("--ab-input", help="with Hybrid A/B, reuse prompts and checkpoint from a pure predict_key A/B JSONL")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
@@ -1102,10 +1181,11 @@ def main():
         p.error("--replay-cache-gains requires --admission-score cache")
     if args.expected_gain_layers is not None and (not args.replay_cache_gains or args.expected_gain_layers < 1):
         p.error("--expected-gain-layers must be positive and requires --replay-cache-gains")
-    if args.cache_gain_timeline and not args.replay_cache_gains:
-        p.error("--cache-gain-timeline requires --replay-cache-gains")
-    if (args.control_layer or args.expected_hits is not None) and not args.cache_gain_timeline:
-        p.error("--control-layer and --expected-hits require --cache-gain-timeline")
+    swap_input = args.cache_gain_timeline or args.relax_cache_swaps
+    if swap_input and not args.replay_cache_gains:
+        p.error("a swap timeline requires --replay-cache-gains")
+    if (args.control_layer or args.expected_hits is not None) and not swap_input:
+        p.error("--control-layer and --expected-hits require a swap timeline")
     if args.ab_input and not (args.admission_ab and args.admission_score == "hybrid"):
         p.error("--ab-input requires --admission-ab --admission-score hybrid")
     if args.prompts and not args.replay_ab:
@@ -1115,7 +1195,7 @@ def main():
     if (args.replay_ab or args.ab_input or args.replay_cache_gains) and args.checkpoint:
         p.error("archived A/B runs read the exact checkpoint from the input JSONL")
     if Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains, args.cache_gain_timeline,
+        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains, swap_input,
                                         args.prompts, args.first_admission_timeline) if src
     }:
         p.error("--out must differ from the A/B, prompt and timeline inputs")
