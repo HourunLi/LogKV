@@ -75,7 +75,8 @@ def _launcher(tmp_path, config, env=None, args=()):
     shell = "\n".join(("CONFIG_FILE=$1", read_config, lengths_block, build_args, task_lists, plan_block, stub, loop))
     environment = {**os.environ, "PYTHON_BIN": sys.executable, **(env or {}),
                    "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
-    for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT"):
+    for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT",
+                 "EVAL_CHECKPOINT_DIR"):
         if name not in (env or {}):
             environment.pop(name, None)
     done = subprocess.run(["bash", "-c", shell, "bash", str(config), *args], capture_output=True, text=True,
@@ -108,6 +109,34 @@ def test_k24_seed_stop_matches_the_p1024_baseline_launch(tmp_path):
         assert "--log_kv_copy_pool_tokens 1024" in old[-1]
         assert "--log_kv_semantic_seed_stop false" in old[-1]
         assert new[-1] == old[-1].replace("--log_kv_semantic_seed_stop false", "--log_kv_semantic_seed_stop true")
+
+
+@pytest.mark.parametrize("pool", [1024, 2048])
+def test_k24_seed_stop_checkpoint_mount_priority(tmp_path, pool):
+    tag = f"ulysses_k12_checkpoint_k24_p{pool}_seed_stop"
+    training = tmp_path / "home-checkpoint"
+    notebook = tmp_path / "data-checkpoint"
+    notebook_step = notebook / "step_002000"
+    notebook_step.mkdir(parents=True)
+    (notebook_step / "lit_model.pth").touch()
+    training_weights = training / "lit_model.pth"
+    training_weights.mkdir(parents=True)
+
+    config = tmp_path / "eval.yaml"
+    parent = ROOT / "exp" / "qwen8b-32k" / f"eval_{tag}.yaml"
+    config.write_text(f"config: {parent}\nsave_path: {training}\neval_checkpoint_fallback_dir: {notebook}\n")
+
+    def output_root(env=None):
+        done, passes = _launcher(tmp_path, config, env=env)
+        assert done.returncode == 0, done.stderr
+        assert len(passes) == 5
+        assert all(Path(entry[0]).parent.name == tag for entry in passes)
+        return Path(passes[0][0]).parents[2]
+
+    assert output_root() == notebook
+    (training_weights / "weights").touch()
+    assert output_root() == training
+    assert output_root({"EVAL_CHECKPOINT_DIR": str(notebook_step)}) == notebook_step
 
 
 @pytest.mark.parametrize(("clusters", "width"), [(12, 728), (24, 364), (48, 182)])

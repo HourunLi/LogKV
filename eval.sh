@@ -156,6 +156,7 @@ import os
 import re
 import shlex
 import sys
+from pathlib import Path
 
 import yaml
 
@@ -206,11 +207,29 @@ def value_or(name, default):
     return default if value is None else value
 
 
+def has_checkpoint(directory):
+    root = Path(directory).expanduser()
+
+    def has_weights(path):
+        return path.is_file() or (path.is_dir() and next(path.iterdir(), None) is not None)
+
+    return has_weights(root / "lit_model.pth") or any(
+        has_weights(path) for path in root.glob("step_[0-9]*/lit_model.pth")
+    )
+
+
 cfg = load(sys.argv[1])
 arch_name = cfg.get("arch_name", "Qwen/Qwen3-0.6B-Base")
-save_dir = os.environ.get("EVAL_CHECKPOINT_DIR") or cfg.get("save_path") or cfg.get("checkpoint_dir")
+explicit_checkpoint = os.environ.get("EVAL_CHECKPOINT_DIR")
+save_dir = explicit_checkpoint or cfg.get("save_path") or cfg.get("checkpoint_dir")
 if not save_dir:
     raise SystemExit("Config must define save_path (training YAML) or checkpoint_dir (eval YAML).")
+
+checkpoint_available = has_checkpoint(save_dir)
+fallback_dir = cfg.get("eval_checkpoint_fallback_dir")
+if not explicit_checkpoint and not checkpoint_available and fallback_dir and has_checkpoint(fallback_dir):
+    save_dir = fallback_dir
+    checkpoint_available = True
 
 ckpt_dir = cfg.get("ckpt_dir") or os.path.join("checkpoints", arch_name)
 resume_dir = cfg.get("resume_dir")
@@ -236,6 +255,7 @@ for path in (tokenizer_dir, save_dir, resume_dir, ckpt_dir, os.path.join("checkp
         candidates.append(path)
 
 emit("SAVE_DIR", save_dir)
+emit("EVAL_CHECKPOINT_AVAILABLE", int(checkpoint_available))
 emit("EVAL_ARCH_NAME", cfg.get("arch_name") or "")
 emit("EVAL_OUTPUT_DIR", output_path)
 emit("EVAL_OUTPUT_BASENAME", result_basename)
@@ -368,10 +388,6 @@ if [ -n "${EVAL_LENGTHS}" ] && { [ -n "${2:-}" ] || [ -n "${3:-}" ]; }; then
     echo "ERROR: ${CONFIG_FILE} evaluates several lengths (EVAL_LENGTHS=${EVAL_LENGTHS}): choose tasks with EVAL_SUITES or NIAH_ONLY=1, not task-list arguments."
     exit 1
 fi
-
-checkpoint_exists() {
-    [ -f "$1" ] || { [ -d "$1" ] && [ -n "$(ls -A "$1" 2>/dev/null)" ]; }
-}
 
 checkpoint_finished() {
     "${PYTHON_BIN}" - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" <<'EOF'
@@ -590,19 +606,10 @@ if [ -n "${DIAG_ARGS}" ]; then
     echo "Extra eval args: ${DIAG_ARGS}"
 fi
 
-if ! checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
-    step_found=false
-    for weights in "${SAVE_DIR}"/step_[0-9]*/lit_model.pth; do
-        if checkpoint_exists "${weights}"; then
-            step_found=true
-            break
-        fi
-    done
-    if [[ ${step_found} == false ]]; then
-        echo "ERROR: no lit_model.pth in ${SAVE_DIR} or its step_* directories on ${HOSTNAME}." >&2
-        echo "Set EVAL_CHECKPOINT_DIR to the mounted CPT directory (or a specific step)." >&2
-        exit 1
-    fi
+if [ "${EVAL_CHECKPOINT_AVAILABLE}" != "1" ]; then
+    echo "ERROR: no lit_model.pth in ${SAVE_DIR} or its step_* directories on ${HOSTNAME}." >&2
+    echo "Set EVAL_CHECKPOINT_DIR to the mounted CPT directory (or a specific step)." >&2
+    exit 1
 fi
 
 # REPAIR_HF_CACHE=1: node 0 first repairs unreadable dataset_info.json files in the shared HF cache

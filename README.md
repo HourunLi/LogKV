@@ -257,11 +257,13 @@ EVAL_LENGTHS=64k,128k,256k,512k,1m EVAL_MAIN=0 DIAG_ARGS='--log_kv_copy_pool_tok
 回收结果时按任务、长度和样本配对，优先看 `niah_multikey_1/2/3` 的救回和丢失，核对 1M 的单卡峰值显存和实际输入长度。
 `P=0 → 1024 per_token` 衡量精确池收益，`1024 per_token → 1024 random` 对照失真排序与随机准入。
 
-Seed-stop 长评复用上面的 K12 checkpoint + K24 `P=1024 per_token` 评测配方，开启半径停止播种。
-在 ModelArts 仓库根目录运行，结果写入同一 checkpoint 下的 `evaluate/ulysses_k12_checkpoint_k24_p1024_seed_stop/`。
+Seed-stop 长评使用同一个 K12 checkpoint 和 K24 路由，可选 `P=1024` 或 `P=2048`，两组均使用 `per_token`。
+显式设置的 `EVAL_CHECKPOINT_DIR` 优先。否则先在训练作业的 `/home/ma-user/work/bucket-pangu-green/` 挂载查找权重，
+再查 Notebook 的 `/data/` 挂载。两组结果分别写入选中 checkpoint 下的 `evaluate/` 子目录。
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_seed_stop.yaml
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_seed_stop.yaml
 ```
 
 K24 精确池训评另用以下入口。16 卡 smoke 已结束，配置为训练 1 步并评每任务 1 条。64 卡正式作业最后确认在跑，配置为训练 2,000 步后接续长评。正式 checkpoint 写入 `qwen8b-256k-ulysses-k24-gb8-2k-copy-pool`，自动评测结果写入该目录的 `evaluate/ulysses_copy_pool_k24/`。
