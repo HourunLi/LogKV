@@ -1,0 +1,16 @@
+# Both arms use this recipe. Pass --log_kv_semantic_seed_stop via DIAG_ARGS.
+config: eval_ulysses_k12_checkpoint_k24_cache_probe.yaml
+eval_tag: ulysses_k24_seed_stop_ab_64k
+
+log_kv_copy_pool_tokens: 1024
+log_kv_copy_pool_policy: per_token
+log_kv_copy_pool_seed: 0
+
+eval_lengths: []
+benchmark: none
+niah_benchmark: niah_multikey_1
+eval_max_seq_lengths: [65536]
+limit: 16
+config_overrides:
+  block_size: 66560
+  rope_adjustments: {factor: 2.0, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}

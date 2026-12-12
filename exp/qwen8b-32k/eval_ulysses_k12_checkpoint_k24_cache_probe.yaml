@@ -1,4 +1,5 @@
 # Frozen zero-pool K12 CPT weights evaluated with K24 routing before matched K24 CPT results.
 config: eval_ulysses_k24_copy_pool.yaml
 save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k
+eval_checkpoint_fallback_dir: /data/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k
 eval_tag: ulysses_zero_pool_k12_checkpoint_k24_cache_probe
