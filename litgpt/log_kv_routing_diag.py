@@ -327,23 +327,27 @@ def _aggregate(out_dir: str) -> None:
     def steady(recs):
         return [r for r in recs if not r.get("cold_start", False)]
 
-    hdr = ["adm_rate", "sw_p50", "r2", "nn_p50", "nn_zero", "key_n2", "act_end",
-           "gap_p90", "seeds_op", "first_full", "n_cold"]
+    # nn_* are policy-independent, so report them for cold-start (_cs) and
+    # steady-state separately; the other stats are steady-state only.
+    hdr = ["adm_rate", "sw_p50", "r2", "nn_p50", "nn_zero", "nn_p50_cs", "nn_zero_cs",
+           "key_n2", "act_end", "gap_p90", "seeds_op", "first_full", "n_cold"]
 
     def table(group_fn, label):
         by = defaultdict(list)
         for r in rows:
             by[group_fn(r)].append(r)
-        print(f"\n== per {label} (steady-state stats exclude cold-start flushes) ==")
+        print(f"\n== per {label} (steady-state stats exclude cold-start; _cs = cold-start) ==")
         print(f"{'key':>12}  " + "  ".join(f"{h:>10}" for h in hdr))
         for k in sorted(by):
             recs = by[k]
             ss = steady(recs)
+            cold = [r for r in recs if r.get("cold_start", False)]
             act_end = max(r["active_after"] for r in recs)
             ff = [r["first_full_position"] for r in recs if r.get("first_full_position", -1) >= 0]
-            n_cold = sum(1 for r in recs if r.get("cold_start", False))
+            n_cold = len(cold)
             vals = [wmean(ss, "admission_rate"), wmean(ss, "s_winner_p50"), wmean(ss, "r2"),
-                    wmean(ss, "nn_p50"), wmean(ss, "nn_zero_frac"), wmean(ss, "key_norm2"),
+                    wmean(ss, "nn_p50"), wmean(ss, "nn_zero_frac"),
+                    wmean(cold, "nn_p50"), wmean(cold, "nn_zero_frac"), wmean(ss, "key_norm2"),
                     act_end, wmean(ss, "attach_gap_p90"), wmean(recs, "seeds_opened"),
                     (min(ff) if ff else -1), n_cold]
             cell = f"{str(k):>12}  " + "  ".join(
