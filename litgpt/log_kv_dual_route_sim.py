@@ -109,8 +109,8 @@ def _energy(sum_v, sumsq, cnt):
 class DualRouteSim:
     def __init__(self, out_dir: str):
         os.makedirs(out_dir, exist_ok=True)
-        rank = os.environ.get("RANK", "0")
-        self._fh = open(os.path.join(out_dir, f"dual_route_rank{rank}.jsonl"), "a", buffering=1)
+        self._rank = os.environ.get("RANK", "0")
+        self._fh = open(os.path.join(out_dir, f"dual_route_rank{self._rank}.jsonl"), "a", buffering=1)
         self._layers = _parse_set(os.environ.get("LOGKV_DUAL_ROUTE_LAYERS", "0,8,16,24,32"), "layers")
         if self._layers is None and os.environ.get("LOGKV_DUAL_ROUTE_LAYERS", "").strip().lower() != "all":
             self._layers = {0, 8, 16, 24, 32}
@@ -157,8 +157,8 @@ class DualRouteSim:
         if layer not in self._last_maxpos or minp <= self._last_maxpos[layer]:
             self._seq[layer] = self._seq.get(layer, -1) + 1
             self._flush_in_seq[layer] = 0
-            for (ly, g, arm) in [k for k in self._state if k[0] == layer]:
-                del self._state[(ly, g, arm)]  # reset arm states for the new sequence
+            for key in [k for k in self._state if k[0] == layer]:
+                del self._state[key]  # reset arm states (key is (layer, b, g, arm))
         else:
             self._flush_in_seq[layer] += 1
         self._last_maxpos[layer] = maxp
@@ -187,8 +187,8 @@ class DualRouteSim:
                     rec = self._route_update(
                         st, arm, kp, xt, vv, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
                         K=K, seed_stop=seed_stop)
-                    rec.update(layer=layer, b=b, g=g, arm=arm, seq=seq_id, flush=flush_in_seq,
-                               n_tokens=int(T), max_pos=maxp, r2=r2,
+                    rec.update(rank=self._rank, layer=layer, b=b, g=g, arm=arm, seq=seq_id,
+                               flush=flush_in_seq, n_tokens=int(T), max_pos=maxp, r2=r2,
                                cache_active=(cache_active if arm == "PROD" else -1))
                     self._fh.write(json.dumps(rec) + "\n")
 
@@ -326,8 +326,11 @@ def _aggregate(out_dir: str) -> None:
     import glob
     from collections import defaultdict
 
+    import re
     rows = []
     for path in sorted(glob.glob(os.path.join(out_dir, "dual_route_rank*.jsonl"))):
+        m = re.search(r"dual_route_rank(.+)\.jsonl$", os.path.basename(path))
+        file_rank = m.group(1) if m else "0"
         with open(path) as fh:
             for line in fh:
                 line = line.strip()
@@ -337,6 +340,7 @@ def _aggregate(out_dir: str) -> None:
                 if "error" in r:
                     print(f"[warn] simulator error recorded: {r['error']}")
                     continue
+                r.setdefault("rank", file_rank)  # recover rank for older records
                 rows.append(r)
     if not rows:
         print(f"no dual-route records in {out_dir}")
@@ -364,17 +368,34 @@ def _aggregate(out_dir: str) -> None:
         print("  (large drift => simulator centroids diverge from production's "
               "top-tier merges; interpret arm DIFFERENCES, not absolute occupancy)")
 
-    # Pool energies across every sample (rank, b, seq) per (layer, group);
-    # R2_cluster is a ratio of SUMMED energies, so sequences do not overwrite.
-    pools = defaultdict(lambda: defaultdict(list))   # (layer,g) -> arm -> [finals]
+    # Group finals by full sample identity, then keep only COMPLETE, MATCHED
+    # S1/S3 pairs (both arms present, same final flush and token count). Pooling
+    # a ratio of summed energies over matched pairs cannot be skewed by an
+    # unpaired or truncated sample.
     samples = defaultdict(dict)                      # (rank,layer,b,g,seq) -> {arm: final}
     for (rank, layer, b, g, seq, arm), r in final.items():
-        pools[(layer, g)][arm].append(r)
         samples[(rank, layer, b, g, seq)][arm] = r
 
-    print("\n== cluster-SSE distortion by (layer, group): pooled E_post_K and R2_cluster ==")
+    def matched(ad):
+        if not {"S1", "S3"} <= ad.keys():
+            return False
+        s1, s3 = ad["S1"], ad["S3"]
+        return s1["flush"] == s3["flush"] and abs(s1["tokens_total"] - s3["tokens_total"]) < 0.5
+
+    pools = defaultdict(lambda: defaultdict(list))   # (layer,g) -> arm -> [finals]
+    excluded = 0
+    for (rank, layer, b, g, seq), ad in samples.items():
+        if matched(ad):
+            for arm in ("S1", "S3", "PROD"):
+                if arm in ad:
+                    pools[(layer, g)][arm].append(ad[arm])
+        else:
+            excluded += 1
+
+    print(f"\n== cluster-SSE distortion by (layer, group): pooled E_post_K and R2_cluster ==")
+    print(f"   matched S1/S3 pairs pooled; excluded (incomplete/mismatched) = {excluded}")
     print(f"{'layer':>6} {'g':>3}  {'E_post[PROD]':>13} {'E_post[S1]':>12} {'E_post[S3]':>12} "
-          f"{'R2_cluster':>10} {'phaseS1':>8} {'act S1/S3':>11}")
+          f"{'R2_cluster':>10} {'phaseS1':>8} {'act S1/S3':>11} {'pairs':>6}")
     r2_pooled = []
     for (layer, g) in sorted(pools):
         a = pools[(layer, g)]
@@ -389,11 +410,11 @@ def _aggregate(out_dir: str) -> None:
         act1 = max(x["active"] for x in a["S1"])
         act3 = max(x["active"] for x in a["S3"])
         print(f"{layer:>6} {g:>3}  {eprod:>13.4g} {s1:>12.4g} {s3:>12.4g} {r2c:>10.4g} "
-              f"{phase:>8} {act1:>4}/{act3:<6}")
+              f"{phase:>8} {act1:>4}/{act3:<6} {len(a['S1']):>6}")
 
     per_sample = []
     for ad in samples.values():
-        if {"S1", "S3"} <= ad.keys() and ad["S1"]["E_post_K"] > 0:
+        if matched(ad) and ad["S1"]["E_post_K"] > 0:
             per_sample.append(ad["S3"]["E_post_K"] / ad["S1"]["E_post_K"])
     if r2_pooled:
         import statistics
