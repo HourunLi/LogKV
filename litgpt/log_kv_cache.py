@@ -64,6 +64,7 @@ from litgpt.log_kv_timing import HOST_STATS as LOGKV_HOST_STATS, logkv_cache_dia
 from litgpt.log_kv_routing_diag import _routing_diag
 from litgpt.log_kv_dual_route_sim import _dual_route_sim
 from litgpt.log_kv_route_equiv import _route_equiv_probe
+from litgpt.log_kv_calibration import _calib_collector
 from litgpt.log_kv_checkpoint import checkpoint_record_routes, checkpoint_route_replay
 
 from litgpt.log_kv_position import (
@@ -5964,6 +5965,9 @@ class LogStructuredKVCache(nn.Module):
         sim = _dual_route_sim()
         if sim is not None and replay_op_log is None and not self._replaying_updates:
             sim.observe_flush(self, k_raw, v, positions, positions_host)
+        calib = _calib_collector()
+        if calib is not None and replay_op_log is None and not self._replaying_updates:
+            calib.observe_flush(self, k_raw, positions, positions_host)
         if self.alpha_exact_tokens:
             if replay_op_log is not None:
                 raise RuntimeError("AlphaLogKV replay requires semantic_replay_updates; reranking is not allowed")
