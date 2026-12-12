@@ -106,6 +106,111 @@ def _energy(sum_v, sumsq, cnt):
     return e.clamp_min(0.0) * (cnt > 0)
 
 
+def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal,
+                   seed_stop=False, return_diag=False):
+    """Pure one-transfer attach decision for a single (batch, group) lane.
+
+    Mirrors production's ``_semantic_attach_plan_torch`` / ``_semantic_existing_assignments``
+    (log_kv_cache.py): frozen nearest-cluster joins with the semantic (+ optional
+    temporal) cost and the semantic admission test, farthest-point seeds for up to
+    ``n_free`` new clusters, then nearest live-or-seed cluster (semantic only) for
+    the remaining orphans. No caller state is mutated -- ``mu0`` / ``alive0`` are
+    cloned, so the same kernel serves the simulator's stateful arms and the
+    read-only equivalence probe (which injects production's current centroids).
+
+    Returns ``assign`` [T] long (cluster per token, -1 only if K==0), the list of
+    opened cluster ids, and -- when ``return_diag`` -- a dict with the winner-stage
+    diagnostics the equivalence probe needs (``s_winner``, ``direct``, ``winner``,
+    the winner-stage two-best cost margin, and the live-cluster count).
+    """
+    dev = xr.device
+    T = xr.size(0)
+    mu = mu0.clone()
+    alive = alive0.clone()
+    assign = torch.full((T,), -1, device=dev, dtype=torch.long)
+    live = alive.nonzero(as_tuple=False).flatten()
+    s_winner = torch.full((T,), float("inf"), device=dev, dtype=xr.dtype)
+    tie_margin = torch.full((T,), float("inf"), device=dev, dtype=xr.dtype)
+    if live.numel() > 0:
+        sem = torch.cdist(xr, mu[live]).square()        # [T, nlive] semantic distance
+        cost = sem
+        if temporal:
+            gap = (pos[:, None] - p_hi0[live][None, :]).clamp_min(0.0)
+            cost = sem + seg_eta * (gap / (gap + seg_g0))
+        wj = cost.argmin(-1)
+        s_winner = sem.gather(1, wj[:, None]).squeeze(1)
+        winner = live[wj]
+        direct = s_winner <= r2
+        if return_diag and cost.size(1) >= 2:
+            best2 = cost.topk(2, dim=-1, largest=False).values
+            tie_margin = best2[:, 1] - best2[:, 0]
+    else:
+        direct = torch.zeros(T, dtype=torch.bool, device=dev)
+        winner = torch.full((T,), -1, device=dev, dtype=torch.long)
+
+    # Orphans in position order: FPS seeding (novelty-first, running-min), then
+    # nearest-assign. Seed clusters open locally so later orphans can join them.
+    orph = (~direct).nonzero(as_tuple=False).flatten()
+    orph = orph[torch.argsort(pos[orph], stable=True)]
+    free = (~alive).nonzero(as_tuple=False).flatten()
+    n_open = int(min(free.numel(), orph.numel()))
+    opened = []
+    if n_open >= 1:
+        xo = xr[orph]
+        nov = s_winner[orph] if live.numel() > 0 else xo.square().sum(-1)
+        picks = [int(nov.argmax())]
+        cover = [float("inf")]                           # first seed always opens
+        dist = (xo - xo[picks[0]]).square().sum(-1)
+        for _ in range(n_open - 1):
+            dist[picks[-1]] = -float("inf")
+            nxt = int(dist.argmax())
+            cover.append(float(dist[nxt]))
+            picks.append(nxt)
+            dist = torch.minimum(dist, (xo - xo[nxt]).square().sum(-1))
+        if seed_stop:
+            # coverage is non-increasing -> this keeps a prefix (production parity)
+            picks = [p for p, cv in zip(picks, cover) if cv > r2]
+        open_slots = free[:len(picks)].tolist()
+        for j, c in zip(picks, open_slots):
+            assign[orph[j]] = c
+            alive[c] = True
+            mu[c] = xr[orph[j]]                          # provisional seed centroid
+            opened.append(c)
+        picks_t = torch.tensor(picks, device=dev, dtype=torch.long)
+        seeded = torch.zeros(orph.numel(), dtype=torch.bool, device=dev)
+        seeded[picks_t] = True
+        rest = orph[~seeded]
+    else:
+        rest = orph
+
+    if rest.numel() > 0:
+        live2 = alive.nonzero(as_tuple=False).flatten()
+        if live2.numel() > 0:
+            d2 = torch.cdist(xr[rest], mu[live2]).square()
+            assign[rest] = live2[d2.argmin(-1)]
+
+    assign[direct] = winner[direct]
+    if not return_diag:
+        return assign, opened
+    diag = {"s_winner": s_winner, "direct": direct, "winner": winner,
+            "tie_margin": tie_margin, "n_live": int(live.numel())}
+    return assign, opened, diag
+
+
+def _apply_update(st, assign, kp, xt, vv, pos):
+    """Scatter one flush's assigned tokens into the accumulator state (uniform;
+    seeds counted once, like production's final commit)."""
+    dev = assign.device
+    valid = assign >= 0
+    cl = assign[valid]
+    st.cnt.index_add_(0, cl, torch.ones(cl.numel(), device=dev, dtype=torch.float64))
+    st.sum_kp.index_add_(0, cl, kp[valid]); st.sumsq_kp.index_add_(0, cl, kp[valid].square().sum(-1))
+    st.sum_kt.index_add_(0, cl, xt[valid]); st.sumsq_kt.index_add_(0, cl, xt[valid].square().sum(-1))
+    st.sum_v.index_add_(0, cl, vv[valid]); st.sumsq_v.index_add_(0, cl, vv[valid].square().sum(-1))
+    st.p_hi.scatter_reduce_(0, cl, pos[valid], reduce="amax", include_self=True)
+    st.p_lo.scatter_reduce_(0, cl, pos[valid], reduce="amin", include_self=True)
+
+
 class DualRouteSim:
     def __init__(self, out_dir: str):
         os.makedirs(out_dir, exist_ok=True)
@@ -196,98 +301,19 @@ class DualRouteSim:
         pre = _PRE_SPACE[arm]
         temporal = _TEMPORAL[arm]
         xr = kp if pre else xt                      # routing keys for this arm
-        T = xr.size(0)
         # Pre-flush occupancy: the sim observes before production routes this
         # flush, so cache.alive is also pre-flush -> compare these two.
         active_before = int(st.alive.sum())
-        assign = torch.full((T,), -1, device=xr.device, dtype=torch.long)
 
-        # 1) existing-cluster winner / direct decision (semantic [+ temporal])
-        live = st.alive.nonzero(as_tuple=False).flatten()
-        s_winner = torch.full((T,), float("inf"), device=xr.device, dtype=torch.float64)
-        if live.numel() > 0:
-            mu = st.mu_route(pre)[live]             # [nlive, dk]
-            sem = torch.cdist(xr, mu).square()      # [T, nlive] semantic distance
-            cost = sem
-            if temporal:
-                gap = (pos[:, None] - st.p_hi[live][None, :]).clamp_min(0.0)
-                cost = sem + seg_eta * (gap / (gap + seg_g0))
-            wj = cost.argmin(-1)
-            s_winner = sem.gather(1, wj[:, None]).squeeze(1)
-            winner = live[wj]
-            direct = s_winner <= r2
-        else:
-            direct = torch.zeros(T, dtype=torch.bool, device=xr.device)
-            winner = torch.full((T,), -1, device=xr.device, dtype=torch.long)
-
-        # 2) orphans: FPS seeding (semantic, novelty-first) then nearest-assign
-        orph = (~direct).nonzero(as_tuple=False).flatten()
-        orph = orph[torch.argsort(pos[orph], stable=True)]
-        free = (~st.alive).nonzero(as_tuple=False).flatten()
-        n_open = int(min(free.numel(), orph.numel()))
-        opened = []
-        if n_open >= 1:
-            xo = xr[orph]
-            nov = s_winner[orph] if live.numel() > 0 else xo.square().sum(-1)
-            picks = [int(nov.argmax())]
-            cover = [float("inf")]  # first seed always opens
-            dist = (xo - xo[picks[0]]).square().sum(-1)
-            for _ in range(n_open - 1):
-                dist[picks[-1]] = -float("inf")
-                nxt = int(dist.argmax())
-                cover.append(float(dist[nxt]))
-                picks.append(nxt)
-                dist = torch.minimum(dist, (xo - xo[nxt]).square().sum(-1))
-            if seed_stop:
-                # keep the first seed and any beyond the radius; rejected seeds
-                # fall through to nearest-assign (production seed-stop parity).
-                picks = [p for p, cv in zip(picks, cover) if cv > r2]
-            open_slots = free[:len(picks)].tolist()
-            slots_t = torch.tensor(open_slots, device=xr.device)
-            picks_t = torch.tensor(picks, device=xr.device)
-            seed_tokens = orph[picks_t]
-            for j, c in zip(picks, open_slots):
-                assign[orph[j]] = c
-                st.alive[c] = True
-                opened.append(c)
-            # provisional centroids for opened clusters = their seed key (routing space)
-            if pre:
-                st.sum_kp[slots_t] = xr[seed_tokens]
-            else:
-                st.sum_kt[slots_t] = xr[seed_tokens]
-            st.cnt[slots_t] = 1.0
-            seeded = torch.zeros(orph.numel(), dtype=torch.bool, device=xr.device)
-            seeded[picks_t] = True
-            rest = orph[~seeded]
-        else:
-            rest = orph
-
-        # remaining orphans -> nearest live cluster (semantic only), among alive now
-        if rest.numel() > 0:
-            live2 = st.alive.nonzero(as_tuple=False).flatten()
-            if live2.numel() > 0:
-                mu2 = st.mu_route(pre)[live2]
-                d2 = torch.cdist(xr[rest], mu2).square()
-                assign[rest] = live2[d2.argmin(-1)]
-            # else: no clusters at all (free==0 and none alive) -- cannot happen when K>=1
-
-        # 3) direct tokens
-        assign[direct] = winner[direct]
-
-        # reset the provisional single-token accumulators we seeded, so the
-        # scatter below counts every token uniformly (seeds included).
+        # Shared pure kernel: decide every token's cluster against the frozen
+        # pre-flush centroids (the same code the equivalence probe runs against
+        # production's current centroids), then scatter the accumulator update.
+        assign, opened = _decide_assign(
+            xr, st.mu_route(pre), st.alive, st.p_hi, pos,
+            r2=r2, seg_eta=seg_eta, seg_g0=seg_g0, temporal=temporal, seed_stop=seed_stop)
         for c in opened:
-            st.sum_kp[c] = 0.0; st.sum_kt[c] = 0.0; st.cnt[c] = 0.0
-
-        # 4) apply accumulator updates for every assigned token (batched scatter)
-        valid = assign >= 0
-        cl = assign[valid]
-        st.cnt.index_add_(0, cl, torch.ones(cl.numel(), device=xr.device, dtype=torch.float64))
-        st.sum_kp.index_add_(0, cl, kp[valid]); st.sumsq_kp.index_add_(0, cl, kp[valid].square().sum(-1))
-        st.sum_kt.index_add_(0, cl, xt[valid]); st.sumsq_kt.index_add_(0, cl, xt[valid].square().sum(-1))
-        st.sum_v.index_add_(0, cl, vv[valid]); st.sumsq_v.index_add_(0, cl, vv[valid].square().sum(-1))
-        st.p_hi.scatter_reduce_(0, cl, pos[valid], reduce="amax", include_self=True)
-        st.p_lo.scatter_reduce_(0, cl, pos[valid], reduce="amin", include_self=True)
+            st.alive[c] = True
+        _apply_update(st, assign, kp, xt, vv, pos)
 
         # 5) metrics (cumulative over the sequence)
         alivef = st.alive
