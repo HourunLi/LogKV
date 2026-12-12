@@ -61,6 +61,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.bias import causal_lower_right
 
 from litgpt.log_kv_timing import HOST_STATS as LOGKV_HOST_STATS, logkv_cache_diagnostics, logkv_take_host_stats, logkv_timed
+from litgpt.log_kv_routing_diag import _routing_diag
 from litgpt.log_kv_checkpoint import checkpoint_record_routes, checkpoint_route_replay
 
 from litgpt.log_kv_position import (
@@ -5952,6 +5953,9 @@ class LogStructuredKVCache(nn.Module):
             if replay_plans is not None:
                 raise RuntimeError("semantic replay plans require CPU positions; device readback is not allowed")
             positions_host = [[int(x) for x in row] for row in positions.detach().cpu().tolist()]
+        diag = _routing_diag()
+        if diag is not None and replay_op_log is None and not self._replaying_updates:
+            diag.observe_flush(self, k_raw, positions, positions_host)
         if self.alpha_exact_tokens:
             if replay_op_log is not None:
                 raise RuntimeError("AlphaLogKV replay requires semantic_replay_updates; reranking is not allowed")
