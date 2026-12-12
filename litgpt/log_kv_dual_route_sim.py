@@ -150,6 +150,7 @@ class DualRouteSim:
         lam = float(cache.cluster_lambda_rel)
         seg_eta = float(cache.seg_eta)
         seg_g0 = float(cache.seg_g0)
+        seed_stop = bool(getattr(cache, "semantic_seed_stop", False))
 
         # sequence / reset detection (shared logic with Stage 1)
         minp, maxp = int(positions.min()), int(positions.max())
@@ -179,18 +180,19 @@ class DualRouteSim:
                 r2 = lam * float(cache.s_h[b, g])
                 cache_active = int(cache.alive[b, g].sum())
                 for arm in _ARMS:
-                    key = (layer, g, arm)
+                    key = (layer, b, g, arm)   # batch index included
                     st = self._state.get(key)
                     if st is None:
                         st = self._state[key] = _ArmState(K, dk, dv, dev)
                     rec = self._route_update(
-                        st, arm, kp, xt, vv, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0, K=K)
+                        st, arm, kp, xt, vv, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
+                        K=K, seed_stop=seed_stop)
                     rec.update(layer=layer, b=b, g=g, arm=arm, seq=seq_id, flush=flush_in_seq,
                                n_tokens=int(T), max_pos=maxp, r2=r2,
                                cache_active=(cache_active if arm == "PROD" else -1))
                     self._fh.write(json.dumps(rec) + "\n")
 
-    def _route_update(self, st, arm, kp, xt, vv, pos, *, r2, seg_eta, seg_g0, K) -> dict:
+    def _route_update(self, st, arm, kp, xt, vv, pos, *, r2, seg_eta, seg_g0, K, seed_stop=False) -> dict:
         pre = _PRE_SPACE[arm]
         temporal = _TEMPORAL[arm]
         xr = kp if pre else xt                      # routing keys for this arm
@@ -228,26 +230,34 @@ class DualRouteSim:
             xo = xr[orph]
             nov = s_winner[orph] if live.numel() > 0 else xo.square().sum(-1)
             picks = [int(nov.argmax())]
+            cover = [float("inf")]  # first seed always opens
             dist = (xo - xo[picks[0]]).square().sum(-1)
             for _ in range(n_open - 1):
                 dist[picks[-1]] = -float("inf")
                 nxt = int(dist.argmax())
+                cover.append(float(dist[nxt]))
                 picks.append(nxt)
                 dist = torch.minimum(dist, (xo - xo[nxt]).square().sum(-1))
-            open_slots = free[:n_open].tolist()
+            if seed_stop:
+                # keep the first seed and any beyond the radius; rejected seeds
+                # fall through to nearest-assign (production seed-stop parity).
+                picks = [p for p, cv in zip(picks, cover) if cv > r2]
+            open_slots = free[:len(picks)].tolist()
+            slots_t = torch.tensor(open_slots, device=xr.device)
+            picks_t = torch.tensor(picks, device=xr.device)
+            seed_tokens = orph[picks_t]
             for j, c in zip(picks, open_slots):
                 assign[orph[j]] = c
                 st.alive[c] = True
                 opened.append(c)
             # provisional centroids for opened clusters = their seed key (routing space)
-            seed_tokens = orph[torch.tensor(picks, device=xr.device)]
             if pre:
-                st.sum_kp[torch.tensor(open_slots, device=xr.device)] = xr[seed_tokens]
+                st.sum_kp[slots_t] = xr[seed_tokens]
             else:
-                st.sum_kt[torch.tensor(open_slots, device=xr.device)] = xr[seed_tokens]
-            st.cnt[torch.tensor(open_slots, device=xr.device)] = 1.0
+                st.sum_kt[slots_t] = xr[seed_tokens]
+            st.cnt[slots_t] = 1.0
             seeded = torch.zeros(orph.numel(), dtype=torch.bool, device=xr.device)
-            seeded[torch.tensor(picks, device=xr.device)] = True
+            seeded[picks_t] = True
             rest = orph[~seeded]
         else:
             rest = orph
@@ -332,10 +342,12 @@ def _aggregate(out_dir: str) -> None:
         print(f"no dual-route records in {out_dir}")
         return
 
-    # Keep the final flush of each (layer, g, seq, arm): cumulative energies.
+    # Keep the final flush of each full sample identity (rank, layer, b, g, seq,
+    # arm): its cumulative energies. Pooling later preserves every sample so one
+    # sequence cannot overwrite another.
     final = {}
     for r in rows:
-        k = (r["layer"], r["g"], r["seq"], r["arm"])
+        k = (r.get("rank", "0"), r["layer"], r["b"], r["g"], r["seq"], r["arm"])
         if k not in final or r["flush"] > final[k]["flush"]:
             final[k] = r
 
@@ -352,32 +364,53 @@ def _aggregate(out_dir: str) -> None:
         print("  (large drift => simulator centroids diverge from production's "
               "top-tier merges; interpret arm DIFFERENCES, not absolute occupancy)")
 
-    # R2 and distortion summary per (layer, g), then averaged.
-    print("\n== distortion by (layer, group): E_post_K cumulative, and R2 vs routing space ==")
+    # Pool energies across every sample (rank, b, seq) per (layer, group);
+    # R2_cluster is a ratio of SUMMED energies, so sequences do not overwrite.
+    pools = defaultdict(lambda: defaultdict(list))   # (layer,g) -> arm -> [finals]
+    samples = defaultdict(dict)                      # (rank,layer,b,g,seq) -> {arm: final}
+    for (rank, layer, b, g, seq, arm), r in final.items():
+        pools[(layer, g)][arm].append(r)
+        samples[(rank, layer, b, g, seq)][arm] = r
+
+    print("\n== cluster-SSE distortion by (layer, group): pooled E_post_K and R2_cluster ==")
     print(f"{'layer':>6} {'g':>3}  {'E_post[PROD]':>13} {'E_post[S1]':>12} {'E_post[S3]':>12} "
-          f"{'R2=S3/S1':>9} {'phaseS1':>8} {'active S1/S3':>12}")
-    by_lg = defaultdict(dict)
-    for (layer, g, seq, arm), r in final.items():
-        by_lg[(layer, g)][arm] = r  # last seq wins; fine for single-sequence runs
-    r2_vals = []
-    for (layer, g) in sorted(by_lg):
-        a = by_lg[(layer, g)]
+          f"{'R2_cluster':>10} {'phaseS1':>8} {'act S1/S3':>11}")
+    r2_pooled = []
+    for (layer, g) in sorted(pools):
+        a = pools[(layer, g)]
         if not {"S1", "S3"} <= a.keys():
             continue
-        e1, e3 = a["S1"]["E_post_K"], a["S3"]["E_post_K"]
-        r2 = e3 / e1 if e1 > 0 else float("nan")
-        r2_vals.append(r2)
-        eprod = a.get("PROD", {}).get("E_post_K", float("nan"))
-        print(f"{layer:>6} {g:>3}  {eprod:>13.4g} {e1:>12.4g} {e3:>12.4g} {r2:>9.4g} "
-              f"{a['S1']['phase_cancel_clusters']:>8} {a['S1']['active']:>5}/{a['S3']['active']:<6}")
-    if r2_vals:
+        s1 = sum(x["E_post_K"] for x in a["S1"])
+        s3 = sum(x["E_post_K"] for x in a["S3"])
+        r2c = s3 / s1 if s1 > 0 else float("nan")
+        r2_pooled.append(r2c)
+        eprod = sum(x["E_post_K"] for x in a.get("PROD", []))
+        phase = sum(x["phase_cancel_clusters"] for x in a["S1"])
+        act1 = max(x["active"] for x in a["S1"])
+        act3 = max(x["active"] for x in a["S3"])
+        print(f"{layer:>6} {g:>3}  {eprod:>13.4g} {s1:>12.4g} {s3:>12.4g} {r2c:>10.4g} "
+              f"{phase:>8} {act1:>4}/{act3:<6}")
+
+    per_sample = []
+    for ad in samples.values():
+        if {"S1", "S3"} <= ad.keys() and ad["S1"]["E_post_K"] > 0:
+            per_sample.append(ad["S3"]["E_post_K"] / ad["S1"]["E_post_K"])
+    if r2_pooled:
         import statistics
-        ok = [x for x in r2_vals if x == x]
-        print(f"\nR2 = E_post(C_post)/E_post(C_pre): mean={statistics.mean(ok):.4f}  "
-              f"median={statistics.median(ok):.4f}  (<1 => post-RoPE routing reduces "
-              f"post-RoPE reconstruction error)")
-    print("\nReminder: this is a fixed-input counterfactual. Winners still need a "
-          "small end-to-end eval -- changing routing changes downstream activations.")
+        okp = [x for x in r2_pooled if x == x]
+        print(f"\nR2_cluster = E_post(C_post)/E_post(C_pre) [cluster-SSE]: "
+              f"pooled-by-(layer,group) mean={statistics.mean(okp):.4f} median={statistics.median(okp):.4f}")
+        if per_sample:
+            ps = sorted(per_sample)
+            print(f"per-sample paired ratios: n={len(ps)} min={ps[0]:.4f} "
+                  f"median={statistics.median(ps):.4f} max={ps[-1]:.4f}")
+    print("\nCAVEAT (review point 1): E_post_K is CLUSTER-level SSE -- a single centroid"
+          " per cluster. The real ladder keeps multiple summaries per cluster, so the"
+          " realized distortion is E_ladder = E_cluster - between-summary variance."
+          " R2_cluster flatters post-RoPE routing (it optimizes this very geometry);"
+          " the decisive test is R2_ladder, on realized merges (next increment).")
+    print("Reminder: fixed-input counterfactual -- winners still need a small"
+          " end-to-end eval, since changing routing changes downstream activations.")
 
 
 if __name__ == "__main__":
