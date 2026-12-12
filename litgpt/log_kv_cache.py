@@ -63,6 +63,7 @@ from torch.nn.attention.bias import causal_lower_right
 from litgpt.log_kv_timing import HOST_STATS as LOGKV_HOST_STATS, logkv_cache_diagnostics, logkv_take_host_stats, logkv_timed
 from litgpt.log_kv_routing_diag import _routing_diag
 from litgpt.log_kv_dual_route_sim import _dual_route_sim
+from litgpt.log_kv_route_equiv import _route_equiv_probe
 from litgpt.log_kv_checkpoint import checkpoint_record_routes, checkpoint_route_replay
 
 from litgpt.log_kv_position import (
@@ -5459,6 +5460,9 @@ class LogStructuredKVCache(nn.Module):
     @logkv_timed("route_commit")
     def _semantic_attach_commit(self, assign, order, counts, k_raw, v, positions, positions_host, *, record, group=None):
         """Commit attach decisions: one stable sort gives the (lane, cluster, position) plan."""
+        probe = _route_equiv_probe()
+        if probe is not None and group is None and not self._replaying_updates:
+            probe.observe_commit(self, assign, order, counts, k_raw, positions, positions_host)
         n_batch, n_groups = assign.shape[:2]
         lane_ids = np.repeat(np.arange(n_batch * n_groups), np.repeat(counts, n_groups))
         if group is not None:
