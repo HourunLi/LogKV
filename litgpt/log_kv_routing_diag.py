@@ -192,22 +192,37 @@ class RoutingDiag:
 
         # --- full farthest-point seed-coverage trajectory per lane ---
         seed_cover = self._seed_coverage(xl, sw_l, dr_l, active_before, K_max)
+        seed_stop = bool(getattr(cache, "semantic_seed_stop", False))
 
         # --- emit one record per (layer, b, g) flush ---
+        rank = os.environ.get("RANK", "0")
         for lane in range(L):
             b, g = divmod(lane, G)
+            ab = int(host["active_before"][lane])
+            r2_lane = host["r2"][lane]
+            cover = seed_cover[lane]["cover"]
+            n_opened = seed_cover[lane]["n_opened"]
+            # Clusters production actually opens this flush: all free seeds, or,
+            # under seed-stop, the first seed plus those beyond the radius.
+            if n_opened >= 1:
+                kept = 1 + sum(1 for c in cover if c > r2_lane)
+                opened = kept if seed_stop else n_opened
+            else:
+                opened = 0
+            active_after = min(int(K_max), ab + opened)  # exact; no differencing needed
             rec = {
-                "layer": layer, "b": b, "g": g, "seq": seq_id, "flush": flush_in_seq,
+                "rank": rank, "layer": layer, "b": b, "g": g, "seq": seq_id, "flush": flush_in_seq,
                 "n_tokens": int(T), "min_pos": minp, "max_pos": maxp,
-                "n_orphan": int(host["n_orphan"][lane]),
-                "admission_rate": host["adm"][lane], "r2": host["r2"][lane],
+                "n_orphan": int(host["n_orphan"][lane]), "cold_start": ab == 0,
+                "admission_rate": host["adm"][lane], "r2": r2_lane,
                 "s_winner_p10": host["sw_q"][0][lane], "s_winner_p50": host["sw_q"][1][lane],
                 "s_winner_p90": host["sw_q"][2][lane],
                 "key_norm2": host["key_n2"][lane], "centroid_norm2": host["cent_n2"][lane],
-                "active_before": int(host["active_before"][lane]), "K_max": int(K_max),
+                "active_before": ab, "active_after": active_after, "new_clusters": opened,
+                "K_max": int(K_max), "seed_stop": seed_stop,
                 "attach_gap_p50": host["gap_q"][0][lane], "attach_gap_p90": host["gap_q"][1][lane],
-                "n_free": seed_cover[lane]["n_free"], "seeds_opened": seed_cover[lane]["n_opened"],
-                "seed_cover": seed_cover[lane]["cover"],  # finite trajectory, no inf sentinel
+                "n_free": seed_cover[lane]["n_free"], "seeds_opened": n_opened,
+                "seed_cover": cover,  # finite trajectory, no inf sentinel
             }
             if nn_host is not None:
                 rec.update({
@@ -290,42 +305,47 @@ def _aggregate(out_dir: str) -> None:
             den += wgt
         return num / den if den else float("nan")
 
-    # Derive active_after / new_clusters / first_full_position per (layer, g, seq)
-    # by differencing the active_before series: active_after(N) == active_before(N+1).
-    by_lgs = defaultdict(list)
+    # active_after / new_clusters are now recorded exactly (active_before + opened),
+    # correct even for a single-flush sequence. Derive first_full_position per
+    # (rank, layer, b, g, seq): the earliest flush whose active_after hits K_max.
+    by_seq = defaultdict(list)
     for r in rows:
-        by_lgs[(r["layer"], r["g"], r["seq"])].append(r)
-    for key, recs in by_lgs.items():
+        by_seq[(r.get("rank", "0"), r["layer"], r["b"], r["g"], r["seq"])].append(r)
+    for recs in by_seq.values():
         recs.sort(key=lambda r: r["flush"])
-        for i, r in enumerate(recs):
-            nxt = recs[i + 1]["active_before"] if i + 1 < len(recs) else r["active_before"]
-            r["active_after"] = nxt
-            r["new_clusters"] = max(0, nxt - r["active_before"])
-        first_full_pos = -1
+        ffp = -1
         for r in recs:
             if r["active_after"] >= r["K_max"]:
-                first_full_pos = r["max_pos"]
+                ffp = r["max_pos"]
                 break
         for r in recs:
-            r["first_full_position"] = first_full_pos
+            r["first_full_position"] = ffp
+
+    # Steady-state statistics exclude cold-start flushes (active_before == 0),
+    # where the cost winner / admission test are meaningless; occupancy and seed
+    # coverage are kept over all flushes.
+    def steady(recs):
+        return [r for r in recs if not r.get("cold_start", False)]
 
     hdr = ["adm_rate", "sw_p50", "r2", "nn_p50", "nn_zero", "key_n2", "act_end",
-           "gap_p90", "seeds_op", "first_full"]
+           "gap_p90", "seeds_op", "first_full", "n_cold"]
 
     def table(group_fn, label):
         by = defaultdict(list)
         for r in rows:
             by[group_fn(r)].append(r)
-        print(f"\n== per {label} ==")
+        print(f"\n== per {label} (steady-state stats exclude cold-start flushes) ==")
         print(f"{'key':>12}  " + "  ".join(f"{h:>10}" for h in hdr))
         for k in sorted(by):
             recs = by[k]
+            ss = steady(recs)
             act_end = max(r["active_after"] for r in recs)
-            ff = [r["first_full_position"] for r in recs if r["first_full_position"] >= 0]
-            vals = [wmean(recs, "admission_rate"), wmean(recs, "s_winner_p50"), wmean(recs, "r2"),
-                    wmean(recs, "nn_p50"), wmean(recs, "nn_zero_frac"), wmean(recs, "key_norm2"),
-                    act_end, wmean(recs, "attach_gap_p90"), wmean(recs, "seeds_opened"),
-                    (min(ff) if ff else -1)]
+            ff = [r["first_full_position"] for r in recs if r.get("first_full_position", -1) >= 0]
+            n_cold = sum(1 for r in recs if r.get("cold_start", False))
+            vals = [wmean(ss, "admission_rate"), wmean(ss, "s_winner_p50"), wmean(ss, "r2"),
+                    wmean(ss, "nn_p50"), wmean(ss, "nn_zero_frac"), wmean(ss, "key_norm2"),
+                    act_end, wmean(ss, "attach_gap_p90"), wmean(recs, "seeds_opened"),
+                    (min(ff) if ff else -1), n_cold]
             cell = f"{str(k):>12}  " + "  ".join(
                 (f"{v:>10.4g}" if isinstance(v, float) else f"{v:>10}") for v in vals)
             print(cell)
