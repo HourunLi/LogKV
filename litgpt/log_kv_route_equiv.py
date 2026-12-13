@@ -395,8 +395,15 @@ def _expected_coverage(path):
         return dict(cov), f"stage2a:{path}"
     with open(path) as fh:
         obj = json.load(fh)
-    cov = {(str(rk), int(ly), int(b), int(g), int(sq)): int(n)
-           for rk, ly, b, g, sq, n in obj["coverage"]}
+    entries = obj.get("coverage") if isinstance(obj, dict) else None
+    cov = {}
+    if isinstance(entries, list):
+        for e in entries:
+            try:
+                rk, ly, b, g, sq, n = e
+                cov[(str(rk), int(ly), int(b), int(g), int(sq))] = int(n)
+            except (TypeError, ValueError):
+                continue  # skip malformed rows; an all-malformed manifest -> {}
     return cov, f"manifest:{path}"
 
 
@@ -455,11 +462,15 @@ def _aggregate(out_dir: str, coverage: str | None = None) -> None:
     coverage_verified = False
     missing = truncated = extra = []
     cov_source = None
+    cov_empty = False
     if coverage is not None:
         observed = _observed_coverage(rows)
         expected, cov_source = _expected_coverage(coverage)
         missing, truncated, extra = _coverage_check(observed, expected)
-        coverage_verified = True
+        # an empty or invalid reference (empty Stage 2A dir, error-only dir, empty
+        # or malformed manifest) proves no coverage: it must not verify.
+        coverage_verified = bool(expected)
+        cov_empty = not expected
 
     tot = sum(r["ss"]["total"] for r in rows)
     exact = sum(r["ss"]["exact"] for r in rows)
@@ -532,6 +543,10 @@ def _aggregate(out_dir: str, coverage: str | None = None) -> None:
             print(f"    MISSING   rank={k[0]} layer={k[1]} b={k[2]} g={k[3]} seq={k[4]}")
         for k in truncated[:6]:
             print(f"    TRUNCATED rank={k[0]} layer={k[1]} b={k[2]} g={k[3]} seq={k[4]}")
+    elif cov_empty:
+        print(f"  coverage reference {cov_source} is EMPTY or invalid -- it proves no")
+        print("  coverage, so it does not verify. Supply a non-empty Stage 2A dir or a")
+        print("  valid coverage manifest; a true PASS requires one.")
     else:
         print("  coverage UNVERIFIED -- missing lanes and truncated sequences cannot be")
         print("  detected without a reference. Pass a Stage 2A dir or a coverage manifest")

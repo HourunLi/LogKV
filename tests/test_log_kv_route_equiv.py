@@ -93,6 +93,34 @@ def test_verdict_fail_on_empty_record(tmp_path):
     assert out["verdict"] is False and out["empty_records"] == 1
 
 
+def test_coverage_reference_must_be_nonempty_and_valid(tmp_path):
+    # an empty / error-only / malformed coverage reference proves no coverage and
+    # must NOT set coverage_verified (else it would pass silently).
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    # empty manifest
+    empty_manifest = tmp_path / "empty.json"
+    empty_manifest.write_text(json.dumps({"coverage": []}))
+    out = _aggregate(str(tmp_path), str(empty_manifest))
+    assert out["verdict"] is False and out["coverage_verified"] is False
+    # manifest missing the key / malformed rows
+    bad_manifest = tmp_path / "bad.json"
+    bad_manifest.write_text(json.dumps({"coverage": [[1, 2, 3]], "note": "malformed"}))
+    out = _aggregate(str(tmp_path), str(bad_manifest))
+    assert out["coverage_verified"] is False
+    # empty Stage 2A directory (no dual_route_rank*.jsonl)
+    empty_dir = tmp_path / "stage2a_empty"
+    empty_dir.mkdir()
+    out = _aggregate(str(tmp_path), str(empty_dir))
+    assert out["coverage_verified"] is False
+    # error-only Stage 2A directory
+    err_dir = tmp_path / "stage2a_err"
+    err_dir.mkdir()
+    (err_dir / "dual_route_rank0.jsonl").write_text(json.dumps({"error": "boom"}) + "\n")
+    out = _aggregate(str(tmp_path), str(err_dir))
+    assert out["coverage_verified"] is False
+
+
 def test_verdict_fail_on_missing_lane(tmp_path):
     recs = [_rec(0, 0, _ss(10, 10))]
     _write(tmp_path, recs)
