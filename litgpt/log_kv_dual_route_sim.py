@@ -119,9 +119,11 @@ def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal
     read-only equivalence probe (which injects production's current centroids).
 
     Returns ``assign`` [T] long (cluster per token, -1 only if K==0), the list of
-    opened cluster ids, and -- when ``return_diag`` -- a dict with the winner-stage
-    diagnostics the equivalence probe needs (``s_winner``, ``direct``, ``winner``,
-    the winner-stage two-best cost margin, and the live-cluster count).
+    opened cluster ids, and -- when ``return_diag`` -- a dict the equivalence probe
+    uses to classify disagreements by the margin of the decision that diverged:
+    ``s_winner``, ``direct``, ``winner``, ``stage`` (0 direct / 1 seed / 2 nearest),
+    ``mu_final`` (post-seed centroids), ``cover_by_slot`` (opened cluster -> FPS
+    coverage), and ``n_live``.
     """
     dev = xr.device
     T = xr.size(0)
@@ -130,7 +132,6 @@ def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal
     assign = torch.full((T,), -1, device=dev, dtype=torch.long)
     live = alive.nonzero(as_tuple=False).flatten()
     s_winner = torch.full((T,), float("inf"), device=dev, dtype=xr.dtype)
-    tie_margin = torch.full((T,), float("inf"), device=dev, dtype=xr.dtype)
     if live.numel() > 0:
         sem = torch.cdist(xr, mu[live]).square()        # [T, nlive] semantic distance
         cost = sem
@@ -141,9 +142,6 @@ def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal
         s_winner = sem.gather(1, wj[:, None]).squeeze(1)
         winner = live[wj]
         direct = s_winner <= r2
-        if return_diag and cost.size(1) >= 2:
-            best2 = cost.topk(2, dim=-1, largest=False).values
-            tie_margin = best2[:, 1] - best2[:, 0]
     else:
         direct = torch.zeros(T, dtype=torch.bool, device=dev)
         winner = torch.full((T,), -1, device=dev, dtype=torch.long)
@@ -169,7 +167,9 @@ def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal
             dist = torch.minimum(dist, (xo - xo[nxt]).square().sum(-1))
         if seed_stop:
             # coverage is non-increasing -> this keeps a prefix (production parity)
-            picks = [p for p, cv in zip(picks, cover) if cv > r2]
+            kept = [(p, cv) for p, cv in zip(picks, cover) if cv > r2]
+            picks = [p for p, _ in kept]
+            cover = [cv for _, cv in kept]
         open_slots = free[:len(picks)].tolist()
         for j, c in zip(picks, open_slots):
             assign[orph[j]] = c
@@ -192,8 +192,21 @@ def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal
     assign[direct] = winner[direct]
     if not return_diag:
         return assign, opened
+    # Per-token decision stage (0 direct / winner, 1 FPS seed, 2 nearest-assign),
+    # the post-seed centroids (so distance to any final cluster -- existing OR a
+    # seed -- is ||xr - mu_final[c]||^2), and each opened cluster's FPS coverage
+    # (for the seed-stop boundary test). The equivalence probe uses these to
+    # classify a disagreement by the margin of the decision that actually diverged.
+    stage = torch.full((T,), 2, device=dev, dtype=torch.long)
+    stage[direct] = 0
+    cover_by_slot = {}
+    if opened:
+        seed_tokens = orph[torch.tensor(picks, device=dev, dtype=torch.long)]
+        stage[seed_tokens] = 1
+        cover_by_slot = {int(c): float(cv) for c, cv in zip(open_slots, cover)}
     diag = {"s_winner": s_winner, "direct": direct, "winner": winner,
-            "tie_margin": tie_margin, "n_live": int(live.numel())}
+            "stage": stage, "mu_final": mu, "cover_by_slot": cover_by_slot,
+            "n_live": int(live.numel())}
     return assign, opened, diag
 
 
