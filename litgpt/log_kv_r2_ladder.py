@@ -95,9 +95,22 @@ Per arm (PROD / S1 / S3), per observed (layer, b, g):
      shared_tier, private_cap, copy-pool budget/policy, anchor mode, int8 bits,
      adaptive Beta, radius/eta/g0. This preserves width, level count, private
      mass and copy-pool budget.
-  2. Drive it with the ARM's assignment (from the shared ``_decide_assign``
-     kernel) in position order, via ``_semantic_new_cluster`` / the commit path,
-     NOT production's assignment. Centroids/storage evolve under that routing.
+  2. Drive it with the ARM's assignment, NOT by re-running routing. The seam is
+     thin: production's own commit entry ``_semantic_attach_commit(assign, order,
+     counts, k_raw, v, positions, positions_host, record, group=None)`` already
+     TAKES ``assign`` as an argument, so the shadow is driven by injecting an
+     arm's assignment there and letting production build the ladder. Convert the
+     arm's per-token assignment (offset order, from ``_decide_assign``) to the
+     commit's POSITION-order layout:
+         order  = argsort(positions)              # [T]
+         counts = [T]
+         assign_pos[b, g, rank] = assign_offset[order[rank]]   # int8 [B,G,T]
+     The private/shared tiers and all merges are then entirely production code.
+     For PROD's actual committed assignment this reproduces production EXACTLY by
+     construction (same commit, same ladder) -- which is what validation A below
+     confirms, so A tests the injection harness (layout conversion + shadow-cache
+     construction), not the ladder. For S1/S3 the injected assignment is the
+     kernel's counterfactual, so centroids/storage evolve under that routing.
   3. Accumulate realized distortion as the RAW Ward increment ``ward_increment``
      evaluated on the actual merge inputs, tagged private (at ``collect_beta``)
      vs shared-tier (at ``collect_tier_pair``), K and V separately, INCLUDING
@@ -129,13 +142,23 @@ Validation sequence when the driver is built (review pt 5), to separate
 ladder-reproduction errors from counterfactual-routing errors:
   A. Drive a PROD shadow ladder with production's ACTUAL committed assignments
      (not the kernel's) and verify it reproduces production: summary counts,
-     summary masses, private vs shared occupancy, and the merge decisions. Only
-     once the shadow ladder matches production under identical routing do we
-     trust its distortion numbers.
+     summary masses, private vs shared occupancy, the merge decisions, and the
+     raw K/V Ward increments. Capture both ladders as a ``LadderStateSummary``
+     (below) and diff them with ``compare_ladder_states``; a match establishes
+     the injection harness. Start on a SMALL subset of layers/KV groups, and
+     include the small-capacity synthetic fixture (``synthetic_fixture_spec``)
+     that forces repeated private and shared-tier merges -- an 8K smoke test may
+     never fill the upper levels, so without it reproduction would be unexercised
+     there. Only once the shadow ladder matches production under identical
+     routing do we trust its distortion numbers.
   B. Then enable independent S1/S3 routing (the kernel's assignments) through the
      same validated ladder, and compare E_ladder across PROD/S1/S3.
 Stage 2B (frequency-wise retention, query-weighted error) and dynamic clustering
 stay deferred until A and B hold.
+
+The LadderStateSummary / compare_ladder_states contract and the synthetic
+fixture spec are implemented below (pure, tested); the torch driver that
+populates a summary from a live cache lands with step A once equivalence passes.
 """
 
 from __future__ import annotations
@@ -303,12 +326,119 @@ def pool_r2_ladder(reports: list[LadderDistortionReport], field_name: str = "lad
     return out
 
 
+# ---------------------------------------------------------------------------
+# Step A (ladder-reproduction) contract: pure, tested now; the torch driver that
+# populates a LadderStateSummary from a live cache lands once equivalence passes.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class LadderStateSummary:
+    """One ladder's observable state, captured for reproduction checks (step A).
+
+    Populated from a live cache by the (deferred) torch driver; the fields and
+    their comparison are pure and tested here. ``masses`` are integer token
+    counts per top-level summary (compared as a permutation-robust multiset).
+    ``merge_ops`` is the sequence of realized merge decisions, each a
+    ``(tier, w_i, w_j)`` with ``tier in {"private","shared"}`` and integer masses;
+    the comparison canonicalizes orientation (w_i<=w_j) and compares as a multiset
+    so batched-merge ordering does not matter. ``ward_k``/``ward_v`` are the summed
+    RAW Ward increments (``ward_increment``) for K and V."""
+
+    alive_count: int
+    private_occupancy: int
+    shared_occupancy: int
+    masses: tuple = ()
+    merge_ops: tuple = ()
+    ward_k: float = 0.0
+    ward_v: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _canon_merge(op):
+    tier, wi, wj = op
+    wi, wj = int(round(wi)), int(round(wj))
+    return (str(tier), min(wi, wj), max(wi, wj))
+
+
+def compare_ladder_states(prod: LadderStateSummary, shadow: LadderStateSummary, *,
+                          mass_rtol: float = 1e-4, mass_atol: float = 1e-6,
+                          ward_rtol: float = 1e-4, ward_atol: float = 1e-9) -> dict:
+    """Diff a shadow ladder against production (step A). Occupancy and alive
+    counts must match exactly; summary masses must match as a sorted multiset
+    within tolerance; merge decisions must match as a canonicalized multiset; the
+    raw K/V Ward increments must match within tolerance. A shadow driven by
+    production's ACTUAL committed assignment should reproduce production exactly
+    (same commit code), so this establishes the injection harness before any
+    counterfactual-routing numbers are trusted. Returns {"match", "diffs"}."""
+    from collections import Counter
+
+    def close(a, b, rtol, atol):
+        return abs(a - b) <= atol + rtol * max(abs(a), abs(b))
+
+    diffs: dict = {}
+    for fld in ("alive_count", "private_occupancy", "shared_occupancy"):
+        pv, sv = getattr(prod, fld), getattr(shadow, fld)
+        if pv != sv:
+            diffs[fld] = (pv, sv)
+    pm, sm = sorted(prod.masses, reverse=True), sorted(shadow.masses, reverse=True)
+    if len(pm) != len(sm) or any(not close(a, b, mass_rtol, mass_atol) for a, b in zip(pm, sm)):
+        diffs["masses"] = (tuple(pm), tuple(sm))
+    pc = Counter(_canon_merge(m) for m in prod.merge_ops)
+    sc = Counter(_canon_merge(m) for m in shadow.merge_ops)
+    if pc != sc:
+        diffs["merge_ops"] = {"only_prod": dict(pc - sc), "only_shadow": dict(sc - pc)}
+    for fld in ("ward_k", "ward_v"):
+        a, b = getattr(prod, fld), getattr(shadow, fld)
+        if not close(a, b, ward_rtol, ward_atol):
+            diffs[fld] = (a, b)
+    return {"match": not diffs, "diffs": diffs}
+
+
+def synthetic_fixture_spec(seed: int = 0) -> dict:
+    """A small-capacity fixture that forces repeated private AND shared-tier
+    merges, so step-A reproduction is exercised on the upper levels an 8K smoke
+    test may never reach. Returns {"config": ShadowLadderConfig, "workload": dict,
+    "forces": str}. The (deferred) torch driver builds a LogStructuredKVCache from
+    ``config``, synthesizes ``workload`` keys/positions, drives PROD and a shadow
+    through the ``_semantic_attach_commit`` injection seam, captures each as a
+    LadderStateSummary, and diffs them with ``compare_ladder_states``. The numbers
+    are a starting point: raise ``n_latent`` / ``n_flush`` if the top level still
+    does not saturate in the target build."""
+    config = ShadowLadderConfig(
+        k_max=8, shared_tier=True, private_cap=4, anchor_mode="post_rope_mean",
+        beta_adaptive_merge=True, copy_pool_tokens=16, copy_pool_policy="per_token",
+        copy_pool_seed=seed, cluster_lambda_rel=1.0, seg_eta=0.0, seg_g0=1.0,
+        budget_mode=None, storage_bits=8, real_int8=True,
+    )
+    workload = {
+        "n_flush": 24, "tokens_per_flush": 32, "dim_k": 16, "dim_v": 16,
+        "n_latent": 16, "cluster_spread": 0.05, "seed": seed,
+        "n_batch": 1, "n_groups": 2,
+    }
+    forces = (
+        "k_max=8 with n_latent=16 well-separated centroids keeps opening clusters "
+        "past the alive cap, so the private tier (cap 4) overflows and triggers "
+        "repeated Beta merges; across 24 flushes the shared tier saturates and "
+        "triggers repeated Ward merges, including non-singleton merges on the upper "
+        "levels. post_rope_mean + int8 exercise the S3 storage / quant path."
+    )
+    return {"config": config, "workload": workload, "forces": forces}
+
+
 def _shadow_run(*args, **kwargs):
     raise NotImplementedError(
-        "R2_ladder shadow-ladder driver is deferred until equivalence passes. "
-        "Implement by reusing LogStructuredKVCache ladder methods per arm and the "
-        "log_kv_copy_pool.tier_distortion / collect_beta / collect_tier_pair seams; "
-        "see this module's docstring for the plan."
+        "R2_ladder shadow-ladder driver is deferred until the equivalence smoke "
+        "test passes. Implement the THIN injection seam: convert each arm's "
+        "per-token assignment to the commit's position-order layout and call "
+        "production's own LogStructuredKVCache._semantic_attach_commit(assign, "
+        "order, counts, k_raw, v, positions, positions_host, record, group=None); "
+        "the private/shared ladder and all merges are then production code. "
+        "Capture PROD and shadow as LadderStateSummary and gate on "
+        "compare_ladder_states (step A) before enabling S1/S3; exercise it on "
+        "synthetic_fixture_spec(). See this module's docstring for the plan."
     )
 
 
