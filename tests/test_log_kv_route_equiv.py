@@ -2,9 +2,11 @@
 
 Covers the disagreement classifier -- it must classify by the margin of the
 decision that ACTUALLY diverged (so an A/B near-tie never explains a jump to a
-distant cluster C), across all stages -- and the strict PASS/FAIL verdict, which
-must fail on probe errors, record gaps, unexplained disagreements, or a
-post-RoPE mismatch, independently of the raw exact-agreement rate.
+distant cluster C), across all stages, and must retain as unexplained any case
+whose production stage cannot be established (``ambiguous``) -- and the strict
+PASS/FAIL verdict, which must fail on probe errors, record gaps, unexplained
+disagreements, empty records, a post-RoPE mismatch, or coverage that is
+unverified / missing lanes / truncated, independently of the raw exact rate.
 """
 
 import json
@@ -20,28 +22,32 @@ EPS = 0.01
 
 def test_classify_covers_all_stages_and_distant_c():
     # nearest-stage tie between the ACTUAL chosen pair
-    assert _classify_disagreement(True, 1.0, 1.0 + 0.5 * EPS, None, None, EPS) == (True, "nearest_tie")
+    assert _classify_disagreement(True, 1.0, 1.0 + 0.5 * EPS, None, None, False, EPS) == (True, "nearest_tie")
     # the distant-C trap: a near-tie must NOT explain a jump to a far cluster
-    assert _classify_disagreement(True, 1.0, 50.0, None, None, EPS) == (False, "hard")
-    # admission boundary (direct/orphan status flip)
-    assert _classify_disagreement(True, 1.0, 50.0, 0.3 * EPS, None, EPS) == (True, "admission")
-    assert _classify_disagreement(True, 1.0, 50.0, 5 * EPS, None, EPS) == (False, "hard")
-    # seed-stop boundary
-    assert _classify_disagreement(True, 1.0, 50.0, None, 0.4 * EPS, EPS) == (True, "seed_stop")
+    assert _classify_disagreement(True, 1.0, 50.0, None, None, False, EPS) == (False, "hard")
+    # admission boundary (reliably-established direct/orphan status flip)
+    assert _classify_disagreement(True, 1.0, 50.0, 0.3 * EPS, None, False, EPS) == (True, "admission")
+    assert _classify_disagreement(True, 1.0, 50.0, 5 * EPS, None, False, EPS) == (False, "hard")
+    # seed-stop boundary (only passed when seed-stop was actually enabled)
+    assert _classify_disagreement(True, 1.0, 50.0, None, 0.4 * EPS, False, EPS) == (True, "seed_stop")
     # production opened a cluster the simulator did not -> seed-selection divergence
-    assert _classify_disagreement(False, 1.0, float("inf"), None, None, EPS) == (False, "seed_mismatch")
+    assert _classify_disagreement(False, 1.0, float("inf"), None, None, False, EPS) == (False, "seed_mismatch")
+    # stage unknowable, nothing positively explains -> unexplained "ambiguous",
+    # NOT silently attributed to admission
+    assert _classify_disagreement(True, 1.0, 50.0, None, None, True, EPS) == (False, "ambiguous")
 
 
 def _ss(total, exact, unexpl=0, reasons=None, fd=None):
-    r = {"admission": 0, "nearest_tie": 0, "seed_stop": 0, "hard": 0, "seed_mismatch": 0}
+    r = {"admission": 0, "nearest_tie": 0, "seed_stop": 0,
+         "hard": 0, "seed_mismatch": 0, "ambiguous": 0}
     if reasons:
         r.update(reasons)
     return {"total": total, "exact": exact, "dis": total - exact, "unexplained": unexpl,
             "by_reason": r, "count_l1": 0, "count_max": 0, "maxpos_absdiff": 0.0, "first_div": fd}
 
 
-def _rec(seq, flush, ss, postrope=0.0):
-    return {"rank": "0", "layer": 8, "b": 0, "g": 0, "seq": seq, "flush": flush, "n_tokens": 10,
+def _rec(seq, flush, ss, postrope=0.0, b=0, g=0):
+    return {"rank": "0", "layer": 8, "b": b, "g": g, "seq": seq, "flush": flush, "n_tokens": 10,
             "max_pos": 100, "r2": 1.0, "eps": 1e-3, "cache_active": 3, "ss": ss, "ss_details": [],
             "mirror": {"total": 10, "exact": 10, "dis": 0}, "mirror_active": 3,
             "drift": {"cos_min": 0.99, "cos_mean": 0.99, "absmax": 0.1}, "postrope_absmax": postrope}
@@ -51,36 +57,97 @@ def _write(tmp_path, recs):
     (tmp_path / "route_equiv_rank0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
 
 
+def _manifest(tmp_path, recs, bump=0):
+    """Write a coverage manifest matching recs (bump>0 to force truncation)."""
+    cov = {}
+    for r in recs:
+        k = (str(r["rank"]), int(r["layer"]), int(r["b"]), int(r["g"]), int(r["seq"]))
+        cov[k] = max(cov.get(k, 0), int(r["flush"]) + 1)
+    p = tmp_path / "cov.json"
+    p.write_text(json.dumps({"coverage": [[k[0], k[1], k[2], k[3], k[4], v + bump]
+                                          for k, v in cov.items()]}))
+    return str(p)
+
+
 def test_verdict_pass_clean(tmp_path):
-    _write(tmp_path, [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))])
-    out = _aggregate(str(tmp_path))
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
     assert out["verdict"] is True and out["exact"] == 20 and out["unexplained"] == 0
+    assert out["coverage_verified"] is True and out["missing"] == 0 and out["truncated"] == 0
+
+
+def test_verdict_fail_without_coverage_reference(tmp_path):
+    # a clean run with no coverage reference cannot be a PASS: missing lanes and
+    # truncated sequences would be undetectable
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path))
+    assert out["verdict"] is False and out["coverage_verified"] is False
+
+
+def test_verdict_fail_on_empty_record(tmp_path):
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 0, _ss(0, 0), b=0, g=1)]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
+    assert out["verdict"] is False and out["empty_records"] == 1
+
+
+def test_verdict_fail_on_missing_lane(tmp_path):
+    recs = [_rec(0, 0, _ss(10, 10))]
+    _write(tmp_path, recs)
+    # manifest expects an extra (b=0,g=1) lane that was never observed
+    cov = {"coverage": [["0", 8, 0, 0, 0, 1], ["0", 8, 0, 1, 0, 1]]}
+    p = tmp_path / "cov.json"
+    p.write_text(json.dumps(cov))
+    out = _aggregate(str(tmp_path), str(p))
+    assert out["verdict"] is False and out["missing"] == 1
+
+
+def test_verdict_fail_on_truncated_sequence(tmp_path):
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    # manifest expects one more flush than observed -> truncated
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs, bump=1))
+    assert out["verdict"] is False and out["truncated"] == 1
+
+
+def test_verdict_fail_on_ambiguous(tmp_path):
+    recs = [_rec(0, 0, _ss(10, 9, unexpl=1, reasons={"ambiguous": 1},
+                           fd={"pos": 5.0, "stage": "nearest", "reason": "ambiguous"}))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
+    assert out["verdict"] is False and out["unexplained"] == 1
 
 
 def test_verdict_fail_on_hard(tmp_path):
-    _write(tmp_path, [_rec(0, 0, _ss(10, 9, unexpl=1, reasons={"hard": 1},
-                                     fd={"pos": 5.0, "stage": "nearest", "reason": "hard"}))])
-    out = _aggregate(str(tmp_path))
+    recs = [_rec(0, 0, _ss(10, 9, unexpl=1, reasons={"hard": 1},
+                           fd={"pos": 5.0, "stage": "nearest", "reason": "hard"}))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
     assert out["verdict"] is False and out["unexplained"] == 1
 
 
 def test_verdict_fail_on_flush_gap_even_if_explained(tmp_path):
     # an explained (float-tie) disagreement is fine, but a missing flush is not
-    _write(tmp_path, [_rec(0, 0, _ss(10, 10)),
-                      _rec(0, 2, _ss(10, 9, unexpl=0, reasons={"nearest_tie": 1},
-                                     fd={"pos": 2.0, "stage": "nearest", "reason": "nearest_tie"}))])
-    out = _aggregate(str(tmp_path))
+    recs = [_rec(0, 0, _ss(10, 10)),
+            _rec(0, 2, _ss(10, 9, unexpl=0, reasons={"nearest_tie": 1},
+                           fd={"pos": 2.0, "stage": "nearest", "reason": "nearest_tie"}))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
     assert out["verdict"] is False and out["gaps"] == 1 and out["unexplained"] == 0
 
 
 def test_verdict_fail_on_postrope(tmp_path):
-    _write(tmp_path, [_rec(0, 0, _ss(10, 10), postrope=5e-3)])
-    out = _aggregate(str(tmp_path))
+    recs = [_rec(0, 0, _ss(10, 10), postrope=5e-3)]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
     assert out["verdict"] is False and out["postrope_max"] == 5e-3
 
 
 def test_verdict_fail_on_probe_error(tmp_path):
+    recs = [_rec(0, 0, _ss(10, 10))]
     (tmp_path / "route_equiv_rank0.jsonl").write_text(
-        json.dumps({"error": "boom"}) + "\n" + json.dumps(_rec(0, 0, _ss(10, 10))) + "\n")
-    out = _aggregate(str(tmp_path))
+        json.dumps({"error": "boom"}) + "\n" + json.dumps(recs[0]) + "\n")
+    out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
     assert out["verdict"] is False and out["errors"] == 1

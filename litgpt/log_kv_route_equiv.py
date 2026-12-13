@@ -34,13 +34,20 @@ Equivalence verdict (single-step), deliberately strict (review pt 1):
                     share production's winner, the only remaining existing-cluster
                     case);
     - seed_stop   : the simulator opened cs as a seed and |coverage - r2| <= eps.
-  Everything else is unexplained: ``hard`` (a genuine within-stage divergence) or
+  Everything else is unexplained: ``hard`` (a genuine within-stage divergence),
   ``seed_mismatch`` (production opened a cluster the simulator did not, or vice
-  versa -- an FPS-selection divergence). EXACT agreement is reported separately
-  from this tolerance analysis. The verdict is PASS only when there are no probe
-  errors, record completeness holds (contiguous flush indices per sample), and
-  there are zero unexplained disagreements; probe errors or missing records force
-  FAIL.
+  versa -- an FPS-selection divergence), or ``ambiguous`` (production's decision
+  stage cannot be established from the committed assignment -- e.g. the simulator
+  orphaned t but production landed on the winner, which direct-attach and an
+  orphan returning by nearest-centroid both produce; admission is NOT attributed
+  there). EXACT agreement is reported separately from this tolerance analysis.
+  The verdict is PASS only when: no probe errors; record completeness holds
+  (contiguous flush indices per sample); every record has a positive valid-token
+  count (a zero-valid-token or truncated-to-empty flush must not pass silently);
+  record coverage is cross-checked against an external reference (Stage 2A dir or
+  a coverage manifest) with no missing lanes and no truncated sequences; and zero
+  unexplained disagreements. Probe errors, missing/empty records, unverified or
+  short coverage all force FAIL.
 
 Because single-step routing is pre-RoPE, the simulator's POST-RoPE key
 materialization (used by S3) is checked separately against production's
@@ -55,7 +62,8 @@ Env knobs:
   * ``LOGKV_ROUTE_EQUIV_MAX_DETAILS`` -- max per-disagreement detail rows per lane
     (default 64)
 
-Aggregate with::  python -m litgpt.log_kv_route_equiv <dir>
+Aggregate with::  python -m litgpt.log_kv_route_equiv <dir> [stage2a_dir | manifest.json]
+The 2nd arg supplies the coverage reference (required for a true PASS).
 """
 
 from __future__ import annotations
@@ -90,15 +98,19 @@ def _parse_set(env_val):
     return {int(x) for x in env_val.split(",") if x.strip() != ""}
 
 
-def _classify_disagreement(cp_valid, sem_cs, sem_cp, admission_slack, seed_stop_slack, eps):
+def _classify_disagreement(cp_valid, sem_cs, sem_cp, admission_slack, seed_stop_slack, ambiguous, eps):
     """Classify one disagreement by the margin of the decision that diverged.
 
-    ``admission_slack`` = s_winner - r2 when the direct/orphan status flips, else
-    None; ``seed_stop_slack`` = coverage - r2 when the simulator opened cs as a
-    seed, else None; ``sem_cs``/``sem_cp`` are squared distances to the post-seed
-    centroids of the chosen clusters; ``cp_valid`` is False when production's
-    cluster is not a simulator candidate (a seed-selection divergence).
-    Returns (explained: bool, reason: str)."""
+    ``admission_slack`` = s_winner - r2, passed ONLY when a direct/orphan flip is
+    reliably established (else None, so admission is never attributed to an
+    inactive/unknown mechanism); ``seed_stop_slack`` = coverage - r2, passed ONLY
+    when seed-stop is enabled and the simulator opened cs as a seed (else None);
+    ``sem_cs``/``sem_cp`` are squared distances to the post-seed centroids of the
+    chosen clusters; ``cp_valid`` is False when production's cluster is not a
+    simulator candidate (a seed-selection divergence); ``ambiguous`` is True when
+    production's decision stage cannot be established from the committed
+    assignment alone. Returns (explained: bool, reason: str); anything not
+    positively explained is retained as unexplained."""
     if admission_slack is not None and abs(admission_slack) <= eps:
         return True, "admission"
     if cp_valid and abs(sem_cp - sem_cs) <= eps:
@@ -107,12 +119,18 @@ def _classify_disagreement(cp_valid, sem_cs, sem_cp, admission_slack, seed_stop_
         return True, "seed_stop"
     if not cp_valid:
         return False, "seed_mismatch"
+    if ambiguous:
+        return False, "ambiguous"
     return False, "hard"
 
 
-def _single_step(xr, real, pos, diag, a_ss, opened, alive0, r2, eps, max_details):
+def _single_step(xr, real, pos, diag, a_ss, opened, alive0, r2, eps, seed_stop, max_details):
     """Compare the single-step assignment (a_ss) to production (real) and classify
-    every disagreement. Returns (summary dict, detail list)."""
+    every disagreement. Returns (summary dict, detail list).
+
+    ``seed_stop`` is production's seed-stop flag: coverage slack is only a valid
+    explanation when seed-stop is actually enabled, so we never attribute a
+    disagreement to a mechanism that was not in play."""
     dev = xr.device
     K = alive0.numel()
     valid = real >= 0
@@ -131,7 +149,8 @@ def _single_step(xr, real, pos, diag, a_ss, opened, alive0, r2, eps, max_details
     present = (cnt_x > 0) | (cnt_r > 0)
     maxpos = float((mp_x - mp_r)[present].abs().max()) if bool(present.any()) else 0.0
 
-    by_reason = {"admission": 0, "nearest_tie": 0, "seed_stop": 0, "hard": 0, "seed_mismatch": 0}
+    by_reason = {"admission": 0, "nearest_tie": 0, "seed_stop": 0,
+                 "hard": 0, "seed_mismatch": 0, "ambiguous": 0}
     details = []
     if dis.numel():
         stage = diag["stage"]
@@ -148,11 +167,30 @@ def _single_step(xr, real, pos, diag, a_ss, opened, alive0, r2, eps, max_details
             sem_cs = float(((xr[t] - mu_final[cs]) ** 2).sum())
             cp_valid = bool(alive0[cp]) or cp in opened_set
             sem_cp = float(((xr[t] - mu_final[cp]) ** 2).sum()) if cp_valid else float("inf")
-            prod_direct = int(winner[t]) == cp and int(winner[t]) >= 0
-            status_flip = bool(direct[t]) != prod_direct
-            adm = float(s_winner[t] - r2) if status_flip else None
-            ss_slack = (cover[cs] - r2) if cs in cover else None
-            explained, reason = _classify_disagreement(cp_valid, sem_cs, sem_cp, adm, ss_slack, eps)
+            w = int(winner[t])
+            # Establish production's decision stage only where it is CERTAIN.
+            #  - sim direct-attached to cs (= its winner) but prod landed on cp != cs:
+            #    direct-attach always lands on the winner, so prod could not have
+            #    direct-attached to cp -> prod did not admit t. The direct/orphan
+            #    status reliably flipped, so admission is a valid explanation.
+            #  - sim orphaned and cp == winner: prod may have admitted (direct) OR
+            #    orphaned and returned to the winner by nearest-centroid. The stage
+            #    is unknowable from the committed assignment alone -> do NOT
+            #    attribute admission; mark ambiguous so it stays unexplained unless
+            #    nearest_tie/seed_stop positively account for it.
+            #  - sim orphaned and cp != winner: prod also could not direct-attach, so
+            #    both orphaned (no status flip) and admission does not apply.
+            if bool(direct[t]):
+                adm = float(s_winner[t] - r2)
+                ambiguous = False
+            else:
+                adm = None
+                ambiguous = (w >= 0 and cp == w)
+            # coverage slack is only a real decision boundary when seed-stop is on
+            # and the simulator actually opened cs as a seed.
+            ss_slack = (cover[cs] - r2) if (seed_stop and cs in cover) else None
+            explained, reason = _classify_disagreement(
+                cp_valid, sem_cs, sem_cp, adm, ss_slack, ambiguous, eps)
             by_reason[reason] += 1
             if len(details) < max_details:
                 details.append({
@@ -163,7 +201,7 @@ def _single_step(xr, real, pos, diag, a_ss, opened, alive0, r2, eps, max_details
                     "explained": explained, "reason": reason,
                 })
 
-    unexplained = by_reason["hard"] + by_reason["seed_mismatch"]
+    unexplained = by_reason["hard"] + by_reason["seed_mismatch"] + by_reason["ambiguous"]
     first_div = details[0] if details else None
     summary = {
         "total": total, "exact": exact, "dis": total - exact,
@@ -264,7 +302,7 @@ class RouteEquivProbe:
                     xr, mu0, alive0, p_hi0, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
                     temporal=True, seed_stop=seed_stop, return_diag=True)
                 ss, details = _single_step(xr, real, pos, diag_ss, a_ss, opened_ss,
-                                           alive0, r2, eps, self._max_details)
+                                           alive0, r2, eps, seed_stop, self._max_details)
 
                 postrope = 0.0
                 if sim_xt_all is not None:
@@ -316,7 +354,63 @@ class RouteEquivProbe:
 # Aggregation CLI -> explicit PASS/FAIL verdict
 # ----------------------------------------------------------------------------
 
-def _aggregate(out_dir: str) -> None:
+def _observed_coverage(rows):
+    """{(rank,layer,b,g,seq): n_flushes} observed in the equivalence records."""
+    from collections import defaultdict
+    cov = defaultdict(int)
+    for r in rows:
+        k = (str(r["rank"]), int(r["layer"]), int(r["b"]), int(r["g"]), int(r["seq"]))
+        cov[k] = max(cov[k], int(r["flush"]) + 1)
+    return dict(cov)
+
+
+def _expected_coverage(path):
+    """Load the expected per-lane flush coverage for the cross-check.
+
+    ``path`` is either a Stage 2A output directory (``dual_route_rank*.jsonl`` --
+    the natural ground truth of which flushes happened; run it with the SAME
+    LOGKV_*_LAYERS / _GROUPS filters so the dense layer ids align) or a manifest
+    ``.json`` of the form ``{"coverage": [[rank, layer, b, g, seq, n_flushes], ...]}``
+    -- which is exactly the observed-coverage snapshot of a known-good run.
+    Returns ({(rank,layer,b,g,seq): n_flushes}, source_str)."""
+    import glob
+    import re
+    from collections import defaultdict
+    if os.path.isdir(path):
+        cov = defaultdict(int)
+        for p in sorted(glob.glob(os.path.join(path, "dual_route_rank*.jsonl"))):
+            m = re.search(r"dual_route_rank(.+)\.jsonl$", os.path.basename(p))
+            frank = m.group(1) if m else "0"
+            with open(p) as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    r = json.loads(line)
+                    if "error" in r:
+                        continue
+                    k = (str(r.get("rank", frank)), int(r["layer"]), int(r["b"]),
+                         int(r["g"]), int(r["seq"]))
+                    cov[k] = max(cov[k], int(r["flush"]) + 1)
+        return dict(cov), f"stage2a:{path}"
+    with open(path) as fh:
+        obj = json.load(fh)
+    cov = {(str(rk), int(ly), int(b), int(g), int(sq)): int(n)
+           for rk, ly, b, g, sq, n in obj["coverage"]}
+    return cov, f"manifest:{path}"
+
+
+def _coverage_check(observed, expected):
+    """missing = expected lanes absent from observed; truncated = observed has
+    fewer flushes than expected; extra = observed lanes not in expected (a filter
+    mismatch -- warned, never a FAIL on its own)."""
+    missing = sorted(k for k in expected if k not in observed)
+    truncated = sorted(k for k in expected if k in observed and observed[k] < expected[k])
+    extra = sorted(k for k in observed if k not in expected)
+    return missing, truncated, extra
+
+
+def _aggregate(out_dir: str, coverage: str | None = None) -> None:
     import glob
     import re
     import statistics
@@ -352,6 +446,21 @@ def _aggregate(out_dir: str) -> None:
         if fl != list(range(fl[-1] + 1)) or len(set(fl)) != len(fl):
             gaps += 1
 
+    # a record with no valid tokens cannot witness equivalence -- it must not be
+    # counted as a silent PASS (a zero-valid-token or truncated-to-empty flush)
+    empty_records = sum(1 for r in rows if r["ss"]["total"] <= 0)
+
+    # coverage cross-check: missing lanes and truncated sequences are only
+    # detectable against an external expectation, so a true PASS requires one.
+    coverage_verified = False
+    missing = truncated = extra = []
+    cov_source = None
+    if coverage is not None:
+        observed = _observed_coverage(rows)
+        expected, cov_source = _expected_coverage(coverage)
+        missing, truncated, extra = _coverage_check(observed, expected)
+        coverage_verified = True
+
     tot = sum(r["ss"]["total"] for r in rows)
     exact = sum(r["ss"]["exact"] for r in rows)
     dis = sum(r["ss"]["dis"] for r in rows)
@@ -366,7 +475,7 @@ def _aggregate(out_dir: str) -> None:
     print("\n== SINGLE-STEP equivalence (kernel vs production, identical frozen state) ==")
     print(f"  EXACT agreement: {exact}/{tot} = {100.0*exact/max(tot,1):.4f}%   (reported independently of tolerance)")
     print(f"  disagreements={dis}  by reason={dict(reasons)}")
-    print(f"  UNEXPLAINED (hard + seed_mismatch) = {unexpl}")
+    print(f"  UNEXPLAINED (hard + seed_mismatch + ambiguous) = {unexpl}")
 
     # first divergence across the run (earliest flush, then position)
     firsts = [r for r in rows if r["ss"]["first_div"]]
@@ -413,25 +522,50 @@ def _aggregate(out_dir: str) -> None:
         print(f"  centroid drift cos-sim (min over alive, by index; valid pre-divergence): "
               f"worst={min(drift):.5f} median={statistics.median(drift):.5f}")
 
+    print("\n== RECORD COVERAGE ==")
+    print(f"  empty (zero-valid-token) records = {empty_records} (need 0)")
+    if coverage_verified:
+        print(f"  cross-checked against {cov_source}")
+        print(f"    missing lanes = {len(missing)} (need 0)  truncated sequences = {len(truncated)} (need 0)"
+              + (f"  extra lanes = {len(extra)} [filter mismatch -- not a FAIL]" if extra else ""))
+        for k in missing[:6]:
+            print(f"    MISSING   rank={k[0]} layer={k[1]} b={k[2]} g={k[3]} seq={k[4]}")
+        for k in truncated[:6]:
+            print(f"    TRUNCATED rank={k[0]} layer={k[1]} b={k[2]} g={k[3]} seq={k[4]}")
+    else:
+        print("  coverage UNVERIFIED -- missing lanes and truncated sequences cannot be")
+        print("  detected without a reference. Pass a Stage 2A dir or a coverage manifest")
+        print("  as the 2nd arg; a true PASS requires it.")
+
     post_ok = pr_max < 1e-3
-    verdict = (errors == 0) and (gaps == 0) and (unexpl == 0) and post_ok
+    cov_ok = coverage_verified and not missing and not truncated
+    verdict = ((errors == 0) and (gaps == 0) and (unexpl == 0) and post_ok
+               and (empty_records == 0) and cov_ok)
     print(f"\n== VERDICT: {'PASS' if verdict else 'FAIL'} ==")
     print(f"  errors={errors} (need 0)  record_gaps={gaps} (need 0)  "
           f"unexplained_disagreements={unexpl} (need 0)  postrope_ok={post_ok} (<1e-3)")
+    print(f"  empty_records={empty_records} (need 0)  coverage_verified={coverage_verified} "
+          f"(need True)  missing={len(missing)} truncated={len(truncated)} (need 0)")
     if verdict:
         print("  => _decide_assign reproduces production; S1/S3 counterfactuals are faithful.")
     else:
         print("  => NOT established. Exact agreement above is informative, but equivalence")
-        print("     requires no errors, complete records, zero unexplained disagreements, and")
-        print("     matching post-RoPE materialization. Inspect the UNEXPLAINED rows above.")
+        print("     requires no errors, complete non-empty records, verified coverage with no")
+        print("     missing/truncated lanes, zero unexplained disagreements, and matching")
+        print("     post-RoPE materialization. Inspect the UNEXPLAINED/coverage rows above.")
     return {"verdict": verdict, "exact": exact, "total": tot, "unexplained": unexpl,
-            "errors": errors, "gaps": gaps, "postrope_max": pr_max, "by_reason": dict(reasons)}
+            "errors": errors, "gaps": gaps, "postrope_max": pr_max, "by_reason": dict(reasons),
+            "empty_records": empty_records, "coverage_verified": coverage_verified,
+            "missing": len(missing), "truncated": len(truncated)}
 
 
 if __name__ == "__main__":
     import sys
 
-    if len(sys.argv) != 2:
-        print("usage: python -m litgpt.log_kv_route_equiv <dir>")
+    if len(sys.argv) not in (2, 3):
+        print("usage: python -m litgpt.log_kv_route_equiv <dir> [stage2a_dir | coverage_manifest.json]")
+        print("  the 2nd arg cross-checks record coverage (missing lanes / truncated")
+        print("  sequences); a true PASS requires it. Run Stage 2A with the same")
+        print("  LOGKV_*_LAYERS / _GROUPS filters so dense layer ids align.")
         raise SystemExit(2)
-    _aggregate(sys.argv[1])
+    _aggregate(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None)
