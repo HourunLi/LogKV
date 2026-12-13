@@ -237,9 +237,14 @@ class CalibCollector:
                     if "key_norm2" in self._stats:
                         sd["key_norm2"] = cap(X.square().sum(-1))
                     if "nn_sqdist" in self._stats and T > 1:
-                        d = torch.cdist(X, X).square()
-                        d.fill_diagonal_(float("inf"))
-                        sd["nn_sqdist"] = cap(d.min(-1).values)
+                        # Sample queries first, compare to the FULL reference set
+                        # (exact NN for the sampled queries), excluding self-matches.
+                        # O(nq*T) instead of O(T*T): ~16-32x less for a 2048 flush.
+                        nq = min(self._sample, T)
+                        qidx = torch.linspace(0, T - 1, nq, device=X.device).long()
+                        dq = torch.cdist(X[qidx], X).square()
+                        dq[torch.arange(nq, device=X.device), qidx] = float("inf")
+                        sd["nn_sqdist"] = dq.min(-1).values.tolist()
                     if "fps_cover" in self._stats and T > 1:
                         sd["fps_cover"] = self._fps_cover(X, torch)
                     rec[space] = sd
