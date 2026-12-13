@@ -45,9 +45,12 @@ Equivalence verdict (single-step), deliberately strict (review pt 1):
   (contiguous flush indices per sample); every record has a positive valid-token
   count (a zero-valid-token or truncated-to-empty flush must not pass silently);
   record coverage is cross-checked against an external reference (Stage 2A dir or
-  a coverage manifest) with no missing lanes and no truncated sequences; and zero
-  unexplained disagreements. Probe errors, missing/empty records, unverified or
-  short coverage all force FAIL.
+  a coverage manifest) that is itself COMPLETE -- non-empty, free of probe-error
+  rows, with every lane/flush carrying all three arms (PROD, S1, S3) and
+  contiguous sequence/flush indices -- with no missing lanes and no truncated
+  sequences; and zero unexplained disagreements. Probe errors, missing/empty
+  records, a degenerate reference (empty, error-contaminated, arm-incomplete, or
+  gappy) and short coverage all force FAIL.
 
 Because single-step routing is pre-RoPE, the simulator's POST-RoPE key
 materialization (used by S3) is checked separately against production's
@@ -63,7 +66,9 @@ Env knobs:
     (default 64)
 
 Aggregate with::  python -m litgpt.log_kv_route_equiv <dir> [stage2a_dir | manifest.json]
-The 2nd arg supplies the coverage reference (required for a true PASS).
+The 2nd arg supplies the coverage reference (required for a true PASS). The
+process exits 0 only on VERDICT PASS, 1 otherwise (FAIL or no records), so a
+pipeline can gate on the exit status rather than scraping stdout.
 """
 
 from __future__ import annotations
@@ -74,7 +79,7 @@ import os
 import numpy as np
 import torch
 
-from litgpt.log_kv_dual_route_sim import _decide_assign
+from litgpt.log_kv_dual_route_sim import _ARMS, _decide_assign
 
 _ENV_DIR = "LOGKV_ROUTE_EQUIV_DIR"
 _STAGE_NAME = {0: "direct", 1: "seed", 2: "nearest"}
@@ -365,19 +370,51 @@ def _observed_coverage(rows):
 
 
 def _expected_coverage(path):
-    """Load the expected per-lane flush coverage for the cross-check.
+    """Load the expected per-lane flush coverage AND validate the reference itself.
 
     ``path`` is either a Stage 2A output directory (``dual_route_rank*.jsonl`` --
     the natural ground truth of which flushes happened; run it with the SAME
     LOGKV_*_LAYERS / _GROUPS filters so the dense layer ids align) or a manifest
-    ``.json`` of the form ``{"coverage": [[rank, layer, b, g, seq, n_flushes], ...]}``
-    -- which is exactly the observed-coverage snapshot of a known-good run.
-    Returns ({(rank,layer,b,g,seq): n_flushes}, source_str)."""
+    ``.json``. The manifest's ``coverage`` entries are ``[rank, layer, b, g, seq,
+    n_flushes]`` or, to assert arm completeness, ``[rank, layer, b, g, seq,
+    n_flushes, [arm, ...]]`` (the arms present at EVERY flush of that lane).
+
+    A coverage reference can be present yet degenerate, and such a reference must
+    not certify anything. Three such failures are detected here and returned in
+    ``meta`` so the verdict can reject them:
+      * ``arms_incomplete`` -- a lane/flush whose arm set is not the full
+        ``(PROD, S1, S3)``; enumerated whenever the reference carries arms (every
+        Stage 2A record does), so a PROD-only Stage 2A dir (S1/S3 collectors
+        silently gone) no longer looks fully covered.
+      * ``ref_errors`` -- probe-error rows in the reference; a reference that
+        mixes valid records with collector errors is contaminated.
+      * ``seq_gaps`` / ``flush_gaps`` -- non-contiguous sequence or flush indices,
+        so a whole sequence omitted between others is caught.
+
+    Returns ``(cov, meta)`` with ``cov = {(rank,layer,b,g,seq): n_flushes}`` and
+    ``meta`` carrying ``source``, ``arms_checked``, ``arms_incomplete``,
+    ``ref_errors``, ``seq_gaps``, ``flush_gaps`` and ``required_arms``."""
     import glob
     import re
     from collections import defaultdict
+
+    required = set(_ARMS)
+    cov: dict = defaultdict(int)
+    arms_seen: dict = defaultdict(set)   # (rank,layer,b,g,seq,flush) -> {arm}
+    flushes: dict = defaultdict(set)     # (rank,layer,b,g,seq) -> {flush}
+    seqs: dict = defaultdict(set)        # (rank,layer,b,g) -> {seq}
+    ref_errors = 0
+    arms_checked = False
+
+    def note(rk, ly, b, g, sq, fl):
+        k = (str(rk), int(ly), int(b), int(g), int(sq))
+        cov[k] = max(cov[k], int(fl) + 1)
+        flushes[k].add(int(fl))
+        seqs[(str(rk), int(ly), int(b), int(g))].add(int(sq))
+        return k
+
     if os.path.isdir(path):
-        cov = defaultdict(int)
+        source = f"stage2a:{path}"
         for p in sorted(glob.glob(os.path.join(path, "dual_route_rank*.jsonl"))):
             m = re.search(r"dual_route_rank(.+)\.jsonl$", os.path.basename(p))
             frank = m.group(1) if m else "0"
@@ -388,23 +425,48 @@ def _expected_coverage(path):
                         continue
                     r = json.loads(line)
                     if "error" in r:
+                        ref_errors += 1
                         continue
-                    k = (str(r.get("rank", frank)), int(r["layer"]), int(r["b"]),
-                         int(r["g"]), int(r["seq"]))
-                    cov[k] = max(cov[k], int(r["flush"]) + 1)
-        return dict(cov), f"stage2a:{path}"
-    with open(path) as fh:
-        obj = json.load(fh)
-    entries = obj.get("coverage") if isinstance(obj, dict) else None
-    cov = {}
-    if isinstance(entries, list):
-        for e in entries:
-            try:
-                rk, ly, b, g, sq, n = e
-                cov[(str(rk), int(ly), int(b), int(g), int(sq))] = int(n)
-            except (TypeError, ValueError):
-                continue  # skip malformed rows; an all-malformed manifest -> {}
-    return cov, f"manifest:{path}"
+                    rk = str(r.get("rank", frank))
+                    note(rk, r["layer"], r["b"], r["g"], r["seq"], r["flush"])
+                    arm = r.get("arm")
+                    if arm is not None:
+                        arms_checked = True
+                        arms_seen[(rk, int(r["layer"]), int(r["b"]), int(r["g"]),
+                                   int(r["seq"]), int(r["flush"]))].add(str(arm))
+    else:
+        source = f"manifest:{path}"
+        with open(path) as fh:
+            obj = json.load(fh)
+        entries = obj.get("coverage") if isinstance(obj, dict) else None
+        if isinstance(entries, list):
+            for e in entries:
+                try:
+                    rk, ly, b, g, sq, n = e[:6]
+                    k = note(rk, ly, b, g, sq, int(n) - 1)
+                    for fl in range(int(n)):
+                        flushes[k].add(fl)
+                    arm_list = e[6] if len(e) >= 7 else None
+                    if arm_list:
+                        arms_checked = True
+                        for fl in range(int(n)):
+                            arms_seen[(k[0], k[1], k[2], k[3], k[4], fl)].update(
+                                str(a) for a in arm_list)
+                except (TypeError, ValueError):
+                    continue  # skip malformed rows; an all-malformed manifest -> {}
+
+    cov = dict(cov)
+    arms_incomplete = sorted(
+        (rk, ly, b, g, sq, fl)
+        for (rk, ly, b, g, sq), flset in flushes.items()
+        for fl in flset
+        if arms_seen.get((rk, ly, b, g, sq, fl), set()) != required) if arms_checked else []
+    seq_gaps = sorted(k for k, s in seqs.items() if sorted(s) != list(range(max(s) + 1)))
+    flush_gaps = sorted(k for k, s in flushes.items() if sorted(s) != list(range(max(s) + 1)))
+    meta = {"source": source, "arms_checked": arms_checked, "ref_errors": ref_errors,
+            "arms_incomplete": arms_incomplete, "seq_gaps": seq_gaps,
+            "flush_gaps": flush_gaps, "required_arms": sorted(required)}
+    return cov, meta
 
 
 def _coverage_check(observed, expected):
@@ -458,19 +520,30 @@ def _aggregate(out_dir: str, coverage: str | None = None) -> None:
     empty_records = sum(1 for r in rows if r["ss"]["total"] <= 0)
 
     # coverage cross-check: missing lanes and truncated sequences are only
-    # detectable against an external expectation, so a true PASS requires one.
+    # detectable against an external expectation, so a true PASS requires one --
+    # AND that expectation must itself be complete (all arms, no probe errors, no
+    # omitted sequence/flush), else a degenerate reference certifies nothing.
     coverage_verified = False
     missing = truncated = extra = []
     cov_source = None
     cov_empty = False
+    ref_errors = 0
+    arms_incomplete = seq_gaps = flush_gaps = []
+    arms_checked = False
     if coverage is not None:
         observed = _observed_coverage(rows)
-        expected, cov_source = _expected_coverage(coverage)
+        expected, cov_meta = _expected_coverage(coverage)
+        cov_source = cov_meta["source"]
+        ref_errors = cov_meta["ref_errors"]
+        arms_incomplete = cov_meta["arms_incomplete"]
+        seq_gaps, flush_gaps = cov_meta["seq_gaps"], cov_meta["flush_gaps"]
+        arms_checked = cov_meta["arms_checked"]
         missing, truncated, extra = _coverage_check(observed, expected)
-        # an empty or invalid reference (empty Stage 2A dir, error-only dir, empty
-        # or malformed manifest) proves no coverage: it must not verify.
-        coverage_verified = bool(expected)
         cov_empty = not expected
+        # the reference verifies coverage only when it is non-empty AND complete:
+        # no probe errors, no partial-arm or omitted-sequence/flush lanes.
+        coverage_verified = (bool(expected) and ref_errors == 0 and not arms_incomplete
+                             and not seq_gaps and not flush_gaps)
 
     tot = sum(r["ss"]["total"] for r in rows)
     exact = sum(r["ss"]["exact"] for r in rows)
@@ -536,17 +609,31 @@ def _aggregate(out_dir: str, coverage: str | None = None) -> None:
     print("\n== RECORD COVERAGE ==")
     print(f"  empty (zero-valid-token) records = {empty_records} (need 0)")
     if coverage_verified:
-        print(f"  cross-checked against {cov_source}")
+        print(f"  cross-checked against {cov_source}"
+              + ("" if arms_checked else " [no arm info -- arm completeness NOT asserted]"))
         print(f"    missing lanes = {len(missing)} (need 0)  truncated sequences = {len(truncated)} (need 0)"
               + (f"  extra lanes = {len(extra)} [filter mismatch -- not a FAIL]" if extra else ""))
         for k in missing[:6]:
             print(f"    MISSING   rank={k[0]} layer={k[1]} b={k[2]} g={k[3]} seq={k[4]}")
         for k in truncated[:6]:
             print(f"    TRUNCATED rank={k[0]} layer={k[1]} b={k[2]} g={k[3]} seq={k[4]}")
-    elif cov_empty:
-        print(f"  coverage reference {cov_source} is EMPTY or invalid -- it proves no")
-        print("  coverage, so it does not verify. Supply a non-empty Stage 2A dir or a")
-        print("  valid coverage manifest; a true PASS requires one.")
+    elif coverage is not None:
+        print(f"  coverage reference {cov_source} does NOT verify:")
+        if cov_empty:
+            print("    EMPTY/invalid -- no coverage at all (empty dir, error-only dir, or")
+            print("    empty/malformed manifest). Supply a non-empty, complete reference.")
+        if ref_errors:
+            print(f"    {ref_errors} probe-error row(s) in the reference -- it mixes valid")
+            print("    records with collector errors and cannot be trusted as ground truth.")
+        if arms_incomplete:
+            print(f"    {len(arms_incomplete)} lane/flush(es) missing an arm (need all of "
+                  f"{cov_meta['required_arms']}); e.g. " + ", ".join(
+                      f"L{k[1]} b{k[2]} g{k[3]} seq{k[4]} flush{k[5]}" for k in arms_incomplete[:4]))
+        if seq_gaps:
+            print(f"    {len(seq_gaps)} lane(s) with a non-contiguous sequence index -- a")
+            print("    whole sequence was omitted.")
+        if flush_gaps:
+            print(f"    {len(flush_gaps)} lane(s) with a non-contiguous flush index.")
     else:
         print("  coverage UNVERIFIED -- missing lanes and truncated sequences cannot be")
         print("  detected without a reference. Pass a Stage 2A dir or a coverage manifest")
@@ -561,6 +648,9 @@ def _aggregate(out_dir: str, coverage: str | None = None) -> None:
           f"unexplained_disagreements={unexpl} (need 0)  postrope_ok={post_ok} (<1e-3)")
     print(f"  empty_records={empty_records} (need 0)  coverage_verified={coverage_verified} "
           f"(need True)  missing={len(missing)} truncated={len(truncated)} (need 0)")
+    print(f"  reference: errors={ref_errors} arms_incomplete={len(arms_incomplete)} "
+          f"seq_gaps={len(seq_gaps)} flush_gaps={len(flush_gaps)} (all need 0; "
+          f"arms_asserted={arms_checked})")
     if verdict:
         print("  => _decide_assign reproduces production; S1/S3 counterfactuals are faithful.")
     else:
@@ -571,7 +661,10 @@ def _aggregate(out_dir: str, coverage: str | None = None) -> None:
     return {"verdict": verdict, "exact": exact, "total": tot, "unexplained": unexpl,
             "errors": errors, "gaps": gaps, "postrope_max": pr_max, "by_reason": dict(reasons),
             "empty_records": empty_records, "coverage_verified": coverage_verified,
-            "missing": len(missing), "truncated": len(truncated)}
+            "missing": len(missing), "truncated": len(truncated),
+            "ref_errors": ref_errors, "arms_incomplete": len(arms_incomplete),
+            "arms_checked": arms_checked, "seq_gaps": len(seq_gaps),
+            "flush_gaps": len(flush_gaps)}
 
 
 if __name__ == "__main__":
@@ -582,5 +675,10 @@ if __name__ == "__main__":
         print("  the 2nd arg cross-checks record coverage (missing lanes / truncated")
         print("  sequences); a true PASS requires it. Run Stage 2A with the same")
         print("  LOGKV_*_LAYERS / _GROUPS filters so dense layer ids align.")
+        print("  Exit code: 0 on VERDICT PASS, 1 otherwise (FAIL or no records), 2 on")
+        print("  this usage error -- so a pipeline can gate on the process status.")
         raise SystemExit(2)
-    _aggregate(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None)
+    result = _aggregate(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None)
+    # Propagate the verdict through the exit status: a printed "VERDICT: FAIL"
+    # (or no records at all) must NOT exit 0, so automated runs detect failures.
+    raise SystemExit(0 if (result is not None and result["verdict"]) else 1)

@@ -69,6 +69,23 @@ def _manifest(tmp_path, recs, bump=0):
     return str(p)
 
 
+def _lane_flushes(recs):
+    return [(str(r["rank"]), int(r["layer"]), int(r["b"]), int(r["g"]),
+             int(r["seq"]), int(r["flush"])) for r in recs]
+
+
+def _stage2a_dir(tmp_path, lane_flushes, arms=("PROD", "S1", "S3"), errors=0, name="stage2a"):
+    """Write a Stage 2A reference dir with one record per (lane/flush, arm)."""
+    d = tmp_path / name
+    d.mkdir()
+    lines = [json.dumps({"rank": str(rk), "layer": ly, "b": b, "g": g,
+                         "arm": arm, "seq": sq, "flush": fl})
+             for (rk, ly, b, g, sq, fl) in lane_flushes for arm in arms]
+    lines += [json.dumps({"error": "collector boom"}) for _ in range(errors)]
+    (d / "dual_route_rank0.jsonl").write_text("".join(s + "\n" for s in lines))
+    return str(d)
+
+
 def test_verdict_pass_clean(tmp_path):
     recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
     _write(tmp_path, recs)
@@ -179,3 +196,86 @@ def test_verdict_fail_on_probe_error(tmp_path):
         json.dumps({"error": "boom"}) + "\n" + json.dumps(recs[0]) + "\n")
     out = _aggregate(str(tmp_path), _manifest(tmp_path, recs))
     assert out["verdict"] is False and out["errors"] == 1
+
+
+# --- reference-completeness cross-check (arm / error / sequence coverage) -----
+
+def test_verdict_pass_with_complete_stage2a_reference(tmp_path):
+    # a Stage 2A dir carrying all three arms per lane/flush verifies coverage and
+    # asserts arm completeness (arms_checked True)
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _stage2a_dir(tmp_path, _lane_flushes(recs)))
+    assert out["verdict"] is True and out["coverage_verified"] is True
+    assert out["arms_checked"] is True and out["arms_incomplete"] == 0 and out["ref_errors"] == 0
+
+
+def test_verdict_fail_on_prod_only_reference(tmp_path):
+    # S1/S3 collectors silently gone: every lane/flush is "present" but arm
+    # -incomplete, so a PROD-only reference must not certify coverage
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _stage2a_dir(tmp_path, _lane_flushes(recs), arms=("PROD",)))
+    assert out["verdict"] is False and out["coverage_verified"] is False
+    assert out["arms_checked"] is True and out["arms_incomplete"] == 2
+
+
+def test_verdict_fail_on_reference_error_contamination(tmp_path):
+    # valid records mixed with a collector error -> the reference is contaminated
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _stage2a_dir(tmp_path, _lane_flushes(recs), errors=1))
+    assert out["verdict"] is False and out["coverage_verified"] is False and out["ref_errors"] == 1
+
+
+def test_verdict_fail_on_omitted_sequence_in_reference(tmp_path):
+    # the reference has seqs {0, 2} for the lane (seq 1 omitted) -> non-contiguous
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(2, 0, _ss(10, 10))]
+    _write(tmp_path, recs)
+    out = _aggregate(str(tmp_path), _stage2a_dir(tmp_path, _lane_flushes(recs)))
+    assert out["verdict"] is False and out["coverage_verified"] is False and out["seq_gaps"] >= 1
+
+
+def test_manifest_with_arms_asserts_completeness(tmp_path):
+    # a 7-tuple manifest can declare the arms present; declaring all three
+    # verifies, declaring only PROD is arm-incomplete and fails
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"coverage": [["0", 8, 0, 0, 0, 2, ["PROD", "S1", "S3"]]]}))
+    assert _aggregate(str(tmp_path), str(good))["verdict"] is True
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"coverage": [["0", 8, 0, 0, 0, 2, ["PROD"]]]}))
+    out = _aggregate(str(tmp_path), str(bad))
+    assert out["verdict"] is False and out["arms_incomplete"] == 2 and out["arms_checked"] is True
+
+
+def test_cli_exit_code_reflects_verdict(tmp_path):
+    # the process must exit 0 only on PASS and non-zero on FAIL / no records, so a
+    # pipeline can gate on the exit status rather than scraping stdout
+    import os
+    import subprocess
+    import sys
+
+    import litgpt
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(litgpt.__file__)))
+    env = {**os.environ, "PYTHONPATH": repo_root + os.pathsep + os.environ.get("PYTHONPATH", "")}
+
+    def run(*args):
+        return subprocess.run([sys.executable, "-m", "litgpt.log_kv_route_equiv", *args],
+                              capture_output=True, text=True, env=env, cwd=str(tmp_path))
+
+    recs = [_rec(0, 0, _ss(10, 10)), _rec(0, 1, _ss(10, 10))]
+    _write(tmp_path, recs)
+    ref = _stage2a_dir(tmp_path, _lane_flushes(recs))
+
+    ok = run(str(tmp_path), ref)
+    assert "VERDICT: PASS" in ok.stdout and ok.returncode == 0, (ok.returncode, ok.stdout)
+    # no coverage reference -> FAIL -> exit 1 (even though records are clean)
+    bad = run(str(tmp_path))
+    assert "VERDICT: FAIL" in bad.stdout and bad.returncode == 1, (bad.returncode, bad.stdout)
+    # empty output dir -> no records -> exit 1 (never a silent success)
+    empty = tmp_path / "empty_out"
+    empty.mkdir()
+    none = run(str(empty), ref)
+    assert none.returncode == 1, (none.returncode, none.stdout)
