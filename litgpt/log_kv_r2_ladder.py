@@ -45,18 +45,33 @@ int8 storage via ``log_kv_int8.encode`` / ``decode`` / ``store_rows`` /
 ``read_ladder``.
 
 ------------------------------------------------------------------------------
-Reuse seam (the key find): merge distortion is ALREADY instrumented
+Reuse seam: the merge DECISIONS and input tensors, but compute raw Ward SSE
 ------------------------------------------------------------------------------
-The copy pool already measures realized merge distortion -- that is how K24
-"retains copies by first-merge distortion". Reuse, do not reimplement:
+The copy pool identifies where merges happen and exposes their input tensors:
 
-  * ``log_kv_copy_pool.tier_distortion(pair)``  -- normalized distortion of one
-    merge pair (the Ward/quant residual at the merge inputs).
   * ``log_kv_copy_pool.collect_beta(...)``      -- fires at PRIVATE (Beta) merges.
   * ``log_kv_copy_pool.collect_tier_pair(...)`` -- fires at SHARED-TIER merges.
 
-So the private-vs-shared split the review asks for maps directly onto these two
-collectors. A shadow run reuses them to accumulate E_ladder per level per arm.
+so the private-vs-shared split maps onto these two collectors. BUT do NOT sum
+``log_kv_copy_pool.tier_distortion(pair)``: it is a *normalized per-child
+selection score*, not the Ward SSE increment, and summing it does not recover
+realized distortion. Concretely, with masses (2, 3), scaling the two scalar
+inputs (0, 1) -> (0, 10) leaves the tier_distortion sum ~0.8667 unchanged while
+the true Ward increment grows 1.2 -> 120. Instead, reuse the merge decisions and
+input means, and compute the RAW weighted increment explicitly (``ward_increment``
+below):
+
+    dE = w_i * w_j / (w_i + w_j) * || x_i - x_j ||^2 ,
+
+keeping K and V separate, including merges between NON-singleton summaries
+(w_i, w_j > 1), and tagging each dE as private (Beta) or shared-tier.
+
+Caveat -- the FUSED Triton shared-tier path bypasses the Python
+``collect_tier_pair`` collector, so shared-tier dE must also be read from the
+reducer itself (``_UnifiedReduceTorch._merge``'s ``shift`` is exactly this
+increment, ``shift = alpha*beta*dab`` with ``alpha=w_i/W, beta=w_j/W`` and
+``dab`` the squared mean distance) or by disabling fusion for the shadow run.
+Verify shared-tier dE agrees whether or not fusion is active.
 
 ------------------------------------------------------------------------------
 Shadow-cache plan (to implement AFTER equivalence passes)
@@ -70,9 +85,11 @@ Per arm (PROD / S1 / S3), per observed (layer, b, g):
   2. Drive it with the ARM's assignment (from the shared ``_decide_assign``
      kernel) in position order, via ``_semantic_new_cluster`` / the commit path,
      NOT production's assignment. Centroids/storage evolve under that routing.
-  3. Accumulate realized distortion by reusing ``tier_distortion`` at
-     ``collect_beta`` (private) and ``collect_tier_pair`` (shared tier), and the
-     per-summary SSE from the ladder accumulators.
+  3. Accumulate realized distortion as the RAW Ward increment ``ward_increment``
+     evaluated on the actual merge inputs, tagged private (at ``collect_beta``)
+     vs shared-tier (at ``collect_tier_pair`` AND the fused reducer's ``shift``,
+     since Triton bypasses the Python collector), K and V separately, including
+     non-singleton merges; plus the per-summary SSE from the ladder accumulators.
   4. Quant decomposition (review pt 6), per summary s with ideal mean mu_s,
      stored mu_hat_s (int8), mass w_s:
         sum_i ||x_i - mu_hat_s||^2 = sum_i ||x_i - mu_s||^2  +  w_s ||mu_s - mu_hat_s||^2
@@ -143,15 +160,34 @@ class ShadowLadderConfig:
         )
 
 
+def ward_increment(w_i, w_j, x_i, x_j):
+    """Exact Ward SSE increment for merging summaries i and j:
+
+        dE = (w_i * w_j) / (w_i + w_j) * || x_i - x_j ||^2 .
+
+    ``x_i``/``x_j`` are summary means (array-like, reduced over the last axis);
+    ``w_i``/``w_j`` their masses. Scalars or a batch (leading dims preserved).
+    This is the RAW weighted increment -- NOT copy_pool.tier_distortion, which
+    returns a normalized per-child selection score and must not be summed as SSE.
+    Works with numpy or torch arrays (only ``- ** .sum(-1)`` are used)."""
+    diff2 = ((x_i - x_j) ** 2).sum(-1)
+    return (w_i * w_j) / (w_i + w_j) * diff2
+
+
 @dataclass
 class LadderDistortionReport:
-    """Realized distortion for one (arm, layer, b, g). All energies are sums
-    over the sequence so pooling is additive; K and V are kept separate."""
+    """Realized distortion for one (arm, rank, layer, b, g, seq). All energies
+    are sums over the sequence so pooling is additive; K and V are kept
+    separate. rank/seq/n_tokens/final_flush carry sample identity so pooling
+    matches complete S1/S3/PROD samples (never overwrites across sequences)."""
 
     arm: str
     layer: int
     b: int
     g: int
+    rank: str = "0"
+    seq: int = 0
+    final_flush: int = 0
     # global cluster-level SSE (the Stage 2A quantity, for the decomposition)
     cluster_sse_k: float = 0.0
     cluster_sse_v: float = 0.0
@@ -189,23 +225,41 @@ def r2_ladder(num: LadderDistortionReport, den: LadderDistortionReport, field_na
 
 
 def pool_r2_ladder(reports: list[LadderDistortionReport], field_name: str = "ladder_sse_k") -> dict:
-    """Pool matched (layer,b,g) triples and form R2_ladder from summed energies,
-    mirroring Stage 2A's matched-pair pooling. Returns per-(layer,group) ratios."""
+    """Pool COMPLETE matched samples and form R2_ladder from summed energies,
+    mirroring Stage 2A. A sample is keyed by (rank, layer, b, g, seq); it is
+    matched only if S1 and S3 are both present with equal token counts and the
+    same final flush, so one sequence never overwrites another. Energies are then
+    summed across matched samples per (layer, group). Returns per-(layer,group)
+    ratios, the matched/excluded counts, and the per-sample ratio distribution."""
     from collections import defaultdict
 
-    by = defaultdict(dict)   # (layer,b,g) -> arm -> report
+    by = defaultdict(dict)   # (rank,layer,b,g,seq) -> arm -> report
     for r in reports:
-        by[(r.layer, r.b, r.g)][r.arm] = r
+        by[(r.rank, r.layer, r.b, r.g, r.seq)][r.arm] = r
+
+    def matched(arms):
+        if not {"S1", "S3"} <= arms.keys():
+            return False
+        s1, s3 = arms["S1"], arms["S3"]
+        return s1.final_flush == s3.final_flush and abs(s1.n_tokens - s3.n_tokens) < 0.5
+
     pools = defaultdict(lambda: defaultdict(float))   # (layer,g) -> arm -> summed field
-    matched = excluded = 0
-    for (layer, b, g), arms in by.items():
-        if {"S1", "S3"} <= arms.keys():
-            matched += 1
-            for arm, rep in arms.items():
-                pools[(layer, g)][arm] += getattr(rep, field_name)
+    per_sample = []
+    excluded = n_matched = 0
+    for (rank, layer, b, g, seq), arms in by.items():
+        if matched(arms):
+            n_matched += 1
+            for arm in ("S1", "S3", "PROD"):
+                if arm in arms:
+                    pools[(layer, g)][arm] += getattr(arms[arm], field_name)
+            den = getattr(arms["S1"], field_name)
+            if den > 0:
+                per_sample.append(getattr(arms["S3"], field_name) / den)
         else:
             excluded += 1
-    out = {"matched": matched, "excluded": excluded, "by_layer_group": {}}
+
+    out = {"matched": n_matched, "excluded": excluded, "per_sample_ratios": sorted(per_sample),
+           "by_layer_group": {}}
     for (layer, g), arm_sum in sorted(pools.items()):
         if arm_sum.get("S1", 0.0) > 0:
             out["by_layer_group"][f"{layer},{g}"] = {
