@@ -37,7 +37,9 @@ retains exact copies by first-merge distortion. Two merge levels:
     summaries merge by incremental Ward. Entry points:
     ``_semantic_ward_merge`` (:3032) / ``_semantic_ward_merge_batch`` (:2954),
     and the batched Lance-Williams reducer ``_UnifiedReduceTorch._merge`` (:588)
-    / ``_sweeps`` (:561), whose ``shift = alpha*beta*dab`` is the Ward residual.
+    / ``_sweeps`` (:561). Its ``shift = alpha*beta*dab`` is NOT the Ward residual:
+    it is the residual divided by the merged mass W (true increment = ``W*shift``;
+    see the caveat below).
 
 Width / level count are derived at build time via
 ``log_kv_int8.shared_tier_levels`` and ``copy_pool_ladder_width`` (:1046-1065);
@@ -67,11 +69,22 @@ keeping K and V separate, including merges between NON-singleton summaries
 (w_i, w_j > 1), and tagging each dE as private (Beta) or shared-tier.
 
 Caveat -- the FUSED Triton shared-tier path bypasses the Python
-``collect_tier_pair`` collector, so shared-tier dE must also be read from the
-reducer itself (``_UnifiedReduceTorch._merge``'s ``shift`` is exactly this
-increment, ``shift = alpha*beta*dab`` with ``alpha=w_i/W, beta=w_j/W`` and
-``dab`` the squared mean distance) or by disabling fusion for the shadow run.
-Verify shared-tier dE agrees whether or not fusion is active.
+``collect_tier_pair`` collector, and reading the increment off the reducer is
+error-prone on two counts:
+  (a) ``_UnifiedReduceTorch._merge``'s ``shift = alpha*beta*dab`` (``alpha=w_i/W``,
+      ``beta=w_j/W``, ``W=w_i+w_j``, ``dab = ||mu_i - mu_j||^2``) equals
+      ``(w_i*w_j / W^2) ||mu_i - mu_j||^2`` -- the raw Ward increment DIVIDED by W.
+      Accumulating ``shift`` therefore underweights exactly the large-summary
+      (high-mass) merges; the true increment is ``dE = W * shift``.
+  (b) the fused shared-tier distortion trace is conditioned on
+      ``(wa == 1.0) | (wz == 1.0)``, i.e. it records only merges with a singleton
+      operand and SILENTLY DROPS every non-singleton merge -- the same high-mass
+      merges (a) mishandles.
+So for the INITIAL implementation, drive the Torch REFERENCE (non-fused) ladder
+and apply ``ward_increment`` to the ACTUAL merge inputs (``x_i, x_j, w_i, w_j``);
+do not sum ``shift`` and do not rely on the fused trace. Optimize to the fused
+path later, and only after verifying shared-tier dE agrees -- with ``dE = W*shift``
+and non-singleton merges restored -- whether or not fusion is active.
 
 ------------------------------------------------------------------------------
 Shadow-cache plan (to implement AFTER equivalence passes)
@@ -87,17 +100,22 @@ Per arm (PROD / S1 / S3), per observed (layer, b, g):
      NOT production's assignment. Centroids/storage evolve under that routing.
   3. Accumulate realized distortion as the RAW Ward increment ``ward_increment``
      evaluated on the actual merge inputs, tagged private (at ``collect_beta``)
-     vs shared-tier (at ``collect_tier_pair`` AND the fused reducer's ``shift``,
-     since Triton bypasses the Python collector), K and V separately, including
+     vs shared-tier (at ``collect_tier_pair``), K and V separately, INCLUDING
      non-singleton merges; plus the per-summary SSE from the ladder accumulators.
+     Use the Torch reference (non-fused) ladder so every merge -- singleton and
+     non-singleton -- is visible to the Python collectors; the fused Triton path
+     is deferred (its trace drops non-singleton merges and its ``shift`` is dE/W;
+     see the caveat above).
   4. Quant decomposition (review pt 6), per summary s with ideal mean mu_s,
      stored mu_hat_s (int8), mass w_s:
         sum_i ||x_i - mu_hat_s||^2 = sum_i ||x_i - mu_s||^2  +  w_s ||mu_s - mu_hat_s||^2
      i.e. merge-induced + storage(quant)-induced. First approximation (review pt
-     6, sanctioned): incremental Ward residuals at the actual merge inputs via
-     ``tier_distortion``/``_merge``'s ``shift``, decomposition documented. Exact
-     later: keep original-member sufficient statistics (sum/sumsq/cnt) beside a
-     small subset of shadow summaries -- no full token history.
+     6, sanctioned): incremental Ward residuals ``ward_increment`` at the actual
+     merge inputs, with the INT8 storage limitation documented. (Do NOT sum
+     ``tier_distortion`` or raw ``shift``; if ever read from the reducer, use
+     ``dE = W*shift`` and restore non-singleton merges.) Exact later: keep
+     original-member sufficient statistics (sum/sumsq/cnt) beside a small subset
+     of shadow summaries -- no full token history.
 
 Keep K and V separate throughout (V is routed the same but stored/merged in its
 own ladder). Report one ``LadderDistortionReport`` per (arm, layer, b, g);
@@ -181,6 +199,9 @@ def ward_increment(w_i, w_j, x_i, x_j):
     ``w_i``/``w_j`` their masses. Scalars or a batch (leading dims preserved).
     This is the RAW weighted increment -- NOT copy_pool.tier_distortion, which
     returns a normalized per-child selection score and must not be summed as SSE.
+    It also differs from the reducer's ``shift = (w_i*w_j / W^2) ||x_i - x_j||^2``
+    (``W = w_i + w_j``) by the merged mass: ``dE = W * shift``, so summing ``shift``
+    underweights high-mass merges.
     Works with numpy or torch arrays (only ``- ** .sum(-1)`` are used)."""
     diff2 = ((x_i - x_j) ** 2).sum(-1)
     return (w_i * w_j) / (w_i + w_j) * diff2
