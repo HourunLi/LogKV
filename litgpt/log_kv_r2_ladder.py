@@ -357,22 +357,37 @@ class LadderStateSummary:
     """One ladder's observable state, captured for reproduction checks (step A).
 
     Populated from a live cache by the torch capture (``capture_ladder_state``);
-    the fields and their comparison are pure and tested here. ``masses`` are
-    integer token counts per summary (compared as a permutation-robust multiset).
-    ``merge_ops`` is the sequence of realized merge decisions, each a
+    the fields and their comparison are pure and tested here. The occupancy is
+    split into the THREE physically distinct stores (they are decoupled in the
+    cache and must be enumerated separately, see ``capture_ladder_state``):
+
+      * ``private_ladder_occupancy`` -- slots on levels ``0..L-2`` of alive
+        clusters, enumerated by ``level_count`` (each owned by its own cluster).
+      * ``shared_tier_occupancy`` -- slots on the top level ``L-1``, enumerated
+        INDEPENDENTLY through ``tier_cluster`` (physical row/width recovered by
+        ``divmod(slot, B)``, logical owner from the tier tag); a single physical
+        row can hold summaries owned by DIFFERENT logical clusters.
+      * ``copy_pool_occupancy`` -- live exact-token copies (``alpha_valid``).
+        These are DUPLICATES of positions already counted in the ladder and are
+        excluded from the mass-conservation equation.
+
+    ``masses`` are integer token counts per summary (compared as a permutation
+    robust multiset) and span the private ladder + shared tier only (not the copy
+    pool). ``merge_ops`` is the sequence of realized merge decisions, each a
     ``(tier, w_i, w_j)`` with ``tier in {"private","shared"}`` and integer masses;
     the comparison canonicalizes orientation (w_i<=w_j) and compares as a multiset
     so batched-merge ordering does not matter. ``ward_k``/``ward_v`` are the summed
     RAW Ward increments. ``summaries`` carries the per-summary dequantized vectors,
-    ownership (membership) and position metadata: matching occupancy, masses,
-    merge-mass pairs and aggregate Ward is NOT sufficient to establish identical
-    ladder CONTENTS (e.g. the four corners of a unit square paired horizontally
-    vs vertically share all of those yet have different summary vectors), so the
-    reproduction check compares these records too."""
+    ownership (membership), cluster/level and position metadata: matching occupancy,
+    masses, merge-mass pairs and aggregate Ward is NOT sufficient to establish
+    identical ladder CONTENTS (e.g. the four corners of a unit square paired
+    horizontally vs vertically share all of those yet have different summary
+    vectors), so the reproduction check compares these records too."""
 
     alive_count: int
-    private_occupancy: int
-    shared_occupancy: int
+    private_ladder_occupancy: int
+    shared_tier_occupancy: int
+    copy_pool_occupancy: int
     masses: tuple = ()
     merge_ops: tuple = ()
     ward_k: float = 0.0
@@ -415,7 +430,8 @@ def compare_ladder_states(prod: LadderStateSummary, shadow: LadderStateSummary, 
         return abs(a - b) <= atol + rtol * max(abs(a), abs(b))
 
     diffs: dict = {}
-    for fld in ("alive_count", "private_occupancy", "shared_occupancy"):
+    for fld in ("alive_count", "private_ladder_occupancy", "shared_tier_occupancy",
+                "copy_pool_occupancy"):
         pv, sv = getattr(prod, fld), getattr(shadow, fld)
         if pv != sv:
             diffs[fld] = (pv, sv)
@@ -444,7 +460,12 @@ def compare_ladder_states(prod: LadderStateSummary, shadow: LadderStateSummary, 
         vec_bad, pos_bad = [], []
         for key in set(pa) & set(sa):
             a, b = pa[key], sa[key]
-            if (a.w, a.p_lo, a.p_hi, a.sum_wp) != (b.w, b.p_lo, b.p_hi, b.sum_wp):
+            # cluster + level are part of a summary's identity: the same members
+            # reassigned to a different owner/level is a real divergence, so they
+            # are compared alongside the mass/position metadata (a shadow that
+            # moved a summary between clusters or levels would otherwise pass).
+            if ((a.cluster, a.level, a.w, a.p_lo, a.p_hi, a.sum_wp)
+                    != (b.cluster, b.level, b.w, b.p_lo, b.p_hi, b.sum_wp)):
                 pos_bad.append(key)
             elif not (_vecs_close(a.vec_k, b.vec_k, vec_rtol, vec_atol)
                       and _vecs_close(a.vec_v, b.vec_v, vec_rtol, vec_atol)):
@@ -546,27 +567,48 @@ def inject_assignment(cache, assign_tok, k_raw, v, positions):
 
 
 def count_merges():
-    """Context manager counting private (Beta) and shared-tier merges fired in the
-    block, by wrapping the copy-pool collectors. ``shared_nonsingleton`` counts
-    shared merges with a non-singleton operand (mass != 1), the upper-level case
-    the fused Triton trace drops. Yields a dict updated live."""
+    """Context manager counting realized private (Beta) and shared-tier merges
+    fired in the block, by wrapping the copy-pool collectors. Yields a dict:
+
+      * ``private_invocations`` -- number of ``collect_beta`` CALLS. Each call
+        processes a whole block of parent groups, so this is NOT the merge count.
+      * ``private_parents`` -- realized private parent groups with >=2 positive
+        mass children (an actual merge; a parent with one child is a pass-through,
+        a parent with none is padding). Recovered from the production parent-row
+        layout (``beta_parent_rows``) so it matches what the cache actually built.
+      * ``shared`` -- shared-tier merge pairs (one per ``collect_tier_pair`` call).
+      * ``shared_nonsingleton`` -- shared merges where BOTH operands are non
+        singleton (``(pair[2] > 1).all()``), the upper-level merge the fused
+        Triton trace drops; a one-sided ``mass != 1`` test overcounts these.
+    """
     import contextlib
     from unittest.mock import patch
+
+    import torch
 
     import litgpt.log_kv_copy_pool as cp
 
     @contextlib.contextmanager
     def ctx():
-        counts = {"private": 0, "shared": 0, "shared_nonsingleton": 0}
+        counts = {"private_invocations": 0, "private_parents": 0,
+                  "shared": 0, "shared_nonsingleton": 0}
         ob, ot = cp.collect_beta, cp.collect_tier_pair
 
-        def cb(cache, *a, **k):
-            counts["private"] += 1
-            return ob(cache, *a, **k)
+        def cb(cache, block, parents, layout, cuts, lanes, lengths):
+            counts["private_invocations"] += 1
+            # count parents with >=2 positive-mass children from the same parent
+            # -row layout the cache uses, so a pass-through (1 child) and padding
+            # (0 children) are excluded.
+            _, weights, _, parent = cp.beta_parent_rows(block, layout, cuts)
+            n_parents = int(parents[2].shape[0])
+            child_count = torch.zeros(n_parents).scatter_add_(
+                0, parent.reshape(-1).long(), (weights.reshape(-1) > 0).float())
+            counts["private_parents"] += int((child_count >= 2).sum())
+            return ob(cache, block, parents, layout, cuts, lanes, lengths)
 
         def ctier(cache, batch, group, pair):
             counts["shared"] += 1
-            if int((pair[2] != 1).sum()) > 0:
+            if bool((pair[2] > 1).all()):
                 counts["shared_nonsingleton"] += 1
             return ot(cache, batch, group, pair)
 
@@ -576,55 +618,109 @@ def count_merges():
     return ctx()
 
 
-def capture_ladder_state(cache, retained, b: int = 0, g: int = 0,
+def capture_ladder_state(cache, retained, assign=None, b: int = 0, g: int = 0,
                          decode_vectors: bool = True) -> "LadderStateSummary":
-    """Read the live shared ladder of lane (b, g) into a LadderStateSummary.
+    """Read the live ladder of lane (b, g) into a LadderStateSummary.
 
-    ``retained`` is the set (or dict keyed by) of every injected token position in
-    this lane. A summary's members are the retained positions inside its
-    ``[p_lo, p_hi]`` range; the recovery is VERIFIED against the stored mass and
-    mass-weighted position sum and raises if it does not reconcile, so a wrong
-    membership can never silently feed the oracle. Only ``level_count``-occupied
-    slots of ALIVE clusters are read (``level_w`` alone includes stale slots).
-    Summary vectors are int8-decoded. ``private_occupancy`` is the lane's live
-    copy-pool (exact-token) count."""
+    The cache stores summaries in two physically DECOUPLED places, so they are
+    enumerated separately (reading ``level_count`` alone misses the shared tier):
+
+      * PRIVATE ladder -- levels ``0..L-2`` (``0..L-1`` when ``shared_tier`` is
+        off), per ALIVE cluster ``x``, by ``level_count[b,g,x,lev]``; owner = x.
+      * SHARED top tier -- level ``L-1``, enumerated through ``tier_cluster``
+        (``K_max*B`` slots). A tagged slot's physical coordinate is
+        ``divmod(slot, B)`` and its LOGICAL owner is the tag; one physical row
+        can hold slots owned by different clusters.
+
+    ``retained`` is every ARCHIVED token position in this lane. ``assign`` (opt.)
+    maps a position to its cluster (dict / array / callable); when given, a
+    summary's members are the retained positions in ``[p_lo, p_hi]`` WHOSE
+    ASSIGNED CLUSTER IS THE SUMMARY'S OWNER -- without this filter a position
+    owned by another cluster that happens to fall in the range is wrongly folded
+    in (overlapping ranges are normal once clusters interleave). The recovery is
+    VERIFIED per summary against the stored mass and mass-weighted position sum,
+    and GLOBALLY: across every summary the members must be a disjoint partition
+    that COVERS ``retained`` (disjointness alone cannot detect a dropped
+    summary), and the per-cluster mass must equal ``n_total`` (so a missing store
+    -- e.g. the whole shared tier -- fails loudly). The copy pool holds exact
+    DUPLICATES and is counted separately, not in masses or the conservation sum.
+    Summary vectors are int8-decoded."""
     import numpy as np
     import torch
     from litgpt.log_kv_int8 import decode
 
     K_max, L, B = cache.level_w.shape[2], cache.level_w.shape[3], cache.level_w.shape[4]
     inj = np.array(sorted(int(p) for p in retained))
-    records, masses, shared_occ = [], [], 0
+    if assign is None:
+        owner_of = None
+    elif callable(assign):
+        owner_of = {int(p): int(assign(int(p))) for p in inj}
+    else:
+        owner_of = {int(p): int(assign[int(p)]) for p in inj}
+
+    def read_slot(owner, lev, x, s):
+        w = float(cache.level_w[b, g, x, lev, s])
+        plo = int(cache.level_p_lo[b, g, x, lev, s])
+        phi = int(cache.level_p_hi[b, g, x, lev, s])
+        swp = int(cache.level_sum_wp[b, g, x, lev, s])
+        inside = inj[(inj >= plo) & (inj <= phi)]
+        if owner_of is not None:
+            inside = inside[[owner_of[int(p)] == owner for p in inside]]
+        if len(inside) != int(round(w)) or int(inside.sum()) != swp:
+            raise ValueError(
+                f"membership recovery failed for cluster {owner} level {lev} slot {s}: "
+                f"range[{plo},{phi}] -> {len(inside)} members (w={w:.0f}), "
+                f"pos-sum {int(inside.sum())} (sum_wp={swp})")
+        vk = vv = ()
+        if decode_vectors:
+            vk = tuple(float(z) for z in decode(cache.level_k[b, g, x, lev, s],
+                       cache.level_k_scale[b, g, x, lev, s], torch.float32).tolist())
+            vv = tuple(float(z) for z in decode(cache.level_v[b, g, x, lev, s],
+                       cache.level_v_scale[b, g, x, lev, s], torch.float32).tolist())
+        return SummaryRecord(owner, lev, tuple(int(p) for p in inside),
+                             int(round(w)), plo, phi, swp, vk, vv)
+
+    records, private_occ, shared_occ = [], 0, 0
+    top = L - 1 if cache.shared_tier else L          # private levels: 0..top-1
     for x in range(K_max):
         if not bool(cache.alive[b, g, x]):
             continue
-        for lev in range(L):
+        for lev in range(top):
             for s in range(int(cache.level_count[b, g, x, lev])):
-                w = float(cache.level_w[b, g, x, lev, s])
-                plo = int(cache.level_p_lo[b, g, x, lev, s])
-                phi = int(cache.level_p_hi[b, g, x, lev, s])
-                swp = int(cache.level_sum_wp[b, g, x, lev, s])
-                inside = inj[(inj >= plo) & (inj <= phi)]
-                if len(inside) != int(round(w)) or int(inside.sum()) != swp:
-                    raise ValueError(
-                        f"membership recovery failed for cluster {x} level {lev} slot {s}: "
-                        f"range[{plo},{phi}] -> {len(inside)} members (w={w:.0f}), "
-                        f"pos-sum {int(inside.sum())} (sum_wp={swp})")
-                vk = vv = ()
-                if decode_vectors:
-                    vk = tuple(float(z) for z in decode(cache.level_k[b, g, x, lev, s],
-                               cache.level_k_scale[b, g, x, lev, s], torch.float32).tolist())
-                    vv = tuple(float(z) for z in decode(cache.level_v[b, g, x, lev, s],
-                               cache.level_v_scale[b, g, x, lev, s], torch.float32).tolist())
-                records.append(SummaryRecord(x, lev, tuple(int(p) for p in inside),
-                                             w, plo, phi, swp, vk, vv))
-                masses.append(int(round(w)))
-                shared_occ += 1
+                records.append(read_slot(x, lev, x, s))
+                private_occ += 1
+    if cache.shared_tier:
+        tier = cache.tier_cluster[b, g]
+        for slot in range(K_max * B):
+            owner = int(tier[slot])
+            if owner < 0:
+                continue
+            x, wi = divmod(slot, B)
+            records.append(read_slot(owner, L - 1, x, wi))
+            shared_occ += 1
+
+    # global conservation: disjoint + covering + per-cluster mass == n_total.
+    members = [p for r in records for p in r.members]
+    if len(members) != len(set(members)):
+        raise ValueError("ladder members are not disjoint across summaries")
+    if set(members) != set(int(p) for p in inj):
+        missing, extra = set(inj.tolist()) - set(members), set(members) - set(inj.tolist())
+        raise ValueError(f"ladder members do not cover retained positions "
+                         f"(missing {len(missing)}, extra {len(extra)})")
+    for c in range(K_max):
+        got = sum(r.w for r in records if r.cluster == c)
+        want = int(cache.n_total[b, g, c])
+        if got != want:
+            raise ValueError(f"cluster {c} mass {got} != n_total {want}")
+
     off = cache.pool_offsets.tolist()
-    private_occ = int(cache.alpha_valid[b, off[g]:off[g + 1]].sum())
+    copy_pool_occ = int(cache.alpha_valid[b, off[g]:off[g + 1]].sum())
+    masses = tuple(r.w for r in records)
     return LadderStateSummary(alive_count=int(cache.alive[b, g].sum()),
-                              private_occupancy=private_occ, shared_occupancy=shared_occ,
-                              masses=tuple(masses), summaries=tuple(records))
+                              private_ladder_occupancy=private_occ,
+                              shared_tier_occupancy=shared_occ,
+                              copy_pool_occupancy=copy_pool_occ,
+                              masses=masses, summaries=tuple(records))
 
 
 def synthetic_fixture_spec(seed: int = 0) -> dict:
