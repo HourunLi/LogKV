@@ -332,18 +332,43 @@ def pool_r2_ladder(reports: list[LadderDistortionReport], field_name: str = "lad
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class SummaryRecord:
+    """One stored ladder summary, captured from a live cache. ``members`` is the
+    sorted tuple of original token positions folded into this summary (its
+    ownership, recovered from the position range and VERIFIED against the stored
+    mass and mass-weighted position sum, so a wrong recovery fails loudly rather
+    than silently). ``vec_k``/``vec_v`` are the DEQUANTIZED (int8-decoded) summary
+    vectors -- the decisive content a mass/Ward-only check cannot distinguish."""
+
+    cluster: int
+    level: int
+    members: tuple
+    w: float
+    p_lo: int
+    p_hi: int
+    sum_wp: int
+    vec_k: tuple = ()
+    vec_v: tuple = ()
+
+
 @dataclass
 class LadderStateSummary:
     """One ladder's observable state, captured for reproduction checks (step A).
 
-    Populated from a live cache by the (deferred) torch driver; the fields and
-    their comparison are pure and tested here. ``masses`` are integer token
-    counts per top-level summary (compared as a permutation-robust multiset).
+    Populated from a live cache by the torch capture (``capture_ladder_state``);
+    the fields and their comparison are pure and tested here. ``masses`` are
+    integer token counts per summary (compared as a permutation-robust multiset).
     ``merge_ops`` is the sequence of realized merge decisions, each a
     ``(tier, w_i, w_j)`` with ``tier in {"private","shared"}`` and integer masses;
     the comparison canonicalizes orientation (w_i<=w_j) and compares as a multiset
     so batched-merge ordering does not matter. ``ward_k``/``ward_v`` are the summed
-    RAW Ward increments (``ward_increment``) for K and V."""
+    RAW Ward increments. ``summaries`` carries the per-summary dequantized vectors,
+    ownership (membership) and position metadata: matching occupancy, masses,
+    merge-mass pairs and aggregate Ward is NOT sufficient to establish identical
+    ladder CONTENTS (e.g. the four corners of a unit square paired horizontally
+    vs vertically share all of those yet have different summary vectors), so the
+    reproduction check compares these records too."""
 
     alive_count: int
     private_occupancy: int
@@ -352,6 +377,7 @@ class LadderStateSummary:
     merge_ops: tuple = ()
     ward_k: float = 0.0
     ward_v: float = 0.0
+    summaries: tuple = ()      # tuple[SummaryRecord]
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -363,16 +389,26 @@ def _canon_merge(op):
     return (str(tier), min(wi, wj), max(wi, wj))
 
 
+def _vecs_close(a, b, rtol, atol):
+    if len(a) != len(b):
+        return False
+    return all(abs(x - y) <= atol + rtol * max(abs(x), abs(y)) for x, y in zip(a, b))
+
+
 def compare_ladder_states(prod: LadderStateSummary, shadow: LadderStateSummary, *,
                           mass_rtol: float = 1e-4, mass_atol: float = 1e-6,
-                          ward_rtol: float = 1e-4, ward_atol: float = 1e-9) -> dict:
+                          ward_rtol: float = 1e-4, ward_atol: float = 1e-9,
+                          vec_rtol: float = 1e-4, vec_atol: float = 1e-4) -> dict:
     """Diff a shadow ladder against production (step A). Occupancy and alive
-    counts must match exactly; summary masses must match as a sorted multiset
-    within tolerance; merge decisions must match as a canonicalized multiset; the
-    raw K/V Ward increments must match within tolerance. A shadow driven by
-    production's ACTUAL committed assignment should reproduce production exactly
-    (same commit code), so this establishes the injection harness before any
-    counterfactual-routing numbers are trusted. Returns {"match", "diffs"}."""
+    counts must match exactly; summary masses as a sorted multiset within
+    tolerance; merge decisions as a canonicalized multiset; the raw K/V Ward
+    increments within tolerance; AND, when ``summaries`` are present, the per
+    summary ownership (membership), position metadata and dequantized K/V vectors
+    must agree -- the vector check is what distinguishes two partitions that share
+    masses, merge-mass pairs and total Ward but store different content. A shadow
+    driven by production's ACTUAL committed assignment should reproduce production
+    exactly (same commit code), so this establishes the injection harness before
+    any counterfactual-routing numbers are trusted. Returns {"match", "diffs"}."""
     from collections import Counter
 
     def close(a, b, rtol, atol):
@@ -394,51 +430,255 @@ def compare_ladder_states(prod: LadderStateSummary, shadow: LadderStateSummary, 
         a, b = getattr(prod, fld), getattr(shadow, fld)
         if not close(a, b, ward_rtol, ward_atol):
             diffs[fld] = (a, b)
+    # per-summary ownership + position metadata + dequantized vectors, matched by
+    # membership (the strongest ownership key). Different partitions -> different
+    # membership sets -> flagged; same partition but different stored content ->
+    # the vector/position comparison flags it.
+    if prod.summaries or shadow.summaries:
+        pa = {s.members: s for s in prod.summaries}
+        sa = {s.members: s for s in shadow.summaries}
+        only_p = sorted(set(pa) - set(sa))
+        only_s = sorted(set(sa) - set(pa))
+        if only_p or only_s:
+            diffs["summary_membership"] = {"only_prod": only_p[:8], "only_shadow": only_s[:8]}
+        vec_bad, pos_bad = [], []
+        for key in set(pa) & set(sa):
+            a, b = pa[key], sa[key]
+            if (a.w, a.p_lo, a.p_hi, a.sum_wp) != (b.w, b.p_lo, b.p_hi, b.sum_wp):
+                pos_bad.append(key)
+            elif not (_vecs_close(a.vec_k, b.vec_k, vec_rtol, vec_atol)
+                      and _vecs_close(a.vec_v, b.vec_v, vec_rtol, vec_atol)):
+                vec_bad.append(key)
+        if pos_bad:
+            diffs["summary_positions"] = pos_bad[:8]
+        if vec_bad:
+            diffs["summary_vectors"] = vec_bad[:8]
     return {"match": not diffs, "diffs": diffs}
+
+
+# --- independent reconstruction-error oracle (review pt / issue 3) -----------
+# Pure numpy; used by the synthetic tests to check the Ward accounting against a
+# direct SSE and to split merge-induced from int8 storage-induced distortion.
+
+def cluster_inertia(points, weights):
+    """Weighted within-cluster SSE to the weighted mean:
+    ``sum_i w_i ||x_i - mu||^2`` with ``mu = sum_i w_i x_i / sum_i w_i``. This is
+    the exact reconstruction distortion of representing every member by the
+    cluster's own (unquantized) mean. points: [n, d]; weights: [n]."""
+    import numpy as np
+    pts = np.asarray(points, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    mu = (w[:, None] * pts).sum(0) / w.sum()
+    return float((w * ((pts - mu) ** 2).sum(1)).sum())
+
+
+def reconstruction_sse(points, weights, mu):
+    """``sum_i w_i ||x_i - mu||^2`` to a GIVEN representative ``mu`` (e.g. the
+    dequantized stored summary). Equals cluster_inertia + ``W ||mu - mu*||^2``
+    (W = total mass, mu* the exact mean): the surplus over the inertia is exactly
+    the storage(quant)-induced distortion."""
+    import numpy as np
+    pts = np.asarray(points, dtype=float)
+    w = np.asarray(weights, dtype=float)
+    mu = np.asarray(mu, dtype=float)
+    return float((w * ((pts - mu) ** 2).sum(1)).sum())
+
+
+def agglomerate_ward(points, weights, pairs):
+    """Sum of ``ward_increment`` along a binary agglomeration. Nodes 0..n-1 are
+    the singleton members; each ``(a, b)`` in ``pairs`` merges two current node
+    ids into their weighted mean and mints the next id (n, n+1, ...). The returned
+    total equals ``cluster_inertia`` for ANY ``pairs`` that build the whole cluster
+    (Huygens / Lance-Williams: the Ward accounting is order-independent), which is
+    the mathematical guarantee the realized ladder accounting must satisfy before
+    int8 storage is introduced."""
+    import numpy as np
+    mus = {i: np.asarray(points[i], dtype=float) for i in range(len(points))}
+    ws = {i: float(weights[i]) for i in range(len(points))}
+    nxt, total = len(points), 0.0
+    for a, b in pairs:
+        wa, wb, ma, mb = ws[a], ws[b], mus[a], mus[b]
+        total += wa * wb / (wa + wb) * float(((ma - mb) ** 2).sum())
+        mus[nxt] = (wa * ma + wb * mb) / (wa + wb)
+        ws[nxt] = wa + wb
+        del mus[a], mus[b], ws[a], ws[b]
+        nxt += 1
+    return total
+
+
+# --- reusable injection harness (torch, lazy imports) ------------------------
+# The thin seam that drives an explicitly-supplied assignment through the real
+# flush lifecycle, and reads the realized ladder back. Shared by the CPU fixture
+# now and the real-model step-A driver later.
+
+def inject_assignment(cache, assign_tok, k_raw, v, positions):
+    """Drive ONE flush with an explicitly-supplied assignment, preserving the
+    whole flush lifecycle (copy-pool candidate collection AND commit).
+
+    ``assign_tok`` is an int array [G, T] giving each token's cluster id, in the
+    same token order as ``k_raw``/``v``/``positions``. ``k_raw``/``v`` are
+    [1, G, T, dim] tensors; ``positions`` is a [T] tensor. Routing is bypassed:
+    production's own ``_semantic_attach_commit`` builds the private/shared ladder
+    from this assignment, wrapped by ``_flush_with_copy_candidates`` so the
+    copy-pool collectors fire exactly as in a real flush."""
+    import numpy as np
+    import torch
+    from unittest.mock import patch
+
+    G, T = assign_tok.shape
+    pos = positions if torch.is_tensor(positions) else torch.as_tensor(positions)
+    positions_2d = pos.reshape(1, T)
+    positions_host = [[int(x) for x in pos.tolist()]]
+    order = np.argsort(positions_host[0], kind="stable").astype(np.int64)
+    counts = np.array([T], dtype=np.int64)
+    # commit expects assign in POSITION-rank order: assign[0,g,rank] = cluster of
+    # the token at order[rank].
+    assign = np.zeros((1, G, T), dtype=np.int8)
+    for g in range(G):
+        assign[0, g, :] = np.asarray(assign_tok[g], dtype=np.int8)[order]
+
+    def inject(*a, **k):
+        cache._semantic_attach_commit(assign, order[None, :], counts, k_raw, v,
+                                      positions_2d, positions_host, record=False, group=None)
+
+    with patch.object(cache, "_route_and_flush_batch", inject):
+        cache._flush_with_copy_candidates()
+
+
+def count_merges():
+    """Context manager counting private (Beta) and shared-tier merges fired in the
+    block, by wrapping the copy-pool collectors. ``shared_nonsingleton`` counts
+    shared merges with a non-singleton operand (mass != 1), the upper-level case
+    the fused Triton trace drops. Yields a dict updated live."""
+    import contextlib
+    from unittest.mock import patch
+
+    import litgpt.log_kv_copy_pool as cp
+
+    @contextlib.contextmanager
+    def ctx():
+        counts = {"private": 0, "shared": 0, "shared_nonsingleton": 0}
+        ob, ot = cp.collect_beta, cp.collect_tier_pair
+
+        def cb(cache, *a, **k):
+            counts["private"] += 1
+            return ob(cache, *a, **k)
+
+        def ctier(cache, batch, group, pair):
+            counts["shared"] += 1
+            if int((pair[2] != 1).sum()) > 0:
+                counts["shared_nonsingleton"] += 1
+            return ot(cache, batch, group, pair)
+
+        with patch.object(cp, "collect_beta", cb), patch.object(cp, "collect_tier_pair", ctier):
+            yield counts
+
+    return ctx()
+
+
+def capture_ladder_state(cache, retained, b: int = 0, g: int = 0,
+                         decode_vectors: bool = True) -> "LadderStateSummary":
+    """Read the live shared ladder of lane (b, g) into a LadderStateSummary.
+
+    ``retained`` is the set (or dict keyed by) of every injected token position in
+    this lane. A summary's members are the retained positions inside its
+    ``[p_lo, p_hi]`` range; the recovery is VERIFIED against the stored mass and
+    mass-weighted position sum and raises if it does not reconcile, so a wrong
+    membership can never silently feed the oracle. Only ``level_count``-occupied
+    slots of ALIVE clusters are read (``level_w`` alone includes stale slots).
+    Summary vectors are int8-decoded. ``private_occupancy`` is the lane's live
+    copy-pool (exact-token) count."""
+    import numpy as np
+    import torch
+    from litgpt.log_kv_int8 import decode
+
+    K_max, L, B = cache.level_w.shape[2], cache.level_w.shape[3], cache.level_w.shape[4]
+    inj = np.array(sorted(int(p) for p in retained))
+    records, masses, shared_occ = [], [], 0
+    for x in range(K_max):
+        if not bool(cache.alive[b, g, x]):
+            continue
+        for lev in range(L):
+            for s in range(int(cache.level_count[b, g, x, lev])):
+                w = float(cache.level_w[b, g, x, lev, s])
+                plo = int(cache.level_p_lo[b, g, x, lev, s])
+                phi = int(cache.level_p_hi[b, g, x, lev, s])
+                swp = int(cache.level_sum_wp[b, g, x, lev, s])
+                inside = inj[(inj >= plo) & (inj <= phi)]
+                if len(inside) != int(round(w)) or int(inside.sum()) != swp:
+                    raise ValueError(
+                        f"membership recovery failed for cluster {x} level {lev} slot {s}: "
+                        f"range[{plo},{phi}] -> {len(inside)} members (w={w:.0f}), "
+                        f"pos-sum {int(inside.sum())} (sum_wp={swp})")
+                vk = vv = ()
+                if decode_vectors:
+                    vk = tuple(float(z) for z in decode(cache.level_k[b, g, x, lev, s],
+                               cache.level_k_scale[b, g, x, lev, s], torch.float32).tolist())
+                    vv = tuple(float(z) for z in decode(cache.level_v[b, g, x, lev, s],
+                               cache.level_v_scale[b, g, x, lev, s], torch.float32).tolist())
+                records.append(SummaryRecord(x, lev, tuple(int(p) for p in inside),
+                                             w, plo, phi, swp, vk, vv))
+                masses.append(int(round(w)))
+                shared_occ += 1
+    off = cache.pool_offsets.tolist()
+    private_occ = int(cache.alpha_valid[b, off[g]:off[g + 1]].sum())
+    return LadderStateSummary(alive_count=int(cache.alive[b, g].sum()),
+                              private_occupancy=private_occ, shared_occupancy=shared_occ,
+                              masses=tuple(masses), summaries=tuple(records))
 
 
 def synthetic_fixture_spec(seed: int = 0) -> dict:
     """A small-capacity fixture that forces repeated private AND shared-tier
-    merges, so step-A reproduction is exercised on the upper levels an 8K smoke
-    test may never reach. Returns {"config": ShadowLadderConfig, "workload": dict,
-    "forces": str}. The (deferred) torch driver builds a LogStructuredKVCache from
-    ``config``, synthesizes ``workload`` keys/positions, drives PROD and a shadow
-    through the ``_semantic_attach_commit`` injection seam, captures each as a
-    LadderStateSummary, and diffs them with ``compare_ladder_states``. The numbers
-    are a starting point: raise ``n_latent`` / ``n_flush`` if the top level still
-    does not saturate in the target build."""
-    config = ShadowLadderConfig(
-        k_max=8, shared_tier=True, private_cap=4, anchor_mode="post_rope_mean",
-        beta_adaptive_merge=True, copy_pool_tokens=16, copy_pool_policy="per_token",
-        copy_pool_seed=seed, cluster_lambda_rel=1.0, seg_eta=0.0, seg_g0=1.0,
-        budget_mode=None, storage_bits=8, real_int8=True,
+    merges on a REAL ``LogStructuredKVCache``, so reproduction and distortion
+    accounting are exercised on the upper levels an 8K smoke test may never reach.
+
+    Returns ``{"model_kwargs", "cache_kwargs", "workload", "forces"}`` -- the
+    arguments to build the cache (reusing the production ``make_model`` fixture's
+    shared-tier constraints: cluster_k_max=2, private_cap defaulted to 64,
+    budget_mode="direct_int8", beta_adaptive_merge, gamma_level0_reinsert,
+    gamma_level_slack=0, 128-dim heads, shared_tier) plus a synthetic workload.
+
+    Overflow is forced the way the ladder actually overflows: a NARROW ladder
+    (``B_prime=4`` -> width B=3) plus many archive operations (``n_flush``). NOTE
+    (corrected): having more latent key patterns than ``cluster_k_max`` does NOT
+    open clusters past the active cap -- attach routing cannot -- so it cannot
+    force merges; archive VOLUME through a narrow ladder is what overflows the
+    private tier (Beta merges) and then the shared tier (non-singleton Ward
+    merges). ``block_size`` is enlarged so RoPE anchors cover every position."""
+    model_kwargs = dict(block_size=4096, n_layer=1, n_embd=256, n_head=2,
+                        n_query_groups=2, padded_vocab_size=32)
+    cache_kwargs = dict(
+        B=128, B_prime=4,                      # narrow ladder: shared tier saturates sooner
+        recent_size=8, prefill_block=8, second_order_scale=0.0,
+        semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
+        semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
+        gamma_level_slack=0, budget_mode="direct_int8", storage_bits=8, shared_tier=True,
+        semantic_replay_updates=True, copy_pool_tokens=2, copy_pool_policy="per_token",
     )
-    workload = {
-        "n_flush": 24, "tokens_per_flush": 32, "dim_k": 16, "dim_v": 16,
-        "n_latent": 16, "cluster_spread": 0.05, "seed": seed,
-        "n_batch": 1, "n_groups": 2,
-    }
+    workload = dict(n_flush=120, tokens_per_flush=8, head_dim=128,
+                    n_batch=1, n_groups=2, n_clusters=1, seed=seed)
     forces = (
-        "k_max=8 with n_latent=16 well-separated centroids keeps opening clusters "
-        "past the alive cap, so the private tier (cap 4) overflows and triggers "
-        "repeated Beta merges; across 24 flushes the shared tier saturates and "
-        "triggers repeated Ward merges, including non-singleton merges on the upper "
-        "levels. post_rope_mean + int8 exercise the S3 storage / quant path."
+        "A narrow ladder (B_prime=4 -> B=3, several levels) plus ~120 archive "
+        "operations of 8 tokens drives >64 private entries per cluster (repeated "
+        "Beta merges) and overflows the shared tier (repeated non-singleton Ward "
+        "merges up the levels). All tokens route to one cluster so each surviving "
+        "summary owns a recoverable contiguous position block (count==w and "
+        "sum==sum_wp verify the recovery). post_rope_mean + int8 exercise the S3 "
+        "storage / quant path."
     )
-    return {"config": config, "workload": workload, "forces": forces}
+    return {"model_kwargs": model_kwargs, "cache_kwargs": cache_kwargs,
+            "workload": workload, "forces": forces}
 
 
 def _shadow_run(*args, **kwargs):
     raise NotImplementedError(
-        "R2_ladder shadow-ladder driver is deferred until the equivalence smoke "
-        "test passes. Implement the THIN injection seam: convert each arm's "
-        "per-token assignment to the commit's position-order layout and call "
-        "production's own LogStructuredKVCache._semantic_attach_commit(assign, "
-        "order, counts, k_raw, v, positions, positions_host, record, group=None); "
-        "the private/shared ladder and all merges are then production code. "
-        "Capture PROD and shadow as LadderStateSummary and gate on "
-        "compare_ladder_states (step A) before enabling S1/S3; exercise it on "
-        "synthetic_fixture_spec(). See this module's docstring for the plan."
+        "The real-MODEL R2_ladder shadow driver is deferred until the equivalence "
+        "smoke test passes. The injection seam and capture are already implemented "
+        "and CPU-tested here (inject_assignment / capture_ladder_state / "
+        "count_merges, validated by synthetic_fixture_spec); what remains is to run "
+        "them across real model layers/groups with PROD assignments (step A), gate "
+        "on compare_ladder_states, then drive S1/S3 assignments and accumulate "
+        "LadderDistortionReport. See this module's docstring for the plan."
     )
 
 

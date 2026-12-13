@@ -22,11 +22,12 @@ from litgpt.model import Block, GPT
 from test_beta_log_kv import entry_block
 
 
-def make_model(device, slots, policy="per_token", dtype=torch.float32):
-    config = Config(block_size=96, n_layer=1, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32)
+def make_model(device, slots, policy="per_token", dtype=torch.float32, *,
+               block_size=96, B=128, B_prime=16):
+    config = Config(block_size=block_size, n_layer=1, n_embd=256, n_head=2, n_query_groups=2, padded_vocab_size=32)
     model = GPT(config).to(device).eval()
     model.set_log_kv_cache(
-        1, device=device, dtype=dtype, B=128, B_prime=16, recent_size=8, prefill_block=8, second_order_scale=0.,
+        1, device=device, dtype=dtype, B=B, B_prime=B_prime, recent_size=8, prefill_block=8, second_order_scale=0.,
         semantic_clusters=True, cluster_k_max=2, semantic_anchor_mode="post_rope_mean",
         semantic_flush_granularity=8, beta_adaptive_merge=True, gamma_level0_reinsert=True,
         gamma_level_slack=0, budget_mode="direct_int8", storage_bits=8, shared_tier=True, semantic_replay_updates=True,
