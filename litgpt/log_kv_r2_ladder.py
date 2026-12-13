@@ -106,6 +106,18 @@ R2_ladder from summed E_ladder.
 
 Development order (review pt 8): this lands as step 3, after single-step +
 stateful equivalence (step 2) are green on a small smoke test.
+
+Validation sequence when the driver is built (review pt 5), to separate
+ladder-reproduction errors from counterfactual-routing errors:
+  A. Drive a PROD shadow ladder with production's ACTUAL committed assignments
+     (not the kernel's) and verify it reproduces production: summary counts,
+     summary masses, private vs shared occupancy, and the merge decisions. Only
+     once the shadow ladder matches production under identical routing do we
+     trust its distortion numbers.
+  B. Then enable independent S1/S3 routing (the kernel's assignments) through the
+     same validated ladder, and compare E_ladder across PROD/S1/S3.
+Stage 2B (frequency-wise retention, query-weighted error) and dynamic clustering
+stay deferred until A and B hold.
 """
 
 from __future__ import annotations
