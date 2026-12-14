@@ -95,7 +95,7 @@ def cpu(folder, stop, layers, repeated):
     return {"torch": str(torch.__version__), "control_logits_match": True, "sha256": observed}
 
 
-def gpu(folder, stop, layers, plan):
+def gpu(folder, stop, layers, plan, *, experiment=None):
     import yaml
     require(BASE.is_file() and (ROOT / "eval.sh").is_file(), "Run from the LogKV root")
     options = probe_env(folder, layers)
@@ -106,6 +106,13 @@ def gpu(folder, stop, layers, plan):
     overrides = dict(config=str(BASE), output_path=str(folder / "eval"), eval_main=False,
                      benchmark="none", niah_benchmark="niah_multikey_1", eval_lengths=[],
                      eval_max_seq_lengths=[8192], limit=2, log_kv_semantic_seed_stop=stop)
+    if experiment is not None:
+        overrides.update(experiment["config"])
+        options.pop("LOGKV_SMOKE_ATTACH_PROOF", None)
+        if experiment["timing_only"]:
+            for key in PROBES:
+                options[f"LOGKV_{key}_DIR"] = ""
+        options.update(experiment["env"])
     dest = folder / "probe.yaml"
     dest.write_text(yaml.safe_dump(overrides, sort_keys=False))
     cmd = ["bash", "eval.sh", str(dest)]
