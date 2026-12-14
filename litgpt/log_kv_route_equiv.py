@@ -311,6 +311,16 @@ class RouteEquivProbe:
                 diag_ss["seed_r2"] = seed_r2
                 ss, details = _single_step(xr, real, pos, diag_ss, a_ss, opened_ss,
                                            alive0, r2, eps, seed_stop, self._max_details)
+                # nearest_tie compares semantic distances only. For two live candidates
+                # also record the full reference costs, without changing the verdict.
+                for detail in details:
+                    if detail["stage"] != "direct" or not bool(alive0[detail["cp"]]):
+                        continue
+                    for side in ("cs", "cp"):
+                        gap = max(0.0, detail["pos"] - float(p_hi0[detail[side]]))
+                        penalty = seg_eta * (gap / (gap + seg_g0))
+                        detail["temporal_" + side] = penalty
+                        detail["ref_cost_" + side] = detail["sem_" + side] + penalty
 
                 postrope = 0.0
                 if sim_xt_all is not None:

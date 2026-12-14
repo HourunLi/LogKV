@@ -4,6 +4,7 @@ python logkv_p1.py calibrate                 # reuse the original OFF smoke (exp
 python logkv_p1.py run --plan
 python logkv_p1.py run --fresh --with-timing  # hashed calibration, A/B/C/D, PROD and separate timing
 python logkv_p1.py run --table PATH --timing-only   # separate prefill pass without probes
+python logkv_p1.py resume RUN_DIR --with-timing [--plan]
 python logkv_p1.py report RUN_DIR
 """
 
@@ -154,6 +155,22 @@ def ladder(folder, grid):
     return dict(exact_flush_lanes=len(seen), pooled_final=pooled)
 
 
+def routing_review(summary, folder):
+    """Only the independent reference may disagree. C/D commits must still match exactly."""
+    probe = summary["probe"]
+    diff = probe["total"] - probe["exact"]
+    mirror = summary["mirror_disagreements"]
+    require(
+        summary["status"] == ("REVIEW" if diff else "PASS")
+        and probe["verdict"] and probe["coverage_verified"] and probe["total"] > 0
+        and probe["unexplained"] == 0 and 0 <= diff == probe["by_reason"]["nearest_tie"]
+        and not any(n for reason, n in probe["by_reason"].items() if reason != "nearest_tie"),
+        f"failed routing check or non-tie disagreement in {folder}, see equivalence.txt",
+    )
+    if diff or mirror:
+        return f"{folder.name}: nearest_tie={diff}/{probe['total']}, mirror_disagreements={mirror}"
+
+
 def arm_report(folder, arm, cfg):
     timing = records(folder, "timing")
     require(len(timing) == 2 and all(t["prefill_s"] > 0 for t in timing), "incomplete prefill times")
@@ -161,7 +178,10 @@ def arm_report(folder, arm, cfg):
     if cfg["timing_only"]:
         return result, []
     summary = read(folder / "summary.json")
-    require(summary["status"] == "PASS" and summary["mirror_disagreements"] == 0, "nonexact routing")
+    note = routing_review(summary, folder)
+    if note:
+        result.update(routing_review=note, probe=summary["probe"],
+                      mirror_disagreements=summary["mirror_disagreements"])
     rows = smoke.table(folder / "stage1", "routing_diag")
     dual = smoke.table(folder / "stage2a", "dual_route", dual=True)
     dispatch = records(folder, "dispatch")
@@ -238,16 +258,32 @@ def arm_report(folder, arm, cfg):
     return result, hashes
 
 
-def report(root):
-    cfg = read(root / "run.json")
-    prompts, assignments, reports, review = None, {}, {}, []
+def collect(root, cfg, *, table=None, plan=False, prompts=None):
+    """Validate each group before moving on. Without a table this is a read-only report pass."""
+    assignments, reports, review = {}, {}, []
     for arm in cfg["arms"]:
         folder = root / arm
+        if table is not None:
+            if not folder.exists():
+                print("Would run" if plan else "Run", folder, flush=True)
+                if plan:
+                    continue
+                launch(folder, arm, cfg, table)
+            else:
+                print("Reuse", folder, flush=True)
+                if cfg["timing_only"]:
+                    require((folder / "eval.log").read_text().rstrip().endswith("Eval-only job finished."),
+                            f"incomplete timing run in {folder}")
+                else:
+                    require((folder / "summary.json").is_file(), f"incomplete diagnostic run in {folder}")
         current = fingerprints(folder)
         require(prompts is None or prompts == current, "prompt identity mismatch")
         require(not set(current).intersection(cfg["calibration_hashes"]), "calibration prompt reused")
         prompts = current
         reports[arm], assignments[arm] = arm_report(folder, arm, cfg)
+        if "routing_review" in reports[arm]:
+            review.append(reports[arm]["routing_review"])
+            print("REVIEW", review[-1], flush=True)
     if not cfg["timing_only"] and "D" in reports:
         if "C" in reports:
             require(assignments["C"] == assignments["D"], "C/D assignment mismatch")
@@ -262,27 +298,36 @@ def report(root):
         review.append("PROD ladder audit disabled")
     if not cfg["calibration_hashes"]:
         review.append("old calibration prompt hashes unavailable")
-    out = dict(
+    return dict(
         status="REVIEW" if review else "TIMING" if cfg["timing_only"] else "PASS",
         review=review,
         instrumented=not cfg["timing_only"],
         prompts=prompts,
         arms=reports,
     )
-    if not cfg["timing_only"] and (root / "timing" / "report.json").exists():
+
+
+def save_report(root, out):
+    if out["instrumented"] and (root / "timing" / "report.json").exists():
         measured = read(root / "timing" / "report.json")
-        require(measured["prompts"] == prompts, "timing prompt mismatch")
+        require(measured["prompts"] == out["prompts"], "timing prompt mismatch")
+        require(measured["arms"].keys() == out["arms"].keys(), "timing arms mismatch")
         out["prefill_s_without_probes"] = {arm: v["prefill_s"] for arm, v in measured["arms"].items()}
     write(root / "report.json", out)
     print(json.dumps(out, indent=2), "\nResults", root)
-    return 2 if review else 0
+    return 2 if out["review"] else 0
 
 
-def launch(folder, arm, args, table, task, shadow, timing):
+def report(root):
+    return save_report(root, collect(root, read(root / "run.json")))
+
+
+def launch(folder, arm, cfg, table, *, plan=False):
     folder.mkdir()
+    timing = cfg["timing_only"]
     stop = arm in "CD"
     opts = dict(
-        niah_benchmark=task,
+        niah_benchmark=cfg["task"],
         log_kv_semantic_seed_mode="historical_aware" if stop else "legacy",
         log_kv_semantic_novelty_dispatch=arm == "D",
         log_kv_cluster_lambda_rel=1.0,
@@ -290,74 +335,124 @@ def launch(folder, arm, args, table, task, shadow, timing):
     if arm != "A":
         opts.update(
             log_kv_semantic_s_h_path=str(table.resolve()),
-            log_kv_semantic_lambda_attach=args.attach,
-            log_kv_semantic_lambda_seed=args.seed,
+            log_kv_semantic_lambda_attach=cfg["attach"],
+            log_kv_semantic_lambda_seed=cfg["seed"],
         )
     env = dict(
         LOGKV_P1_DIR=str(folder),
-        LOGKV_P1_SHADOW_LAYERS=",".join(map(str, LAYERS)) if shadow else "",
+        LOGKV_P1_SHADOW_LAYERS=",".join(map(str, LAYERS)) if cfg["shadow"] else "",
         LOGKV_SMOKE_ATTACH_PROOF="",
         LOGKV_P1_TIMING_ONLY="1" if timing else "0",
     )
-    smoke.gpu(folder, stop, LAYERS, args.plan, experiment=dict(config=opts, env=env, timing_only=timing))
-    if not args.plan and not timing:
+    smoke.gpu(folder, stop, LAYERS, plan, experiment=dict(config=opts, env=env, timing_only=timing))
+    if not plan and not timing:
         info = smoke.check(folder, LAYERS, 8, stop, False)
         write(folder / "summary.json", dict(info, mode="gpu", seed_stop=stop))
-        require(info["status"] == "PASS" and info["mirror_disagreements"] == 0, f"nonexact {folder}")
+        if folder.name == "calibration":
+            require(info["status"] == "PASS" and info["mirror_disagreements"] == 0, f"nonexact {folder}")
+
+
+def execute(root, cfg, with_timing, *, plan=False):
+    table = root / "winner.json"
+    timing = root / "timing"
+    timing_cfg = dict(cfg, timing_only=True, shadow=False)
+    if with_timing and timing.exists():
+        require(read(timing / "run.json") == timing_cfg, "timing configuration mismatch")
+    # Verify the entire diagnostic pair before spending any GPU time on timing.
+    out = collect(root, cfg, table=table, plan=plan)
+    if with_timing:
+        if not plan and not timing.exists():
+            write(timing / "run.json", timing_cfg)
+        measured = collect(timing, timing_cfg, table=table, plan=plan, prompts=out["prompts"])
+        if not plan:
+            save_report(timing, measured)
+    if not plan:
+        return save_report(root, out)
+
+
+def restore_checkpoint(root):
+    # Legacy run.json did not save the resolved checkpoint. Pin eval.py's actual
+    # weights directory so that a newly exported step cannot change the comparison.
+    paths = set()
+    for log in [*root.glob("*/eval.log"), *root.glob("timing/*/eval.log")]:
+        with log.open() as stream:
+            for line in stream:
+                if line.startswith("Checkpoint weights: "):
+                    paths.add(Path(line.split(": ", 1)[1].strip()).parent.resolve())
+                    break
+                if "检测到分段 checkpoint，自动选择最新: " in line:
+                    paths.add(Path(line.split("自动选择最新: ", 1)[1].strip()).resolve())
+                    break
+    require(len(paths) <= 1, f"inconsistent saved checkpoints: {paths}")
+    if paths:
+        checkpoint = paths.pop()
+        explicit = os.getenv("EVAL_CHECKPOINT_DIR")
+        if explicit:
+            selected = Path(explicit).resolve()
+            parent = checkpoint.name.startswith("step_") and selected == checkpoint.parent
+            require(selected == checkpoint or parent, f"expected checkpoint {checkpoint}")
+        os.environ["EVAL_CHECKPOINT_DIR"] = str(checkpoint)
+        print("Reuse checkpoint", checkpoint)
+    else:
+        print("No resolved checkpoint in logs. Verify EVAL_CHECKPOINT_DIR matches the original run.")
+
+
+def resume(args):
+    root = args.root.resolve()
+    cfg = read(root / "run.json")
+    data = read(root / "winner.json")
+    validate(data["s_h"])
+    require(cfg["scales"] == data["s_h"] and cfg["calibration_hashes"] == data["calibration_hashes"],
+            "winner.json does not match run.json")
+    arms = cfg["arms"]
+    require(arms and len(set(arms)) == len(arms) and set(arms) <= set("ABCD"), "invalid saved arms")
+    require(0 < cfg["attach"] <= cfg["seed"] < math.inf, "invalid saved thresholds")
+    require(not cfg["timing_only"], "resume the diagnostic matrix, not its timing subdirectory")
+    if "D" in arms:
+        require("C" in arms and cfg["shadow"], "resuming D requires C and the PROD audit")
+    calibration = root / "calibration"
+    if calibration.exists():
+        require(fingerprints(calibration) == cfg["calibration_hashes"], "calibration prompt mismatch")
+    restore_checkpoint(root)
+    return execute(root, cfg, args.with_timing, plan=args.plan)
 
 
 def run(args):
-    require(0 < args.attach <= args.seed < math.inf, "need 0 < attach <= seed")
-    require(len(set(args.arms)) == len(args.arms), "repeated arm")
     for key in list(os.environ):
         if any(key.startswith("LOGKV_" + p + "_") for p in smoke.PROBES):
             os.environ.pop(key)
     require(args.plan or os.getenv("TRITON_INTERPRET") != "1", "GPU run requires real Triton")
+    if args.mode == "resume":
+        return resume(args)
+    require(0 < args.attach <= args.seed < math.inf, "need 0 < attach <= seed")
+    require(len(set(args.arms)) == len(args.arms), "repeated arm")
     OUT.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="matrix_", dir=str(OUT.resolve())))
     print("Run directory", root, flush=True)
     table = root / "winner.json"
-    shadow = not args.timing_only and not args.no_shadow
+    cfg = dict(arms=args.arms, task=args.task, attach=args.attach, seed=args.seed,
+               timing_only=args.timing_only, shadow=not args.timing_only and not args.no_shadow)
     if args.fresh:
         require(args.task != "niah_multikey_1", "use a separate evaluation task")
-        launch(root / "calibration", "A", args, table, "niah_multikey_1", False, False)
+        baseline = dict(cfg, task="niah_multikey_1", shadow=False, timing_only=False)
+        launch(root / "calibration", "A", baseline, table, plan=args.plan)
         if not args.plan:
             calibrate(root / "calibration", table)
     elif not args.plan:
         write(table, read(args.table))
-    if not args.plan:
-        data = read(table)
-        validate(data["s_h"])
-        cfg = dict(
-            arms=args.arms,
-            task=args.task,
-            scales=data["s_h"],
-            attach=args.attach,
-            seed=args.seed,
-            timing_only=args.timing_only,
-            shadow=shadow,
-            calibration_hashes=data["calibration_hashes"],
-        )
-        write(root / "run.json", cfg)
-    for arm in args.arms:
-        launch(root / arm, arm, args, table, args.task, shadow, args.timing_only)
-        if not args.plan:
-            current = fingerprints(root / arm)
-            require(not set(current).intersection(cfg["calibration_hashes"]), "calibration overlap")
-            require(current == fingerprints(root / args.arms[0]), "A-D token hashes differ")
-    if args.with_timing:
-        timing = root / "timing"
-        timing.mkdir()
-        if not args.plan:
-            write(timing / "run.json", dict(cfg, timing_only=True, shadow=False))
+    if args.plan:
         for arm in args.arms:
-            launch(timing / arm, arm, args, table, args.task, False, True)
-            if not args.plan:
-                require(fingerprints(timing / arm) == fingerprints(root / arm), "timing prompt mismatch")
-        if not args.plan:
-            report(timing)
-    if not args.plan:
-        return report(root)
+            launch(root / arm, arm, cfg, table, plan=True)
+        if args.with_timing:
+            (root / "timing").mkdir()
+            for arm in args.arms:
+                launch(root / "timing" / arm, arm, dict(cfg, timing_only=True, shadow=False), table, plan=True)
+        return
+    data = read(table)
+    validate(data["s_h"])
+    cfg.update(scales=data["s_h"], calibration_hashes=data["calibration_hashes"])
+    write(root / "run.json", cfg)
+    return execute(root, cfg, args.with_timing)
 
 
 def main():
@@ -383,6 +478,10 @@ def main():
     mode.add_argument(
         "--with-timing", action="store_true", help="rerun arms with all routing probes and shadow disabled"
     )
+    resume_parser = sub.add_parser("resume", help="validate existing arms and run only missing ones in place")
+    resume_parser.add_argument("root", type=Path)
+    resume_parser.add_argument("--with-timing", action="store_true", help="also fill missing timing arms")
+    resume_parser.add_argument("--plan", action="store_true", help="check existing data and list work without writing")
     sub.add_parser("report").add_argument("root", type=Path)
     args = p.parse_args()
     if args.mode == "calibrate":

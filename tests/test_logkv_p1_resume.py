@@ -1,0 +1,186 @@
+"""Exercise the P1 CLI with old-format logs and no CUDA or model imports."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import logkv_p1 as p1
+
+
+def lines(folder, name, rows):
+    dest = folder / (name + ".jsonl")
+    dest.parent.mkdir(exist_ok=True, parents=True)
+    dest.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def prompts(folder, chars):
+    lines(folder, "prompts", [dict(tokens=8192, sha256=c * 64) for c in chars])
+
+
+def diagnostic(folder, *, bad_hash=False, bad_ladder=False):
+    arm = folder.name
+    rows, dual, shadow, dispatch = [], [], [], []
+    for layer in range(36):
+        for seq in range(2):
+            for flush in range(3):
+                start = flush * 2048
+                dispatch.append(dict(layer=layer, start=start, valid=16384, device="cuda:0", interpreter=False,
+                                     assignment_sha256=("f" if bad_hash else "a") * 64, active_after=[[22] * 8],
+                                     path="novelty_fused" if arm == "D" else "torch", decision_ms=1,
+                                     free=4, lanes=8, opened=0, mixed=True, zero_with_free=4))
+                for g in range(8):
+                    k = dict(layer=layer, seq=seq, flush=flush, g=g)
+                    rows.append(dict(k, rank=0, b=0, n_tokens=2048, admission_rate=0.5, active_after=22,
+                                     min_pos=start, max_pos=start + 2047, historical=arm in "CD",
+                                     r2=1 if arm == "A" else 2, seed_r2=1 if arm == "A" else 7))
+                    if layer in p1.LAYERS:
+                        dual.append(dict(k, rank=0, b=0, arm="PROD", active=22, eff_clusters=20))
+                        shadow.append(dict(k, mass=start + 2048, match=True, k_ideal=int(bad_ladder),
+                                           k_realized=1, k_surplus=0, v_ideal=1, v_realized=1, v_surplus=0))
+    lines(folder, "stage1/routing_diag_rank0", rows)
+    lines(folder, "stage2a/dual_route_rank0", dual)
+    lines(folder, "shadow", shadow)
+    lines(folder, "dispatch", dispatch)
+    ties = 3 if arm in "CD" else 0
+    return dict(status="REVIEW" if ties else "PASS", flushes=[3, 3], mirror_disagreements=ties,
+                probe=dict(verdict=True, total=491520, exact=491520 - ties, coverage_verified=True,
+                           unexplained=0, by_reason=dict(nearest_tie=ties)))
+
+
+class ResumeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.calls = []
+        self.bad_hash = self.bad_ladder = False
+        prompts(self.root / "calibration", "ab")
+        hashes = p1.fingerprints(self.root / "calibration")
+        scales = [[2.0] * 8 for _ in range(36)]
+        p1.write(self.root / "winner.json", dict(s_h=scales, calibration_hashes=hashes))
+        p1.write(self.root / "run.json", dict(arms=list("ABCD"), task="niah_single_2", scales=scales,
+                                             attach=1.0, seed=3.5, shadow=True, timing_only=False,
+                                             calibration_hashes=hashes))
+        for arm in "ABC":
+            folder = self.root / arm
+            self.outputs(folder)
+            p1.write(folder / "summary.json", diagnostic(folder))
+
+    def outputs(self, folder):
+        prompts(folder, "cd")
+        lines(folder, "timing", [dict(prefill_s=1), dict(prefill_s=2)])
+        (folder / "eval.log").write_text("Eval-only job finished.\n")
+
+    def gpu(self, folder, stop, layers, plan, *, experiment):
+        self.assertFalse(plan)
+        self.assertEqual(experiment["timing_only"], folder.parent.name == "timing")
+        self.assertEqual(experiment["config"]["log_kv_semantic_novelty_dispatch"], folder.name == "D")
+        self.calls.append(str(folder.relative_to(self.root)))
+        self.outputs(folder)
+
+    def check(self, folder, *unused):
+        return diagnostic(folder, bad_hash=self.bad_hash, bad_ladder=self.bad_ladder)
+
+    def cli(self, *args):
+        self.log = io.StringIO()
+        with patch.object(sys, "argv", ["logkv_p1.py", "resume", str(self.root), "--with-timing", *args]), \
+                patch.object(p1.smoke, "gpu", self.gpu), patch.object(p1.smoke, "check", self.check), \
+                redirect_stdout(self.log):
+            return p1.main()
+
+    def test_legacy_resume_then_repeat(self):
+        original = (self.root / "C/summary.json").read_bytes()
+        self.cli("--plan")
+        self.assertEqual(self.log.getvalue().count("Would run"), 5)
+        self.assertFalse(self.calls or (self.root / "D").exists() or (self.root / "timing").exists())
+        self.assertEqual(self.cli(), 2)
+        self.assertEqual(self.calls, ["D", "timing/A", "timing/B", "timing/C", "timing/D"])
+        report = p1.read(self.root / "report.json")
+        self.assertEqual(report["status"], "REVIEW")
+        self.assertEqual(report["arms"]["C"]["mirror_disagreements"], 3)
+        self.assertEqual(set(report["prefill_s_without_probes"]), set("ABCD"))
+        self.assertEqual((self.root / "C/summary.json").read_bytes(), original)
+        self.calls.clear()
+        self.assertEqual(self.cli(), 2)
+        self.assertFalse(self.calls)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(p1.report(self.root), 2)
+        self.assertEqual(p1.read(self.root / "report.json"), report)
+
+    def test_reuse_completed_timing(self):
+        cfg = p1.read(self.root / "run.json")
+        p1.write(self.root / "timing/run.json", dict(cfg, timing_only=True, shadow=False))
+        self.outputs(self.root / "timing/A")
+        self.assertEqual(self.cli(), 2)
+        self.assertEqual(self.calls, ["D", "timing/B", "timing/C", "timing/D"])
+
+    def test_pin_legacy_checkpoint_and_reject_conflicts(self):
+        (self.root / "A/eval.log").write_text("Checkpoint weights: /models/step_42/lit_model.pth\n")
+        with patch.dict(os.environ, EVAL_CHECKPOINT_DIR="/models"):
+            self.cli("--plan")
+            self.assertEqual(os.environ["EVAL_CHECKPOINT_DIR"], "/models/step_42")
+            (self.root / "C/eval.log").write_text("Checkpoint weights: /models/step_43/lit_model.pth\n")
+            with self.assertRaisesRegex(ValueError, "inconsistent saved checkpoints"):
+                self.cli()
+        self.assertFalse(self.calls)
+
+    def test_bad_coverage_or_probe_verdict_stops_before_d(self):
+        path = self.root / "C/summary.json"
+        for key in ("coverage_verified", "verdict"):
+            data = p1.read(path)
+            data["probe"][key] = False
+            p1.write(path, data)
+            with self.assertRaisesRegex(ValueError, "failed routing check"):
+                self.cli()
+            data["probe"][key] = True
+            p1.write(path, data)
+        self.assertFalse(self.calls)
+
+    def test_assignment_mismatch_stops_before_timing(self):
+        self.bad_hash = True
+        with self.assertRaisesRegex(ValueError, "C/D assignment mismatch"):
+            self.cli()
+        self.assertEqual(self.calls, ["D"])
+        self.assertFalse((self.root / "timing").exists())
+
+    def test_ladder_mismatch_stops_before_timing(self):
+        self.bad_ladder = True
+        with self.assertRaisesRegex(ValueError, "C/D ladder totals differ"):
+            self.cli()
+        self.assertEqual(self.calls, ["D"])
+
+    def test_reject_other_disagreements(self):
+        path = self.root / "C/summary.json"
+        data = p1.read(path)
+        data["probe"]["by_reason"] = dict(nearest_tie=2, admission=1)
+        p1.write(path, data)
+        with self.assertRaisesRegex(ValueError, "non-tie"):
+            self.cli()
+        self.assertFalse(self.calls)
+
+    def test_reject_prompt_mismatch(self):
+        prompts(self.root / "C", "ef")
+        with self.assertRaisesRegex(ValueError, "prompt identity"):
+            self.cli()
+        self.assertFalse(self.calls)
+
+    def test_reject_stale_calibration(self):
+        path = self.root / "winner.json"
+        data = p1.read(path)
+        data["s_h"][0][0] += 1
+        p1.write(path, data)
+        with self.assertRaisesRegex(ValueError, "winner.json"):
+            self.cli()
+        self.assertFalse(self.calls)
+
+    def test_incomplete_folder_is_not_overwritten(self):
+        (self.root / "D").mkdir()
+        with self.assertRaisesRegex(ValueError, "incomplete diagnostic"):
+            self.cli()
+        self.assertFalse(self.calls)

@@ -17,6 +17,22 @@ python logkv_p1.py run --fresh --with-timing
 
 新增参数均为可选。每层每组从非冷启动 flush 的 winner 平方距离中位数再取中位数，得到正的 FP32 尺度 s_h。winner 由语义距离加位置代价选出。直连与播种阈值分别为 s_h 乘 --attach 和 --seed，要求后者不小于前者。实验入口初值为 1 和 3.5，仅供验证。历史中心模式对首个候选也做覆盖检验。空缓存保持原有首种子，已有中心时允许零开簇。未直连的 token 按原逻辑选纯语义最近中心。保守标记只决定是否重跑 FPS，不进入提交或回放。同批存在完全没有活跃中心的组时直接走 Torch。标记回退会增加一次读回，稳定的零开簇路径复用已有读回。参考路径单独计算到活跃中心的坐标差距离以降低消减误差。
 
+## 续跑已有实验
+
+在原评测环境中指定已有的矩阵目录。下面以标定、A、B、C 已完成的实验为例。
+
+```bash
+ROOT=out/logkv_p1/matrix_jpw1m7mp
+python logkv_p1.py resume "$ROOT" --with-timing --plan
+python logkv_p1.py resume "$ROOT" --with-timing
+```
+
+- `resume --plan` 只读检查并列出 `Reuse` 和 `Would run`。上例缺少 D 和四组计时，共 5 次短评。去掉 `--with-timing` 只补诊断。不要加 `--fresh`。
+- 续跑从原目录的 `run.json` 和 `winner.json` 恢复组别、任务、尺度与阈值。能从 `eval.log` 读出实际权重目录时会固定该路径。请保持权重文件、tokenizer 和数据与原实验一致。
+- 复用时检查原始记录和 prompt 哈希。已有目录不完整或数据冲突时停止，不覆盖旧记录。若任务中断留下了不完整的组，先检查日志并将该组移出矩阵目录备份，再次续跑。已完成的计时组会跳过。
+- 单步等价性判定通过、记录完整且分歧仅为 `nearest_tie` 时可以继续。此类分歧或独立镜像分歧会写入最终 `report.json` 并标为 `REVIEW`（退出码 2）。其他单步分歧或底层判定失败会中止。新诊断中两个候选簇均已活跃的直连分歧还会记录位置代价和 FP64 参考总代价，旧记录不会回填。
+- 续跑 D 要求同一矩阵包含 C 并启用 PROD 阶梯审计。启动计时前，C/D 的每次分配哈希与 PROD 阶梯汇总必须严格一致。差异会中止实验。全部完成后，独立计时位于原目录 `report.json` 的 `prefill_s_without_probes`。
+
 ## 结果与限制
 
 - winner.json 保存尺度、跨 flush 的 IQR、可用时的批内 IQR 和仅限冷启动的播种回放。用 python logkv_p1.py calibrate 可读取旧 OFF 目录 out/routing_smoke/k24_qcylfjhe，生成 out/logkv_p1/winner.json。旧数据缺少 token 哈希，只支持探索。多次归档需要重新跑模型。

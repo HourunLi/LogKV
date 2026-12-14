@@ -211,7 +211,9 @@ def test_report_rejects_prompt_drift_and_assignment_mismatch(monkeypatch, tmp_pa
 def test_d_report_requires_real_partial_capacity_dispatch(tmp_path, monkeypatch):
     import logkv_p1 as runner
 
-    runner.write(tmp_path / "summary.json", dict(status="PASS", mirror_disagreements=0, flushes=[2, 2]))
+    probe = dict(verdict=True, coverage_verified=True, total=327680, exact=327680,
+                 unexplained=0, by_reason=dict(nearest_tie=0))
+    runner.write(tmp_path / "summary.json", dict(status="PASS", mirror_disagreements=0, flushes=[2, 2], probe=probe))
     cfg = dict(shadow=False, timing_only=False, attach=1.0, seed=3.0, scales=[[2.0] * 8 for _ in range(36)])
     events, base, dual = [], {}, {}
     for l in range(36):
