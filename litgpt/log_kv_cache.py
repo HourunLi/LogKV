@@ -911,7 +911,7 @@ class LogStructuredKVCache(nn.Module):
         if not all(math.isfinite(e) and e >= 0 for e in (self.semantic_novelty_eps_abs, self.semantic_novelty_eps_rel)):
             raise ValueError("invalid novelty margin")
         self._p1_layer = layer_idx
-        self._p1_stats = bool(os.environ.get("LOGKV_P1_DIR"))
+        self._p1_stats = bool(os.environ.get("LOGKV_P1_DIR")) and os.environ.get("LOGKV_P1_TIMING_ONLY") != "1"
 
         self.semantic_merge_passes = int(semantic_merge_passes)
         if self.semantic_merge_passes < 1:
