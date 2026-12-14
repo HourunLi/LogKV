@@ -753,9 +753,22 @@ class LogStructuredKVCache(nn.Module):
         copy_pool_policy: str = "per_token",
         copy_pool_seed: int = 0,
         alpha_hybrid: bool = False,
+        semantic_lambda_attach: float | None = None,
+        semantic_lambda_seed: float | None = None,
+        semantic_seed_mode: str = "legacy",
+        semantic_novelty_dispatch: bool = False,
+        semantic_novelty_eps_abs: float = 1e-5,
+        semantic_novelty_eps_rel: float = 1e-4,
     ) -> None:
         super().__init__()
-
+        self._p1_shadow_args = None
+        shadow_layers = os.environ.get("LOGKV_P1_SHADOW_LAYERS")
+        if shadow_layers and str(layer_idx) in shadow_layers.split(","):
+            # Reconstruct an independent empty ladder, sharing only immutable inputs.
+            import inspect
+            params = locals().copy()
+            self._p1_shadow_args = {name: params[name] for name in inspect.signature(type(self).__init__).parameters
+                                    if name != "self"}
         batch_size, n_groups, max_seq_length, k_dim = k_shape
         _, _, _, v_dim = v_shape
 
@@ -880,7 +893,26 @@ class LogStructuredKVCache(nn.Module):
         # free slot. The radius-coverage guarantee holds only when seeding stops
         # on distance; when the free-slot cap is reached, leftover orphans still
         # route to their nearest kept cluster but may sit beyond R^2.
-        self.semantic_seed_stop = bool(semantic_seed_stop)
+        if semantic_seed_mode not in ("legacy", "historical_aware"):
+            raise ValueError("unknown semantic_seed_mode")
+        self.semantic_seed_mode = semantic_seed_mode
+        self._historical = semantic_seed_mode == "historical_aware"
+        self.semantic_seed_stop = bool(semantic_seed_stop) or self._historical
+        self.semantic_novelty_dispatch = bool(semantic_novelty_dispatch)
+        if self.semantic_novelty_dispatch and not self._historical:
+            raise ValueError("novelty dispatch requires historical_aware seeding")
+        if self._historical and (not semantic_clusters or cluster_k_max <= 1 or semantic_legacy_route
+                                 or semantic_unified_route or semantic_cluster_chunk_size
+                                 or semantic_capacity_beta or semantic_capacity_hard_cap_mult > 0
+                                 or alpha_exact_tokens):
+            raise ValueError("historical_aware requires uncapped one-transfer attach without Alpha or capacity penalty")
+        self.semantic_novelty_eps_abs = float(semantic_novelty_eps_abs)
+        self.semantic_novelty_eps_rel = float(semantic_novelty_eps_rel)
+        if not all(math.isfinite(e) and e >= 0 for e in (self.semantic_novelty_eps_abs, self.semantic_novelty_eps_rel)):
+            raise ValueError("invalid novelty margin")
+        self._p1_layer = layer_idx
+        self._p1_stats = bool(os.environ.get("LOGKV_P1_DIR"))
+
         self.semantic_merge_passes = int(semantic_merge_passes)
         if self.semantic_merge_passes < 1:
             raise ValueError("semantic_merge_passes must be >= 1")
@@ -922,7 +954,11 @@ class LogStructuredKVCache(nn.Module):
                 raise ValueError(
                     f"semantic LogKV requires 2-D matching RoPE caches, got {cos_cache.shape} and {sin_cache.shape}"
                 )
-            self.cluster_lambda_rel = float(cluster_lambda_rel)
+            self.cluster_lambda_rel = float(cluster_lambda_rel if semantic_lambda_attach is None else semantic_lambda_attach)
+            self.semantic_lambda_attach = self.cluster_lambda_rel
+            self.semantic_lambda_seed = float(cluster_lambda_rel if semantic_lambda_seed is None else semantic_lambda_seed)
+            if not math.isfinite(self.semantic_lambda_seed) or self.semantic_lambda_seed < self.cluster_lambda_rel:
+                raise ValueError("semantic_lambda_seed must be finite and >= semantic_lambda_attach")
             if not (math.isfinite(self.cluster_lambda_rel) and self.cluster_lambda_rel > 0.0):
                 raise ValueError(f"cluster_lambda_rel must be finite and > 0, got {cluster_lambda_rel}")
             self.seg_eta = float(seg_eta)
@@ -5346,6 +5382,9 @@ class LogStructuredKVCache(nn.Module):
 
     def _semantic_attach_decide(self, k_raw, positions, positions_host, token_counts, group_start=0):
         """Final cluster per token in position order (host int8), the order and the counts."""
+        if self._p1_stats:
+            from time import perf_counter
+            start_time = perf_counter()
         n_batch, n_groups, tokens, dim = k_raw.shape
         def lanes(tensor):
             return self._attach_lanes(tensor, k_raw, group_start)
@@ -5372,28 +5411,57 @@ class LogStructuredKVCache(nn.Module):
 
             fused = (_triton_route() if _fused_on(dev) and self.semantic_capacity_beta == 0.0
                      and k_raw.dtype in (torch.float16, torch.bfloat16, torch.float32) else None)
+            # A lane with no live center always needs the bootstrap planner.
+            marker = (self.semantic_novelty_dispatch and fused is not None and n_seed > 0
+                      and bool(alive.any(-1).all()))
+            path = "torch"
+            def plan():
+                return self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
+                                                        n_free_t, n_seed, group_start, device_result=True)
             assign = None
-            if n_seed or fused is None:
-                assign = self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
-                                                          n_free_t, n_seed, group_start, device_result=True)
-            # During partial seeding, keep the fused assignment arithmetic for groups already full in every row.
+            if not marker and (n_seed or fused is None):
+                assign = plan()
             full = np.asarray(self._semantic_alive, dtype=bool).all(axis=(0, 2)) if group_start is None else None
-            if fused is not None and (not n_seed or (full is not None and full.any())):
+            if fused is not None and (marker or not n_seed or (full is not None and full.any())):
                 self._semantic_sync_device_scalars()
-                indices = None if not n_seed else _upload(np.flatnonzero(np.tile(full, self.batch_size)), dev)
+                indices = None if marker or not n_seed else _upload(np.flatnonzero(np.tile(full, self.batch_size)), dev)
                 def active(tensor):
                     return tensor if indices is None else tensor.index_select(0, indices)
+                options = dict(seed_lam=self.semantic_lambda_seed, eps_abs=self.semantic_novelty_eps_abs,
+                               eps_rel=self.semantic_novelty_eps_rel) if marker else {}
                 fast = fused.attach_assign(
                     active(k_raw.detach()), active(positions), active(order_t), active(counts_t),
                     active(lanes(self.centroid)), active(lanes(self.alive)), active(lanes(self.p_hi_c)),
-                    active(lanes(self.s_h)), self.seg_eta, self.seg_g0, self.cluster_lambda_rel,
+                    active(lanes(self.s_h)), self.seg_eta, self.seg_g0, self.cluster_lambda_rel, **options,
                 )
+                path = "novelty_fused" if marker else "fused"
                 if indices is None:
                     assign = fast
                 else:
+                    path = "partial"
                     assign.index_copy_(0, indices, fast)
         with logkv_timed("route_readback"):
-            return assign.cpu().numpy(), order, counts
+            host_assign = assign.cpu().numpy()
+        if marker and (host_assign == -2).any():
+            # Never commit or replay provisional decisions. Only a fallback pays
+            # for a second transfer, and the planner sees the original state.
+            path = "fallback"
+            with logkv_timed("route_assign"):
+                assign = plan()
+            with logkv_timed("route_readback"):
+                host_assign = assign.cpu().numpy()
+        if self._p1_stats and not self._replaying_updates:
+            from litgpt.log_kv_p1 import dispatch
+            dispatch(self, path, alive, host_assign, counts, host_pos, perf_counter() - start_time, dev)
+        return host_assign, order, counts
+
+    def _history_coverage(self, k_raw, group_start=0):
+        # Use coordinate differences like the fused kernel. Avoid the
+        # cancellation in norm(x)^2 + norm(mu)^2 - 2 dot(x,mu).
+        mu = self._attach_lanes(self.centroid, k_raw, group_start)
+        live = self._attach_lanes(self.alive, k_raw, group_start)
+        d = torch.cdist(k_raw.detach().float(), mu.float(), compute_mode="donot_use_mm_for_euclid_dist")
+        return d.masked_fill_(~live.unsqueeze(-2), float("inf")).amin(-1).square()
 
     def _semantic_attach_plan_torch(self, k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed,
                                     group_start=0, *, device_result=False):
@@ -5416,13 +5484,21 @@ class LogStructuredKVCache(nn.Module):
             def distance_to(t):
                 return (x - x.gather(2, t[..., None, None].expand(-1, -1, 1, dim))).square().sum(-1)
 
-            nxt = s_winner.gather(2, perm).masked_fill(~orphan, -float("inf")).argmax(-1)
+            novelty = s_winner.gather(2, perm)
+            if self._historical:
+                prior = self._history_coverage(k_raw, group_start).gather(2, perm)
+                # Preserve the legacy max-norm tie-break on empty lanes.
+                novelty = torch.where(lanes(self.alive).any(-1, keepdim=True), prior, novelty)
+            nxt = novelty.masked_fill(~orphan, -float("inf")).argmax(-1)
             picks = [nxt]
-            # Farthest-point coverage per pick: the first seed always opens (it
+            # Farthest-point coverage per pick: the legacy first seed always opens (it
             # holds an orphan no live cluster absorbed); each later pick carries
             # its squared distance to the nearest earlier seed.
             pick_cover = [x.new_full(nxt.shape, float("inf"))]
             dist = distance_to(nxt).masked_fill_(~orphan, -float("inf"))
+            if self._historical:
+                pick_cover[0] = prior.gather(2, nxt[..., None]).squeeze(-1)
+                dist = torch.minimum(prior, dist)
             for _ in range(n_seed - 1):
                 # Mask previous picks even for identical keys, so each
                 # newly opened cluster reserves a distinct orphan token.
@@ -5439,7 +5515,7 @@ class LogStructuredKVCache(nn.Module):
                 # Coverage is non-increasing across picks, so this trims a prefix
                 # of `used`; rejected seeds fall to the spare column (below) and
                 # route to their nearest kept seed / live cluster.
-                r2 = (self.cluster_lambda_rel * lanes(self.s_h))[..., None]
+                r2 = (self.semantic_lambda_seed * lanes(self.s_h))[..., None]
                 used = used & (torch.stack(pick_cover, -1) > r2)
             target = torch.where(used, slots_t[..., :n_seed], self.K_max)
             mu.scatter_(2, target[..., None].expand(-1, -1, -1, dim),
@@ -5461,7 +5537,11 @@ class LogStructuredKVCache(nn.Module):
     @logkv_timed("route_commit")
     def _semantic_attach_commit(self, assign, order, counts, k_raw, v, positions, positions_host, *, record, group=None):
         """Commit attach decisions: one stable sort gives the (lane, cluster, position) plan."""
-        probe = _route_equiv_probe()
+        if self.semantic_novelty_dispatch and (assign == -2).any():
+            raise RuntimeError("provisional novelty marker reached commit")
+        if self._p1_shadow_args is not None and group is None and not self._replaying_updates:
+            self._p1_pending = (assign.copy(), order, counts, k_raw, v, positions, positions_host)
+        probe = None if getattr(self, "_is_prod_shadow", False) else _route_equiv_probe()
         if probe is not None and group is None and not self._replaying_updates:
             probe.observe_commit(self, assign, order, counts, k_raw, positions, positions_host)
         n_batch, n_groups = assign.shape[:2]
@@ -5583,7 +5663,7 @@ class LogStructuredKVCache(nn.Module):
                     # is beyond R^2 = cluster_lambda_rel * s_h of every kept seed.
                     # Rejected seed slots are dropped from candidate assignment
                     # here, and from cluster creation / capacity accounting below.
-                    r2 = self.cluster_lambda_rel * self.s_h[bi, gi]
+                    r2 = self.semantic_lambda_seed * self.s_h[bi, gi]
                     kept = torch.stack(pick_cover, dim=1) > r2[:, None]
                 sr, sc, sj = _upload(np.asarray(seed_slots, dtype=np.int64).reshape(-1, 3), dev).unbind(-1)
                 mu[sr, sc] = x[sr, picked[sr, sj]]
@@ -5810,6 +5890,10 @@ class LogStructuredKVCache(nn.Module):
         try:
             self._route_and_flush_batch(*args, **kwargs)
             commit_candidates(self)
+            if self._p1_shadow_args is not None and not self._replaying_updates and kwargs.get("replay_op_log") is None:
+                from litgpt.log_kv_r2_ladder import _shadow_run
+                pending, self._p1_pending = self._p1_pending, None
+                _shadow_run(self, *pending)
             if recenter is not None:
                 recenter.after_flush(self)
         finally:
@@ -7257,6 +7341,8 @@ class LogStructuredKVCache(nn.Module):
 
     def reset_parameters(self) -> None:
         """Reset all buffers to zero."""
+        self._p1_audit = None
+        self._p1_pending = None
         if self._copy_spans is not None:
             self._copy_spans.clear()
         self._mid_decode_state = None
