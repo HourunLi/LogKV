@@ -193,7 +193,7 @@ def _single_step(xr, real, pos, diag, a_ss, opened, alive0, r2, eps, seed_stop, 
                 ambiguous = (w >= 0 and cp == w)
             # coverage slack is only a real decision boundary when seed-stop is on
             # and the simulator actually opened cs as a seed.
-            ss_slack = (cover[cs] - r2) if (seed_stop and cs in cover) else None
+            ss_slack = (cover[cs] - diag.get("seed_r2", r2)) if (seed_stop and cs in cover) else None
             explained, reason = _classify_disagreement(
                 cp_valid, sem_cs, sem_cp, adm, ss_slack, ambiguous, eps)
             by_reason[reason] += 1
@@ -295,6 +295,8 @@ class RouteEquivProbe:
                 if self._groups is not None and g not in self._groups:
                     continue
                 r2 = lam * float(cache.s_h[b, g])
+                seed_r2 = getattr(cache, "semantic_lambda_seed", lam) * float(cache.s_h[b, g])
+                historical = getattr(cache, "_historical", False)
                 eps = self._eps_rel * max(r2, 1e-12)
                 xr = k_raw[b, g].to(torch.float64)
                 real = torch.full((T,), -1, device=dev, dtype=torch.long)
@@ -305,7 +307,8 @@ class RouteEquivProbe:
                 p_hi0 = cache.p_hi_c[b, g].to(torch.float64)
                 a_ss, opened_ss, diag_ss = _decide_assign(
                     xr, mu0, alive0, p_hi0, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
-                    temporal=True, seed_stop=seed_stop, return_diag=True)
+                    temporal=True, seed_stop=seed_stop, return_diag=True, historical=historical, seed_r2=seed_r2)
+                diag_ss["seed_r2"] = seed_r2
                 ss, details = _single_step(xr, real, pos, diag_ss, a_ss, opened_ss,
                                            alive0, r2, eps, seed_stop, self._max_details)
 
@@ -325,7 +328,7 @@ class RouteEquivProbe:
                 mu_m = st["sum"] / st["cnt"].clamp_min(1.0).unsqueeze(-1)
                 a_m, opened_m, _ = _decide_assign(
                     xr, mu_m, st["alive"], st["p_hi"], pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
-                    temporal=True, seed_stop=seed_stop, return_diag=True)
+                    temporal=True, seed_stop=seed_stop, return_diag=True, historical=historical, seed_r2=seed_r2)
                 mvalid = real >= 0
                 m_exact = int(((a_m == real) & mvalid).sum())
                 both = st["alive"] & alive0
