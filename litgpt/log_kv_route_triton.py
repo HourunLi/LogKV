@@ -891,6 +891,26 @@ def _attach_assign(X, POS, ORDER, COUNTS, MU, ALIVE, PHI, SH, OUT, G, T, K, SXB,
     tl.store(OUT + lane * T + slots, assign.to(tl.int8), valid)
 
 
+# Set only in the smoke runner's eval subprocess. One output readback per run.
+_ATTACH_PROOF = os.environ.get("LOGKV_SMOKE_ATTACH_PROOF")
+
+
+def _record_attach_output(path, out, k):
+    import json
+
+    if not out.is_cuda or os.environ.get("TRITON_INTERPRET") == "1":
+        return False
+    # The fresh output was filled with -1. Only _attach_assign has written it.
+    # Reading the reduction synchronizes with this launch on its own stream.
+    written = int(((out >= 0) & (out < k)).sum().item())
+    if not written:
+        return False
+    with open(path, "x", encoding="utf-8") as fh:
+        json.dump(dict(kernel="_attach_assign", device=str(out.device), k=k,
+                       output_shape=list(out.shape), valid_assignments=written), fh)
+    return True
+
+
 def attach_assign(k_raw, positions, order, counts, centroid, alive, p_hi, s_h, eta, g0, lam):
     """Final attach cluster per token (int8 [B, G, T], position order) without new clusters.
 
@@ -914,4 +934,7 @@ def attach_assign(k_raw, positions, order, counts, centroid, alive, p_hi, s_h, e
         dim, block_t, triton.next_power_of_2(k), min(32, triton.next_power_of_2(dim)),
         num_warps=4, enable_fp_fusion=False,
     )
+    global _ATTACH_PROOF
+    if _ATTACH_PROOF and _record_attach_output(_ATTACH_PROOF, out, k):
+        _ATTACH_PROOF = None
     return out
