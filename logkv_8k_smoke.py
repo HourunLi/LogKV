@@ -9,6 +9,8 @@
 --cpu uses one random BF16 layer, no checkpoint and a no-diagnostics control.
 --gpu uses eval.sh, the K12 CPT / K24 cache probe, one GPU, one node, and the
 existing local RULER data. Set EVAL_CHECKPOINT_DIR to select a checkpoint.
+GPU PASS also requires a completed CUDA _attach_assign write in this run.
+The first such launch is reported in triton_attach.json and summary.json.
 The 8192 RULER target does not require an exact length after tokenization.
 The native 32K evaluation window stays fixed. Use a fresh process per arm.
 No training, updates to the checkout, or shadow-ladder driver are involved.
@@ -97,6 +99,7 @@ def gpu(folder, stop, layers, plan):
     import yaml
     require(BASE.is_file() and (ROOT / "eval.sh").is_file(), "Run from the LogKV root")
     options = probe_env(folder, layers)
+    options["LOGKV_SMOKE_ATTACH_PROOF"] = str(folder / "triton_attach.json")
     options.update(EVAL_LENGTHS="none", EVAL_MAIN="0", LIMIT="2", GPUS_PER_NODE="1",
                    NIAH_ONLY="1", EVAL_RESULTS_CACHE_FILE=str(folder / "results-cache.json"),
                    EVAL_BARRIER_TAG=folder.name, PYTHON_BIN=sys.executable, DIAG_ARGS="")
@@ -120,6 +123,19 @@ def gpu(folder, stop, layers, plan):
                 print(line, end="", flush=True)
                 log.write(line)
             require(proc.wait() == 0, "eval.sh failed, see eval.log")
+
+
+def check_triton(folder, details):
+    """Keep the routing verdict available even if fused coverage is absent."""
+    path = folder / "triton_attach.json"
+    details["triton_attach"] = {"confirmed": False}
+    require(path.is_file(), "No CUDA _attach_assign output observed. Check Triton availability, "
+            "TRITON_INTERPRET, capacity_beta and whether all lanes filled before a later flush.")
+    proof = json.loads(path.read_text())
+    require(proof.get("kernel") == "_attach_assign" and proof.get("device", "").startswith("cuda:")
+            and proof.get("k") == 24 and proof.get("valid_assignments", 0) > 0,
+            "Invalid CUDA _attach_assign evidence")
+    details["triton_attach"] = dict(proof, confirmed=True)
 
 
 def table(folder, name, dual=False):
@@ -225,6 +241,8 @@ def main():
             if args.plan:
                 return 0
         details.update(check(folder, layers, 2 if args.cpu else 8, args.seed_stop, args.cpu))
+        if args.gpu:
+            check_triton(folder, details)
     except Exception as e:
         details.update(status="FAIL", error=str(e))
     output = json.dumps(details, indent=2, allow_nan=False)
