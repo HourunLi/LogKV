@@ -23,7 +23,7 @@ missing or incomplete data is an error with a download command. Named suites mus
 InfiniteBench is registered through 256K and runs only at those supported lengths. Selecting it as the
 only suite for 512K/1M is an error. RULER uses the documented extended protocols at 512K/1M.
 
-    python long_eval_plan.py <lengths> <suites or ""> <yarn_mode> <niah_only 0/1> <base overrides json or ""> <output dir> [skip]
+    python long_eval_plan.py <lengths> <suites or ""> <yarn_mode> <niah_only 0/1> <base overrides json or ""> <output dir> [skip] [widths_json]
 
 skip lists what an earlier stage of the same job already measured (majob.sh's main line, eval.sh's full
 evaluation): a main task by name, a RULER task at a length as task@length (e.g. niah_single_1@32768); a pass left
@@ -31,7 +31,8 @@ with nothing to run is dropped. "python long_eval_plan.py measured <main tasks> 
 that list for a main line.
 
 prints one line per pass, fields separated by "|": output dir, config overrides (json), RULER lengths (json),
-main tasks, NIAH tasks (comma lists, or none), optional tasks.
+main tasks, NIAH tasks (comma lists, or none), optional tasks, and an optional ladder width
+when widths_json maps the requested length names to B' values.
 """
 from __future__ import annotations
 
@@ -123,6 +124,7 @@ def main(argv: list[str]) -> None:
         return
     lengths, suites, yarn_mode, niah_only, base, output_dir, *rest = argv
     skip = {t for t in (rest[0] if rest else "").split(",") if t}
+    widths = json.loads(rest[1]) if len(rest) > 1 else {}
     passes = plan(lengths, suites, yarn_mode or "per_length", niah_only == "1",
                   json.loads(base) if base else {}, output_dir, skip)
     requested_suites = parse_list(suites, SUITES, "EVAL_SUITES") if suites else SUITES
@@ -131,8 +133,14 @@ def main(argv: list[str]) -> None:
             and any(LENGTHS[name] > INFINITEBENCH_MAX for name in requested_lengths)):
         print("[long-eval] InfiniteBench has no registered 512K/1M protocol; omitted at those lengths", file=sys.stderr)
     for p in passes:
-        print("|".join([p["output_dir"], json.dumps(p["config_overrides"]), json.dumps(p["ruler_lengths"]),
-                         ",".join(p["main"]) or "none", ",".join(p["niah"]) or "none", ",".join(p["optional"])]))
+        fields = [p["output_dir"], json.dumps(p["config_overrides"]), json.dumps(p["ruler_lengths"]),
+                  ",".join(p["main"]) or "none", ",".join(p["niah"]) or "none", ",".join(p["optional"])]
+        if widths:
+            width = widths.get(p["name"])
+            if type(width) is not int or width < 2:
+                raise ValueError(f"Missing or invalid log_kv_B_prime_by_length for {p['name']}")
+            fields.append(str(width))
+        print("|".join(fields))
 
 
 if __name__ == "__main__":

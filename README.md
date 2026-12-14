@@ -297,6 +297,22 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_hybrid.yaml
 
 结果分别写入 checkpoint 下的 `evaluate/ulysses_k12_checkpoint_k24_p1024_alpha_cache/` 和 `evaluate/ulysses_k12_checkpoint_k24_p1024_hybrid/`。
 
+#### K24 Alpha cache 等预算对照
+
+以下三组分别与上面的 K24 `alpha_cache` 比较，沿用 8B K12 权重、2K recent、2K flush 和原生入池评分。按 32K、64K、128K、256K、512K、1M 顺序，选择不超过同长度基线常驻 KV 字节数的最大整数 B′。核对结果时查看 `cache_budget.persistent_cache_bytes`。
+
+| 组别 | 相对基线的改动 | B′ |
+|---|---|---|
+| P0 | 精确池从 1024 增至 2048，梯子相应缩窄 | 350、354、356、357、358、358 |
+| P1 | 每个 KV 组独立选择 1024 个位置，计入额外的位置、有效位和偏移表 | 363 |
+| P2 | 自然片段长度上限从 64 降至 32，P 保持 1024 | 364 |
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_cache.yaml
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_per_group.yaml
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_span32.yaml
+```
+
 ### K12 32K 精确池诊断
 
 **已完成。** 数字和 UUID 的首次合并诊断，以及三档池容量的端到端配对，结果见 [当前进度](#当前进度)。首次合并记录为

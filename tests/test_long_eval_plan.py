@@ -158,6 +158,60 @@ def test_k12_checkpoint_hybrid_long_eval_launch(tmp_path, clusters, width):
         assert "--ulysses_size 1" in args
 
 
+def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
+    import runpy
+
+    ladder_bytes = runpy.run_path(str(ROOT / "litgpt/log_kv_int8.py"))["shared_ladder_bytes"]
+    prefix = "ulysses_k12_checkpoint_k24_"
+
+    def launch(suffix, env=None):
+        tag = prefix + suffix
+        done, passes = _launcher(tmp_path, ROOT / "exp/qwen8b-32k" / f"eval_{tag}.yaml", env=env)
+        assert done.returncode == 0, done.stderr
+        assert all(Path(row[0]).parent.name == tag for row in passes)
+        return passes
+
+    def flags(row):
+        args = row[-1].split()
+        result = dict(zip(args[::2], args[1::2]))
+        assert 2 * len(result) == len(args)
+        return result
+
+    baseline = launch("p1024_alpha_cache")
+    assert len(baseline) == 6
+    for suffix, pool, grouped, span in [
+        ("p2048_alpha_cache", 2048, False, 64),
+        ("p1024_alpha_cache_per_group", 1024, True, 64),
+        ("p1024_alpha_cache_span32", 1024, False, 32),
+    ]:
+        variant = launch(suffix)
+        assert len(variant) == len(baseline)
+        for orig, new in zip(baseline, variant):
+            assert Path(orig[0]).parents[1] == Path(new[0]).parents[1]
+            assert orig[1:-1] == new[1:-1]
+            args, expected = flags(new), flags(orig)
+            assert expected["--log_kv_B_prime"] == "364"
+            width = int(args["--log_kv_B_prime"])
+            expected["--log_kv_B_prime"] = str(width)
+            expected["--log_kv_alpha_exact_tokens"] = str(pool)
+            expected["--log_kv_alpha_span_max_tokens"] = str(span)
+            if grouped:
+                path = args["--log_kv_group_budgets_path"]
+                assert json.loads((ROOT / path).read_text()) == [[1024] * 8] * 36
+                expected["--log_kv_group_budgets_path"] = path
+            assert args == expected
+
+            window = _overrides(new[1])["block_size"] - 2048
+            budget = ladder_bytes(window - 1024, 24, 364, 8) + 1024 * (8 * 272 + 9)
+            # Group-local positions and valid flags, plus nine int32 group offsets.
+            exact = pool * (8 * 272 + (8 if grouped else 1) * 9) + (36 if grouped else 0)
+            assert ladder_bytes(window - pool, 24, width, 8) + exact <= budget
+            assert ladder_bytes(window - pool, 24, width + 1, 8) + exact > budget
+
+    subset = launch("p2048_alpha_cache", {"EVAL_LENGTHS": "64k,1m"})
+    assert [flags(row)["--log_kv_B_prime"] for row in subset] == ["354", "358"]
+
+
 def test_the_launcher_runs_one_pass_per_length(tmp_path):
     config = tmp_path / "long.yaml"
     config.write_text("checkpoint_dir: /ckpt\noutput_path: /out\neval_lengths: [32k, 64k, 128k, 256k]\nlimit: 100\n"

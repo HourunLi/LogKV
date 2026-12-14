@@ -28,4 +28,5 @@ client.py
 *.jsonl
 *.json
 !exp/qwen8b-32k/zero_lambda_36.json
+!exp/qwen8b-32k/alpha_group_budgets_p1024.json
 *.npz
