@@ -320,6 +320,12 @@ emit("LOG_KV_SEG_G0", value_or("log_kv_seg_g0", 2048.0))
 emit("LOG_KV_SEG_GAP_MAX", cfg.get("log_kv_seg_gap_max"))
 emit("LOG_KV_SEG_BLOCK_LEVEL", value_or("log_kv_seg_block_level", 0))
 emit("LOG_KV_SEG_FORGET", value_or("log_kv_seg_forget", 0.5))
+emit("LOG_KV_SEMANTIC_LAMBDA_ATTACH", cfg.get("log_kv_semantic_lambda_attach"))
+emit("LOG_KV_SEMANTIC_LAMBDA_SEED", cfg.get("log_kv_semantic_lambda_seed"))
+emit("LOG_KV_SEMANTIC_SEED_MODE", cfg.get("log_kv_semantic_seed_mode"))
+emit("LOG_KV_SEMANTIC_NOVELTY_DISPATCH", str(cfg["log_kv_semantic_novelty_dispatch"]).lower() if cfg.get("log_kv_semantic_novelty_dispatch") is not None else None)
+emit("LOG_KV_SEMANTIC_NOVELTY_EPS_ABS", cfg.get("log_kv_semantic_novelty_eps_abs"))
+emit("LOG_KV_SEMANTIC_NOVELTY_EPS_REL", cfg.get("log_kv_semantic_novelty_eps_rel"))
 emit("LOG_KV_SEMANTIC_S_H_PATH", cfg.get("log_kv_semantic_s_h_path"))
 emit("LOG_KV_SEMANTIC_FLUSH_GRANULARITY", value_or("log_kv_semantic_flush_granularity", 2))
 emit("MAX_STEPS", max_steps)
@@ -537,6 +543,24 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
     fi
     if [ -n "${LOG_KV_SEG_GAP_MAX}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_seg_gap_max "${LOG_KV_SEG_GAP_MAX}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_LAMBDA_ATTACH}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_attach "${LOG_KV_SEMANTIC_LAMBDA_ATTACH}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_LAMBDA_SEED}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_seed "${LOG_KV_SEMANTIC_LAMBDA_SEED}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_SEED_MODE}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_seed_mode "${LOG_KV_SEMANTIC_SEED_MODE}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_NOVELTY_DISPATCH}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_novelty_dispatch "${LOG_KV_SEMANTIC_NOVELTY_DISPATCH}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_NOVELTY_EPS_ABS}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_novelty_eps_abs "${LOG_KV_SEMANTIC_NOVELTY_EPS_ABS}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_NOVELTY_EPS_REL}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_novelty_eps_rel "${LOG_KV_SEMANTIC_NOVELTY_EPS_REL}")
     fi
     if [ -n "${LOG_KV_SEMANTIC_S_H_PATH}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_semantic_s_h_path "${LOG_KV_SEMANTIC_S_H_PATH}")
