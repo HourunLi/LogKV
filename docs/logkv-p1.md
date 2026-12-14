@@ -17,6 +17,18 @@ python logkv_p1.py run --fresh --with-timing
 
 新增参数均为可选。每层每组从非冷启动 flush 的 winner 平方距离中位数再取中位数，得到正的 FP32 尺度 s_h。winner 由语义距离加位置代价选出。直连与播种阈值分别为 s_h 乘 --attach 和 --seed，要求后者不小于前者。实验入口初值为 1 和 3.5，仅供验证。历史中心模式对首个候选也做覆盖检验。空缓存保持原有首种子，已有中心时允许零开簇。未直连的 token 按原逻辑选纯语义最近中心。D 复用 C 的直连胜者和最近中心计算。对有空位的组，只有未直连的有效 token 到最近中心的平方距离严格大于播种阈值才标记回退。标记不进入提交或回放。同批存在完全没有活跃中心的组时直接走 Torch。标记回退会增加一次读回，稳定的零开簇路径复用已有读回。参考路径单独计算到活跃中心的坐标差距离以降低消减误差。
 
+## 从统一阈值 E 运行双阈值 F
+
+```bash
+E=out/logkv_p1/matrix_a2d50f8_
+python logkv_p1.py resume "$E" --warm-seed 1.75
+```
+
+- 输入为已完成且开启 PROD 审计的单阈值 C/D 目录。先核对 E 的 `run.json` 中 `seed=3.0`、`attach=1.0`。追加 `--plan` 可只读预检。实际运行不改 E，只在同级 `${E}_warm1.75` 补缺少的 C/D 诊断，不重复标定。若旧日志未记录权重目录，先设置 `EVAL_CHECKPOINT_DIR` 指向原权重。
+- 每个 KV 组按归档前的活跃簇数选择播种阈值。零个中心用 `--seed`，已有中心用 `--warm-seed`，两者都要有限且至少等于 `--attach`。省略后者保持原行为。直接用 `run --table "$E/winner.json" --arms C D --seed 3.0 --warm-seed 1.75` 也可独立运行，但不会自动配对 E。旧版 Triton `diagnose` 只支持单阈值。
+- 两次实验各自严格核对 C/D 分配与 PROD 汇总，再按 prompt、层、序列、KV 组和归档次序对齐两次 D 的累计质量。终端末尾与 `report.json` 的 `comparison.rows` 给出各层各次归档后的平均活跃簇数和累计 K/V 实际 SSE。变化率为 `100 × (F − E) / E`，E 为零时留空。首批为 flush 0，应优先检查是否与 E 相同。
+- 只重建报告用 `python logkv_p1.py report "${E}_warm1.75"`。请保留原 E 路径。若因没有可跳过 FPS 的观测批次等原因得到 `REVIEW`，保留末尾表格和复核原因。C/D 分配或 PROD 汇总不一致时直接报错。
+
 ## 用修复后的 D 复评旧矩阵
 
 ```bash

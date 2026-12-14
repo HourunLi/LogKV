@@ -34,6 +34,9 @@ def test_invalid():
     for params in (
         dict(semantic_lambda_seed=0.9),
         dict(semantic_lambda_seed=float("inf")),
+        dict(semantic_lambda_seed_warm=0.9),
+        dict(semantic_lambda_seed_warm=float("nan")),
+        dict(semantic_seed_mode="legacy", semantic_lambda_seed_warm=1.75),
         dict(semantic_novelty_eps_abs=-1),
         dict(semantic_seed_mode="legacy", semantic_novelty_dispatch=True),
     ):
@@ -89,6 +92,42 @@ def test_mixed_lanes(device, tmp_path, monkeypatch):
     actual = prod._semantic_attach_decide(k, pos, host, [3])[0]
     assert actual[0, 1, 1] == 1
     assert (actual == ref._semantic_attach_decide(k, pos, host, [3])[0]).all()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA"))])
+def test_warm_seed_uses_pre_flush_lane_state(device, tmp_path):
+    from litgpt.log_kv_routing_diag import RoutingDiag
+    from litgpt.log_kv_dual_route_sim import _reference_seed_r2
+
+    k = torch.zeros(1, 2, 4, 8, device=device)
+    k[:, :, 0, 0] = 1.5  # squared distance 2.25 lies between the two radii
+    pos = torch.arange(4, device=device)[None]
+    for fast in (False, True):
+        c = cache(device, semantic_lambda_seed=3.0, semantic_lambda_seed_warm=1.75,
+                  semantic_novelty_dispatch=fast)
+
+        def decide():
+            return c._semantic_attach_decide(k, pos, pos.tolist(), [4])[0].tolist()[0]
+
+        assert decide() == [[0] * 4, [0] * 4]
+        for g in range(2):
+            zero = k[0, g, 1]
+            c._semantic_new_cluster(0, g, 0, 0, zero, zero, pos[0, 0], record=False)
+            assert decide()[g] == [1, 0, 0, 0]
+            if g == 0:
+                assert decide()[1] == [0] * 4
+                diag = RoutingDiag(str(tmp_path / str(fast)))
+                diag._observe(c, k, pos)
+                diag._fh.close()
+                with open(diag._path) as stream:
+                    rows = [json.loads(line) for line in stream]
+                assert [r["seed_r2"] for r in rows] == [1.75, 3.0]
+                assert [r["active_after"] for r in rows] == [2, 1]
+                assert [_reference_seed_r2(c, 0, j, c.alive[0, j]) for j in range(2)] == [1.75, 3.0]
+        # Exactly at the warm radius: covered, no seed, even on the fast path.
+        c.semantic_lambda_seed_warm = 2.25
+        assert decide() == [[0] * 4, [0] * 4]
 
 
 def test_compare_attach_uses_sorted_token_offsets_and_keeps_actual():

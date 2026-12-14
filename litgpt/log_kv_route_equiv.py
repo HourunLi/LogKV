@@ -79,7 +79,7 @@ import os
 import numpy as np
 import torch
 
-from litgpt.log_kv_dual_route_sim import _ARMS, _decide_assign
+from litgpt.log_kv_dual_route_sim import _ARMS, _decide_assign, _reference_seed_r2
 
 _ENV_DIR = "LOGKV_ROUTE_EQUIV_DIR"
 _STAGE_NAME = {0: "direct", 1: "seed", 2: "nearest"}
@@ -295,7 +295,7 @@ class RouteEquivProbe:
                 if self._groups is not None and g not in self._groups:
                     continue
                 r2 = lam * float(cache.s_h[b, g])
-                seed_r2 = getattr(cache, "semantic_lambda_seed", lam) * float(cache.s_h[b, g])
+                seed_r2 = _reference_seed_r2(cache, b, g, cache.alive[b, g])
                 historical = getattr(cache, "_historical", False)
                 eps = self._eps_rel * max(r2, 1e-12)
                 xr = k_raw[b, g].to(torch.float64)
@@ -338,7 +338,8 @@ class RouteEquivProbe:
                 mu_m = st["sum"] / st["cnt"].clamp_min(1.0).unsqueeze(-1)
                 a_m, opened_m, _ = _decide_assign(
                     xr, mu_m, st["alive"], st["p_hi"], pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
-                    temporal=True, seed_stop=seed_stop, return_diag=True, historical=historical, seed_r2=seed_r2)
+                    temporal=True, seed_stop=seed_stop, return_diag=True, historical=historical,
+                    seed_r2=_reference_seed_r2(cache, b, g, st["alive"]))
                 mvalid = real >= 0
                 m_exact = int(((a_m == real) & mvalid).sum())
                 both = st["alive"] & alive0

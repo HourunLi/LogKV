@@ -1282,6 +1282,7 @@ class LogKVLM(LM):
         log_kv_semantic_novelty_dispatch: bool = False,
         log_kv_semantic_novelty_eps_abs: float = 1e-5,
         log_kv_semantic_novelty_eps_rel: float = 1e-4,
+        log_kv_semantic_lambda_seed_warm: float | None = None,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1324,6 +1325,7 @@ class LogKVLM(LM):
         self.log_kv_semantic_seed_stop = bool(log_kv_semantic_seed_stop)
         self.log_kv_semantic_lambda_attach = log_kv_semantic_lambda_attach
         self.log_kv_semantic_lambda_seed = log_kv_semantic_lambda_seed
+        self.log_kv_semantic_lambda_seed_warm = log_kv_semantic_lambda_seed_warm
         self.log_kv_semantic_seed_mode = log_kv_semantic_seed_mode
         self.log_kv_semantic_novelty_dispatch = log_kv_semantic_novelty_dispatch
         self.log_kv_semantic_novelty_eps_abs = log_kv_semantic_novelty_eps_abs
@@ -1535,6 +1537,7 @@ class LogKVLM(LM):
             semantic_seed_stop=self.log_kv_semantic_seed_stop,
             semantic_lambda_attach=self.log_kv_semantic_lambda_attach,
             semantic_lambda_seed=self.log_kv_semantic_lambda_seed,
+            semantic_lambda_seed_warm=self.log_kv_semantic_lambda_seed_warm,
             semantic_seed_mode=self.log_kv_semantic_seed_mode,
             semantic_novelty_dispatch=self.log_kv_semantic_novelty_dispatch,
             semantic_novelty_eps_abs=self.log_kv_semantic_novelty_eps_abs,
@@ -2515,6 +2518,7 @@ def main(
     log_kv_semantic_novelty_dispatch: bool = False,
     log_kv_semantic_novelty_eps_abs: float = 1e-5,
     log_kv_semantic_novelty_eps_rel: float = 1e-4,
+    log_kv_semantic_lambda_seed_warm: float | None = None,
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2644,6 +2648,7 @@ def main(
     )
     log_kv_semantic_lambda_attach = _o("log_kv_semantic_lambda_attach", log_kv_semantic_lambda_attach)
     log_kv_semantic_lambda_seed = _o("log_kv_semantic_lambda_seed", log_kv_semantic_lambda_seed)
+    log_kv_semantic_lambda_seed_warm = _o("log_kv_semantic_lambda_seed_warm", log_kv_semantic_lambda_seed_warm)
     log_kv_semantic_seed_mode = _o("log_kv_semantic_seed_mode", log_kv_semantic_seed_mode)
     log_kv_semantic_novelty_dispatch = _o("log_kv_semantic_novelty_dispatch", log_kv_semantic_novelty_dispatch)
     log_kv_semantic_novelty_eps_abs = _o("log_kv_semantic_novelty_eps_abs", log_kv_semantic_novelty_eps_abs)
@@ -2798,6 +2803,7 @@ def main(
             log_kv_semantic_seed_stop=log_kv_semantic_seed_stop,
             log_kv_semantic_lambda_attach=log_kv_semantic_lambda_attach,
             log_kv_semantic_lambda_seed=log_kv_semantic_lambda_seed,
+            log_kv_semantic_lambda_seed_warm=log_kv_semantic_lambda_seed_warm,
             log_kv_semantic_seed_mode=log_kv_semantic_seed_mode,
             log_kv_semantic_novelty_dispatch=log_kv_semantic_novelty_dispatch,
             log_kv_semantic_novelty_eps_abs=log_kv_semantic_novelty_eps_abs,
@@ -2997,6 +3003,7 @@ def main(
                     "log_kv_semantic_seed_stop": log_kv_semantic_seed_stop,
                     "log_kv_semantic_lambda_attach": log_kv_semantic_lambda_attach,
                     "log_kv_semantic_lambda_seed": log_kv_semantic_lambda_seed,
+                    "log_kv_semantic_lambda_seed_warm": log_kv_semantic_lambda_seed_warm,
                     "log_kv_semantic_seed_mode": log_kv_semantic_seed_mode,
                     "log_kv_semantic_novelty_dispatch": log_kv_semantic_novelty_dispatch,
                     "log_kv_semantic_novelty_eps_abs": log_kv_semantic_novelty_eps_abs,

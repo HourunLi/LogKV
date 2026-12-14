@@ -106,6 +106,15 @@ def _energy(sum_v, sumsq, cnt):
     return e.clamp_min(0.0) * (cnt > 0)
 
 
+def _reference_seed_r2(cache, b, g, alive):
+    # Each simulated arm (or mirror) has its own pre-flush state.
+    warm = getattr(cache, "semantic_lambda_seed_warm", None)
+    factor = getattr(cache, "semantic_lambda_seed", cache.cluster_lambda_rel)
+    if warm is not None and bool(alive.any()):
+        factor = warm
+    return factor * float(cache.s_h[b, g])
+
+
 def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal,
                    seed_stop=False, return_diag=False, historical=False, seed_r2=None):
     """Pure one-transfer attach decision for a single (batch, group) lane.
@@ -309,7 +318,7 @@ class DualRouteSim:
                     rec = self._route_update(
                         st, arm, kp, xt, vv, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
                         K=K, seed_stop=seed_stop, historical=getattr(cache, "_historical", False),
-                        seed_r2=getattr(cache, "semantic_lambda_seed", lam) * float(cache.s_h[b, g]))
+                        seed_r2=_reference_seed_r2(cache, b, g, st.alive))
                     rec.update(rank=self._rank, layer=layer, b=b, g=g, arm=arm, seq=seq_id,
                                flush=flush_in_seq, n_tokens=int(T), max_pos=maxp, r2=r2,
                                cache_active=(cache_active if arm == "PROD" else -1))

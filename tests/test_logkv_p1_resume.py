@@ -23,7 +23,7 @@ def prompts(folder, chars):
     lines(folder, "prompts", [dict(tokens=8192, sha256=c * 64) for c in chars])
 
 
-def diagnostic(folder, *, bad_hash=False, bad_ladder=False, d_path="novelty_fused"):
+def diagnostic(folder, *, bad_hash=False, bad_ladder=False, d_path="novelty_fused", warm=None, seed=3.5):
     arm = folder.name
     rows, dual, shadow, dispatch = [], [], [], []
     for layer in range(36):
@@ -38,11 +38,13 @@ def diagnostic(folder, *, bad_hash=False, bad_ladder=False, d_path="novelty_fuse
                     k = dict(layer=layer, seq=seq, flush=flush, g=g)
                     rows.append(dict(k, rank=0, b=0, n_tokens=2048, admission_rate=0.5, active_after=22,
                                      min_pos=start, max_pos=start + 2047, historical=arm in "CD",
-                                     r2=1 if arm == "A" else 2, seed_r2=1 if arm == "A" else 7))
+                                     active_before=22 if flush else 0, r2=1 if arm == "A" else 2,
+                                     seed_r2=1 if arm == "A" else 2 * (warm if flush and warm else seed)))
                     if layer in p1.LAYERS:
                         dual.append(dict(k, rank=0, b=0, arm="PROD", active=22, eff_clusters=20))
                         shadow.append(dict(k, mass=start + 2048, match=True, k_ideal=int(bad_ladder),
-                                           k_realized=1, k_surplus=0, v_ideal=1, v_realized=1, v_surplus=0))
+                                           k_realized=1, k_surplus=0, v_ideal=1, v_realized=1 + int(
+                                               warm is not None and flush > 0 and layer == 24), v_surplus=0))
     lines(folder, "stage1/routing_diag_rank0", rows)
     lines(folder, "stage2a/dual_route_rank0", dual)
     lines(folder, "shadow", shadow)
@@ -81,18 +83,57 @@ class ResumeTest(unittest.TestCase):
         self.assertFalse(plan)
         self.assertEqual(experiment["timing_only"], folder.parent.name == "timing")
         self.assertEqual(experiment["config"]["log_kv_semantic_novelty_dispatch"], folder.name == "D")
+        self.config = experiment["config"]
         self.calls.append(f"timing/{folder.name}" if experiment["timing_only"] else folder.name)
         self.outputs(folder)
 
     def check(self, folder, *unused):
-        return diagnostic(folder, bad_hash=self.bad_hash, bad_ladder=self.bad_ladder, d_path="torch_no_fps")
+        return diagnostic(folder, bad_hash=self.bad_hash, bad_ladder=self.bad_ladder, d_path="torch_no_fps",
+                          seed=self.config.get("log_kv_semantic_lambda_seed", 3.5),
+                          warm=self.config.get("log_kv_semantic_lambda_seed_warm"))
 
-    def cli(self, *args):
+    def cli(self, *args, timing=True):
+        if timing:
+            args = ("--with-timing", *args)
         self.log = io.StringIO()
-        with patch.object(sys, "argv", ["logkv_p1.py", "resume", str(self.root), "--with-timing", *args]), \
+        with patch.object(sys, "argv", ["logkv_p1.py", "resume", str(self.root), *args]), \
                 patch.object(p1.smoke, "gpu", self.gpu), patch.object(p1.smoke, "check", self.check), \
                 redirect_stdout(self.log):
             return p1.main()
+
+    def test_warm_pair_preserves_source_and_compares_cumulative_mass(self):
+        cfg = p1.read(self.root / "run.json")
+        p1.write(self.root / "run.json", dict(cfg, arms=["C", "D"], seed=3.0))
+        for arm in "CD":
+            folder = self.root / arm
+            self.outputs(folder)
+            p1.write(folder / "summary.json", diagnostic(folder, seed=3.0, d_path="torch_no_fps"))
+
+        def snapshot():
+            return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+
+        original = snapshot()
+        target = self.root.with_name("matrix_warm1.75")
+        args = ("--warm-seed", "1.75")
+        with self.assertRaisesRegex(ValueError, "warm seed"):
+            self.cli("--warm-seed", "0.5", timing=False)
+        self.cli(*args, "--plan", timing=False)
+        self.assertFalse(target.exists() or self.calls)
+        self.assertEqual(self.cli(*args, timing=False), 2)  # synthetic nearest ties
+        self.assertEqual(self.config["log_kv_semantic_lambda_seed_warm"], 1.75)
+        self.assertIn("C/D assignments and PROD: PASS", self.log.getvalue())
+        report = p1.read(target / "report.json")
+        rows = report["comparison"]["rows"]
+        self.assertEqual(len(rows), 15)
+        layer = [r for r in rows if r["layer"] == 24]
+        self.assertEqual([r["active_F"] for r in layer], [22, 22, 22])
+        self.assertEqual([r["mass"] for r in layer], [32768, 65536, 98304])
+        self.assertEqual([r["v_realized"]["change_pct"] for r in layer], [0, 100, 100])
+        self.assertEqual(self.cli(*args, timing=False), 2)
+        self.assertEqual(self.calls, ["C", "D"])
+        self.assertEqual(snapshot(), original)
+        with self.assertRaisesRegex(ValueError, "wrong seed_r2"):
+            p1.arm_report(target / "D", "D", dict(cfg, warm_seed=2.0, seed=3.0))
 
     def test_legacy_resume_then_repeat(self):
         original = (self.root / "C/summary.json").read_bytes()

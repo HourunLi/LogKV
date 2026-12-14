@@ -6,6 +6,7 @@ python logkv_p1.py run --fresh --with-timing  # hashed calibration, A/B/C/D, PRO
 python logkv_p1.py run --table PATH --timing-only   # separate prefill pass without probes
 python logkv_p1.py resume RUN_DIR --with-timing [--plan]
 python logkv_p1.py resume RUN_DIR --redo-d --with-timing  # reuse A/B/C in a sibling matrix
+python logkv_p1.py resume E_DIR --warm-seed 1.75  # paired C/D and per-flush comparison in a sibling
 python logkv_p1.py diagnose RUN_DIR [--plan]  # separate D, same-state comparison only
 python logkv_p1.py report RUN_DIR
 """
@@ -212,7 +213,10 @@ def arm_report(folder, arm, cfg):
                 )
                 require(base["historical"] == (arm in "CD"), "unexpected planner")
                 scale = cfg["scales"][l][g] if arm != "A" else 1.0
-                for key, mult in [("r2", cfg["attach"]), ("seed_r2", cfg["seed"])]:
+                seed = cfg["seed"]
+                if arm in "CD" and cfg.get("warm_seed") is not None and base["active_before"] > 0:
+                    seed = cfg["warm_seed"]
+                for key, mult in [("r2", cfg["attach"]), ("seed_r2", seed)]:
                     require(
                         math.isclose(base[key], scale * (1 if arm == "A" else mult), rel_tol=1e-5),
                         f"wrong {key} at {k}",
@@ -230,7 +234,7 @@ def arm_report(folder, arm, cfg):
                 if l in LAYERS:
                     grid[k] = accumulated[s, g]
     fast = [e for e in dispatch if e["path"] in ("torch_no_fps", "novelty_fused")]
-    if cfg.get("reuse_abc") and arm == "D":
+    if (cfg.get("reuse_abc") or cfg.get("warm_seed") is not None) and arm == "D":
         require(all(e["path"] != "novelty_fused" for e in fast), "unexpected legacy fused D")
     require(all(e["free"] and not e["opened"] for e in fast), "invalid zero-open proof")
     result.update(
@@ -322,11 +326,30 @@ def save_report(root, out):
         out["prefill_s_without_probes"] = {arm: v["prefill_s"] for arm, v in measured["arms"].items()}
     write(root / "report.json", out)
     print(json.dumps(out, indent=2), "\nResults", root)
+    if "comparison" in out:
+        d = out["arms"]["D"]
+        print("F", out["status"], out["review"], "C/D assignments and PROD: PASS")
+        print("F D paths", d["paths"], "opened", d["opened"], "active", [round(x["mean"], 4) for x in d["growth"]])
+        print("Cumulative SSE (D), delta = F - E")
+        print("layer flush mass active_E active_F  K_E K_F K_delta K_change  V_E V_F V_delta V_change")
+        for row in out["comparison"]["rows"]:
+            values = []
+            for metric in ("k_realized", "v_realized"):
+                m = row[metric]
+                pct = m["change_pct"]
+                values.extend([f"{m['E']:.2f}", f"{m['F']:.2f}", f"{m['delta']:+.2f}",
+                               f"{pct:+.2f}%" if pct is not None else "n/a"])
+            print(row["layer"], row["flush"], row["mass"],
+                  f"{row['active_E']:.2f}", f"{row['active_F']:.2f}", *values)
     return 2 if out["review"] else 0
 
 
 def report(root):
-    return save_report(root, collect(root, read(root / "run.json")))
+    cfg = read(root / "run.json")
+    out = collect(root, cfg)
+    if "compare_to" in cfg and not cfg["timing_only"]:
+        out["comparison"] = compare_ladders(root, paired_reference(cfg), out)
+    return save_report(root, out)
 
 
 def launch(folder, arm, cfg, table, *, plan=False, compare_layers=()):
@@ -345,6 +368,8 @@ def launch(folder, arm, cfg, table, *, plan=False, compare_layers=()):
             log_kv_semantic_lambda_attach=cfg["attach"],
             log_kv_semantic_lambda_seed=cfg["seed"],
         )
+    if stop and cfg.get("warm_seed") is not None:
+        opts["log_kv_semantic_lambda_seed_warm"] = cfg["warm_seed"]
     env = dict(
         LOGKV_P1_DIR=str(folder),
         LOGKV_P1_COMPARE_LAYERS=",".join(map(str, compare_layers)),
@@ -367,7 +392,10 @@ def execute(root, cfg, with_timing, *, plan=False):
     if with_timing and timing.exists():
         require(read(timing / "run.json") == timing_cfg, "timing configuration mismatch")
     # Verify the entire diagnostic pair before spending any GPU time on timing.
-    out = collect(root, cfg, table=table, plan=plan)
+    baseline = paired_reference(cfg) if "compare_to" in cfg else None
+    out = collect(root, cfg, table=table, plan=plan, prompts=baseline[1]["prompts"] if baseline else None)
+    if baseline and not plan:
+        out["comparison"] = compare_ladders(root, baseline, out)
     if with_timing:
         if not plan and not timing.exists():
             write(timing / "run.json", timing_cfg)
@@ -414,6 +442,8 @@ def saved_config(root):
     arms = cfg["arms"]
     require(arms and len(set(arms)) == len(arms) and set(arms) <= set("ABCD"), "invalid saved arms")
     require(0 < cfg["attach"] <= cfg["seed"] < math.inf, "invalid saved thresholds")
+    if cfg.get("warm_seed") is not None:
+        require(cfg["attach"] <= cfg["warm_seed"] < math.inf, "invalid saved warm seed")
     require(not cfg["timing_only"], "resume the diagnostic matrix, not its timing subdirectory")
     if "D" in arms:
         require("C" in arms and cfg["shadow"], "resuming D requires C and the PROD audit")
@@ -424,12 +454,59 @@ def saved_config(root):
     return cfg
 
 
-def redo_d(source, cfg, with_timing, plan):
-    """Keep the original matrix read-only, including its D and any previous timings."""
-    require(set(cfg["arms"]) == set("ABCD") and "reuse_abc" not in cfg, "expected the original ABCD matrix")
-    root = source.with_name(source.name + "_torch")
-    cfg = dict(cfg, arms=list("ABCD"), reuse_abc=str(source))
-    print("Torch D matrix", root, flush=True)
+def paired_reference(cfg):
+    source = Path(cfg["compare_to"])
+    original = saved_config(source)
+    require(cfg == dict(original, warm_seed=cfg["warm_seed"], compare_to=str(source)),
+            "reference configuration changed")
+    return source, collect(source, original)
+
+
+def compare_ladders(root, baseline, out):
+    """Compare committed D summaries after each flush, with identical archive coverage."""
+    source, ref = baseline
+    restore_checkpoint(root)
+    require(ref["prompts"] == out["prompts"], "reference prompt mismatch")
+
+    def index(folder):
+        routing = smoke.table(folder / "D" / "stage1", "routing_diag")
+        result = {}
+        for r in records(folder / "D", "shadow"):
+            layer, g, seq, flush = (r[name] for name in ("layer", "g", "seq", "flush"))
+            r["active"] = routing[layer, g, seq, flush]["active_after"]
+            result[layer, flush, seq, g] = r
+        return result
+
+    before, after = index(source), index(root)
+    require(before.keys() == after.keys(), "E/F shadow coverage mismatch")
+    groups = defaultdict(list)
+    for k in sorted(before):
+        require(before[k]["mass"] == after[k]["mass"], f"E/F mass mismatch {k}")
+        groups[k[:2]].append(k)
+    rows = []
+    for (layer, flush), keys in groups.items():
+        row = dict(layer=layer, flush=flush, mass=sum(before[k]["mass"] for k in keys),
+                   active_E=mean(before[k]["active"] for k in keys),
+                   active_F=mean(after[k]["active"] for k in keys))
+        for metric in ("k_realized", "v_realized"):
+            e, f = (sum(data[k][metric] for k in keys) for data in (before, after))
+            row[metric] = dict(E=e, F=f, delta=f - e, change_pct=100 * (f / e - 1) if e else None)
+        rows.append(row)
+    return dict(reference=str(source), arm="D", rows=rows)
+
+
+def sibling(source, cfg, with_timing, plan, warm_seed=None):
+    """Keep the source matrix read-only, including prior diagnostics and timings."""
+    if warm_seed is None:
+        require(set(cfg["arms"]) == set("ABCD") and "reuse_abc" not in cfg, "expected the original ABCD matrix")
+        root = source.with_name(source.name + "_torch")
+        cfg = dict(cfg, arms=list("ABCD"), reuse_abc=str(source))
+    else:
+        require(cfg["arms"] == ["C", "D"] and cfg.get("warm_seed") is None, "expected a single-threshold C/D pair")
+        require(cfg["attach"] <= warm_seed < math.inf, "need finite warm seed >= attach")
+        root = source.with_name(f"{source.name}_warm{warm_seed}")
+        cfg = dict(cfg, warm_seed=warm_seed, compare_to=str(source))
+    print("Run directory", root, flush=True)
     if root.exists():
         require(saved_config(root) == cfg, f"incompatible existing matrix {root}")
     elif not plan:
@@ -447,6 +524,7 @@ def dispatch_index(folder, arm, cfg):
 
 
 def diagnose(root, cfg, plan):
+    require(cfg.get("warm_seed") is None, "legacy Triton diagnosis only supports a single seed threshold")
     require({"C", "D"} <= set(cfg["arms"]), "diagnose requires a completed C and D")
     prompts = fingerprints(root / "C")
     require(prompts == fingerprints(root / "D") and not set(prompts).intersection(cfg["calibration_hashes"]),
@@ -513,10 +591,13 @@ def run(args):
         cfg = saved_config(root)
         if args.mode == "diagnose":
             return diagnose(root, cfg, args.plan)
-        if args.redo_d:
-            return redo_d(root, cfg, args.with_timing, args.plan)
+        if args.redo_d or args.warm_seed is not None:
+            return sibling(root, cfg, args.with_timing, args.plan, args.warm_seed)
         return execute(root, cfg, args.with_timing, plan=args.plan)
     require(0 < args.attach <= args.seed < math.inf, "need 0 < attach <= seed")
+    if args.warm_seed is not None:
+        require(args.attach <= args.warm_seed < math.inf and set(args.arms).intersection("CD"),
+                "need finite warm seed >= attach and at least one of C/D")
     require(len(set(args.arms)) == len(args.arms), "repeated arm")
     OUT.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="matrix_", dir=str(OUT.resolve())))
@@ -524,6 +605,8 @@ def run(args):
     table = root / "winner.json"
     cfg = dict(arms=args.arms, task=args.task, attach=args.attach, seed=args.seed,
                timing_only=args.timing_only, shadow=not args.timing_only and not args.no_shadow)
+    if args.warm_seed is not None:
+        cfg["warm_seed"] = args.warm_seed
     if args.fresh:
         require(args.task != "niah_multikey_1", "use a separate evaluation task")
         baseline = dict(cfg, task="niah_multikey_1", shadow=False, timing_only=False)
@@ -563,6 +646,7 @@ def main():
     r.add_argument("--task", default="niah_single_2")
     r.add_argument("--attach", type=float, default=1.0)
     r.add_argument("--seed", type=float, default=3.5)
+    r.add_argument("--warm-seed", type=float, help="C/D seed multiplier for lanes with live centers (default: --seed)")
     r.add_argument("--plan", action="store_true")
     r.add_argument("--no-shadow", action="store_true")
     mode = r.add_mutually_exclusive_group()
@@ -572,7 +656,9 @@ def main():
     )
     resume_parser = sub.add_parser("resume", help="validate existing arms and run only missing ones in place")
     resume_parser.add_argument("root", type=Path)
-    resume_parser.add_argument("--redo-d", action="store_true", help="reuse A/B/C, run Torch D in RUN_DIR_torch")
+    paired = resume_parser.add_mutually_exclusive_group()
+    paired.add_argument("--redo-d", action="store_true", help="reuse A/B/C, run Torch D in RUN_DIR_torch")
+    paired.add_argument("--warm-seed", type=float, help="run a paired C/D experiment in RUN_DIR_warm<VALUE>")
     resume_parser.add_argument("--with-timing", action="store_true", help="also fill missing timing arms")
     resume_parser.add_argument("--plan", action="store_true", help="check existing data and list work without writing")
     diag = sub.add_parser("diagnose", help="compare D against Torch before commit in a separate directory")

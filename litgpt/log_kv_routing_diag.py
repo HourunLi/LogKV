@@ -193,7 +193,11 @@ class RoutingDiag:
         # --- full farthest-point seed-coverage trajectory per lane ---
         prior = cache._history_coverage(k_raw).reshape(L, T) if getattr(cache, "_historical", False) else None
         seed_cover = self._seed_coverage(xl, sw_l, dr_l, host["active_before"], K_max, prior)
-        radii = _rows_to_list(getattr(cache, "semantic_lambda_seed", lam) * s_h)
+        seed_r2 = getattr(cache, "semantic_lambda_seed", lam) * s_h
+        warm = getattr(cache, "semantic_lambda_seed_warm", None)
+        if warm is not None:
+            seed_r2 = torch.where(active_before > 0, warm * s_h, seed_r2)
+        radii = _rows_to_list(seed_r2)
         seed_stop = bool(getattr(cache, "semantic_seed_stop", False))
 
         # --- emit one record per (layer, b, g) flush ---

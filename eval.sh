@@ -323,6 +323,7 @@ emit("LOG_KV_SEG_BLOCK_LEVEL", value_or("log_kv_seg_block_level", 0))
 emit("LOG_KV_SEG_FORGET", value_or("log_kv_seg_forget", 0.5))
 emit("LOG_KV_SEMANTIC_LAMBDA_ATTACH", cfg.get("log_kv_semantic_lambda_attach"))
 emit("LOG_KV_SEMANTIC_LAMBDA_SEED", cfg.get("log_kv_semantic_lambda_seed"))
+emit("LOG_KV_SEMANTIC_LAMBDA_SEED_WARM", cfg.get("log_kv_semantic_lambda_seed_warm"))
 emit("LOG_KV_SEMANTIC_SEED_MODE", cfg.get("log_kv_semantic_seed_mode"))
 emit("LOG_KV_SEMANTIC_NOVELTY_DISPATCH", str(cfg["log_kv_semantic_novelty_dispatch"]).lower() if cfg.get("log_kv_semantic_novelty_dispatch") is not None else None)
 emit("LOG_KV_SEMANTIC_NOVELTY_EPS_ABS", cfg.get("log_kv_semantic_novelty_eps_abs"))
@@ -551,6 +552,9 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
     fi
     if [ -n "${LOG_KV_SEMANTIC_LAMBDA_SEED}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_seed "${LOG_KV_SEMANTIC_LAMBDA_SEED}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_LAMBDA_SEED_WARM}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_seed_warm "${LOG_KV_SEMANTIC_LAMBDA_SEED_WARM}")
     fi
     if [ -n "${LOG_KV_SEMANTIC_SEED_MODE}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_semantic_seed_mode "${LOG_KV_SEMANTIC_SEED_MODE}")

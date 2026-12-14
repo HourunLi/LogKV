@@ -759,6 +759,7 @@ class LogStructuredKVCache(nn.Module):
         semantic_novelty_dispatch: bool = False,
         semantic_novelty_eps_abs: float = 1e-5,
         semantic_novelty_eps_rel: float = 1e-4,
+        semantic_lambda_seed_warm: float | None = None,
     ) -> None:
         super().__init__()
         self._p1_shadow_args = None
@@ -898,6 +899,8 @@ class LogStructuredKVCache(nn.Module):
         self.semantic_seed_mode = semantic_seed_mode
         self._historical = semantic_seed_mode == "historical_aware"
         self.semantic_seed_stop = bool(semantic_seed_stop) or self._historical
+        if semantic_lambda_seed_warm is not None and not self._historical:
+            raise ValueError("warm seed requires historical_aware seeding")
         self.semantic_novelty_dispatch = bool(semantic_novelty_dispatch)
         if self.semantic_novelty_dispatch and not self._historical:
             raise ValueError("novelty dispatch requires historical_aware seeding")
@@ -915,6 +918,8 @@ class LogStructuredKVCache(nn.Module):
         compare_layers = os.getenv("LOGKV_P1_COMPARE_LAYERS", "")
         # Reproduce the old fused D on every layer only for the historical diagnostic.
         self._p1_legacy_fused = self._p1_stats and bool(compare_layers)
+        if self._p1_legacy_fused and semantic_lambda_seed_warm is not None:
+            raise ValueError("legacy Triton diagnosis only supports a single seed threshold")
         self._p1_compare = self._p1_legacy_fused and str(layer_idx) in compare_layers.split(",")
 
         self.semantic_merge_passes = int(semantic_merge_passes)
@@ -960,6 +965,9 @@ class LogStructuredKVCache(nn.Module):
                 )
             self.cluster_lambda_rel = float(cluster_lambda_rel if semantic_lambda_attach is None else semantic_lambda_attach)
             self.semantic_lambda_attach = self.cluster_lambda_rel
+            self.semantic_lambda_seed_warm = semantic_lambda_seed_warm
+            if semantic_lambda_seed_warm is not None and not self.cluster_lambda_rel <= semantic_lambda_seed_warm < math.inf:
+                raise ValueError("semantic_lambda_seed_warm must be finite and >= semantic_lambda_attach")
             self.semantic_lambda_seed = float(cluster_lambda_rel if semantic_lambda_seed is None else semantic_lambda_seed)
             if not math.isfinite(self.semantic_lambda_seed) or self.semantic_lambda_seed < self.cluster_lambda_rel:
                 raise ValueError("semantic_lambda_seed must be finite and >= semantic_lambda_attach")
@@ -5478,6 +5486,12 @@ class LogStructuredKVCache(nn.Module):
             dispatch(self, path, alive, host_assign, counts, host_pos, elapsed, dev, comparison=comparison)
         return host_assign, order, counts
 
+    def _seed_radius_sq(self, scale, n_free):
+        cold = self.semantic_lambda_seed * scale
+        if self.semantic_lambda_seed_warm is None:
+            return cold
+        return torch.where(n_free < self.K_max, self.semantic_lambda_seed_warm * scale, cold)
+
     def _history_coverage(self, k_raw, group_start=0):
         # Use coordinate differences like the fused kernel. Avoid the
         # cancellation in norm(x)^2 + norm(mu)^2 - 2 dot(x,mu).
@@ -5503,6 +5517,9 @@ class LogStructuredKVCache(nn.Module):
         # One spare row per lane takes the writes of unused seed slots.
         mu = torch.cat((lanes(self.centroid).float(), x.new_zeros(n_batch, n_groups, 1, dim)), 2)
         candidates = torch.cat((lanes(self.alive), self.alive.new_zeros(n_batch, n_groups, 1)), 2)
+        if check_seed or (n_seed and self.semantic_seed_stop):
+            # Select per lane from the frozen pre-flush state, before placing any seeds.
+            seed_r2 = self._seed_radius_sq(lanes(self.s_h), n_free_t)[..., None]
         if n_seed:
             def distance_to(t):
                 return (x - x.gather(2, t[..., None, None].expand(-1, -1, 1, dim))).square().sum(-1)
@@ -5536,12 +5553,11 @@ class LogStructuredKVCache(nn.Module):
             used = torch.arange(n_seed, device=dev) < torch.minimum(n_free_t, orphan.sum(-1))[..., None]
             if self.semantic_seed_stop:
                 # Open a new cluster only while the farthest remaining orphan is
-                # beyond R^2 = cluster_lambda_rel * s_h of every kept seed.
+                # beyond the lane's squared radius from every kept seed.
                 # Coverage is non-increasing across picks, so this trims a prefix
                 # of `used`; rejected seeds fall to the spare column (below) and
                 # route to their nearest kept seed / live cluster.
-                r2 = (self.semantic_lambda_seed * lanes(self.s_h))[..., None]
-                used = used & (torch.stack(pick_cover, -1) > r2)
+                used = used & (torch.stack(pick_cover, -1) > seed_r2)
             target = torch.where(used, slots_t[..., :n_seed], self.K_max)
             mu.scatter_(2, target[..., None].expand(-1, -1, -1, dim),
                         x.gather(2, picked[..., None].expand(-1, -1, -1, dim)))
@@ -5558,8 +5574,7 @@ class LogStructuredKVCache(nn.Module):
             # With no provisional seeds these are the historical distances. FPS opens
             # a first seed iff a valid orphan in a non-full lane exceeds the radius.
             prior = distances.gather(-1, nearest.unsqueeze(-1)).squeeze(-1).square()
-            r2 = (self.semantic_lambda_seed * lanes(self.s_h))[..., None]
-            assign.masked_fill_(orphan & (n_free_t[..., None] > 0) & (prior > r2), -2)
+            assign.masked_fill_(orphan & (n_free_t[..., None] > 0) & (prior > seed_r2), -2)
         if n_seed:
             # A seed opens its own cluster; unused picks land in a spare column.
             assign = torch.cat((assign, assign.new_zeros(n_batch, n_groups, 1)), 2)
