@@ -6,9 +6,21 @@
 Alpha 在 SemanticLogKV 的 recent window 与压缩层之间增加可替换的精确池。
 训练/评测入口对语义簇默认开启，[默认配置](../exp/qwen1.7b-32k/arc_semantic_fast.yaml) 显式写出
 每层每条样本 `P=256` 个精确 token、片段上限 `64`；`log_kv_alpha_exact_tokens: 0` 关闭
-精确池。V2 共享最高层的无池配置仍可用 Beta 合并。同层 KV groups 共用所选位置，各层独立选择。压缩槽的表示与注意力见
+精确池。V2 共享最高层的无池配置仍可用 Beta 合并。各层独立选择，默认同层 KV groups 共用所选位置。压缩槽的表示与注意力见
 [算法规格](algorithm-spec.md)，归档后的分簇见其中的 attach（默认）与
 [unified](semantic-unified-routing.md) 路由；本文只定义 Alpha 增量。
+
+## Ulysses 8B 的评测变体
+
+| 策略 | 何时选择 | 选中后如何归档 |
+|---|---|---|
+| Alpha `cache` | 每层 recent 窗口 flush 时，用本层的[段内失真与 Beta 新颖度](beta-logkv.md)决定顺序和置换 | 选中片段留在精确池，未入选或被淘汰的片段才进入梯子 |
+| Alpha Hybrid | 同一时点，`predict_key` 只改变新候选的尝试顺序 | 与 `cache` 相同，仍由原分数选择换出对象并给双方估值 |
+| `copy_pool/per_token`、`copy_pool/span` | singleton 首次实际合并成多 token 摘要时提名，按 KV 组在 flush 结束时选取 | 梯子已包含该 token 的质量，保留额外副本，副本淘汰时不再归档 |
+
+以上 Alpha 评测在本层决策，不读取最终层 logits。`predict_key` 以当次候选中位置更早的 Key 估计当前 Key，语言模型 surprisal 则依赖前文对真实 token 的预测概率。两者的误差空间不同。段内失真与新颖度分别来自早期 Alpha 和 Beta，`cache` 是后来配对诊断中对原生评分的称呼。
+
+[K24 基线](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml)使用 P1024、片段上限 64、每层共享选位。[独立选位变体](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_per_group.yaml)给每层每个 KV 组 1024 个槽，各组单独计算分数、保留和淘汰，唯一归属按组成立。共享方案的每个位置本来也保存所有组的 K/V，分组额外占用位置、有效位和偏移表。两者的“精确”均指以 `direct_int8` 存储精度保留单 token K/V。[等预算对照](../README.md#k24-alpha-cache-等预算对照)
 
 ## 片段与分数
 
@@ -17,7 +29,7 @@ Alpha 在 SemanticLogKV 的 recent window 与压缩层之间增加可替换的�
 边界标记，各层复用。这是便宜的标点启发式，不能保证句法或 UUID 完整。
 
 每次 flush 把旧精确片段与新 token 一起考虑。未结束尾段跨 flush 拼接，遇自然边界、
-64-token 上限或位置不连续便闭合；允许在长度上限处切开。仍未结束的尾段强制保留，
+`alpha_span_max_tokens` 上限（默认 64）或位置不连续便闭合；允许在长度上限处切开。仍未结束的尾段强制保留，
 **其长度计入同一个 P 预算**，没有额外的尾段 KV 缓冲。
 
 对片段 `s`、KV group `g`、表示 `X∈{K_raw,V}`，令 `l` 为片段长度、`d_X` 为维度：

@@ -22,6 +22,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 |---|---|
 | [共享算法规格](docs/algorithm-spec.md) | 缓存结构、attach / unified 路由、层级压缩、训推边界 |
 | [Alpha 精确片段算法](docs/alpha-logkv.md) | 分段、打分、替换、预算，以及延迟归档 |
+| [Alpha 实验与下一步](#alpha-长评结果回收与研究计划) | [作业进度](#当前进度)、[配对生成与置换重放记录（英文）](docs/alpha-predict-key-discussion.md)、[指标口径](docs/evaluation-metrics.md) |
 | [Beta 算法与运行入口](docs/beta-logkv.md) | 新颖度评分、低失真切分、回放约束、训练与评测 |
 | [Gamma 梯子修正与 cue](docs/gamma-logkv.md) | 延迟归档只重排第 0 层、顶层最轻对合并、同字节余量层、精确池的开头提示词与字面量选择、针的去向诊断 |
 | [niahLogKV 学习保留打分](docs/niah-logkv.md) | 不看开头与问题的精确池打分头、合成检索数据、`train_retention.py`、惊异度准入与诊断、评测与 CPT 配置 |
@@ -52,7 +53,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 | K12 | K12 P1024 Hybrid | 已有结果，初看优于同路由 `per_token` 和 `span` | [Hybrid](#alpha-hybrid-长评) |
 | K12 | K24 P1024 Alpha `cache`、Hybrid | 两组已有结果，初看相近，`cache` 略占优 | [K24 配对](#alpha-hybrid-长评) |
 | K12 | K24 Alpha P0 扩池、P1 分组、P2 短片段 | 三组已启动，结果待回收 | [等预算对照](#k24-alpha-cache-等预算对照) |
-| **K24** | **K24 P1024 Alpha `cache`** | **新配置就绪，待运行** | [更换权重](#k24-路由下的-checkpoint-对照) |
+| K24 | K24 P1024 Alpha `cache` | 已启动，结果待回收 | [更换权重](#k24-路由下的-checkpoint-对照) |
 | K12 | K24 `seed_stop`，P1024、P2048 | 已有命令，启动情况未确认 | [两组长评](#精确池运行命令) |
 | K12、K24 | 8 卡跳过空共享顶层训练和评测 A/B | 待验证，正式权重均已可用 | [空顶层 A/B](#跳过空共享顶层与-8-卡-ab) |
 | K24 | 8 卡共享题干评分 A/B | 待验证 | [共享题干 A/B](#共享题干评分与-8-卡-ab) |
@@ -309,7 +310,7 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_hybrid.yaml
 
 #### K24 路由下的 checkpoint 对照
 
-复用已有 K12 权重的 K24 Alpha `cache` 结果，只需补跑 K24 权重。两组固定 K24、P1024、B′=364、2K recent/flush、64-token 片段上限、共享选位、32K 外层分块和六档长评任务。均关闭 Hybrid 和副本池。
+K12 权重已有结果，K24 权重的对照已启动。两组固定 K24、P1024、B′=364、2K recent/flush、64-token 片段上限、共享选位、32K 外层分块和六档长评任务。均关闭 Hybrid 和副本池。
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k24_checkpoint_k24_p1024_alpha_cache.yaml
@@ -334,6 +335,25 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_cache.ya
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_per_group.yaml
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_span32.yaml
 ```
+
+### Alpha 长评结果回收与研究计划
+
+**先回收四组已启动的结果。** 四组都与已有的 [K12 权重、K24 路由、P1024 Alpha cache](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml) 比较。沿用各作业的 `evaluate/<eval_tag>/long<长度>/`，先查缺项，再决定是否补跑。
+
+| 对照 | 要回答的问题 | 解释结果时要检查的因素 |
+|---|---|---|
+| P0 扩池 | 相同字节下，精确保留更多 token 能否抵消梯子缩窄的损失？ | 对照长距离检索和 Books PPL，检查长度增加时收益是否反转 |
+| P1 分组 | 同样的每组配额，允许各组独立选位是否有益？ | 同时改变了组内评分与位置共享，记录额外元数据及 prefill 耗时 |
+| P2 短片段 | 上限从 64 降至 32 后，较小的置换单位能否改善检索？ | 优先在救回和回退样本上检查实际切分、换出成本、跨段证据是否完整 |
+| K24 权重 | 相同推理策略下，两份 CPT 权重的差异有多大？ | 将训练时的簇数与副本池差异一并报告，独立于前三项推理实验 |
+
+1. **核对可比性。** 按任务、请求长度、实际样本数和协议取交集。记录实际 checkpoint、解码设置、`persistent_cache_bytes`、峰值显存与 prefill/decode 速度。InfiniteBench 截至 256K，RULER SQuAD 截至 128K。区分不支持、缺结果和得分为零。
+2. **先判效果。** 按[指标口径](docs/evaluation-metrics.md)分别报告各长度的任务分数。二值题有逐条输出时按 ID 和输入核对，列出答对数、救回、回退、净增和不匹配数。多答案任务保留部分得分，PPL 单列。只有汇总分时不推算逐题翻转。先看收益是否跨任务、长度和样本，再追踪少量变化样本。
+3. **用结果决定下一步。** 若某一改动在多档长度有一致收益且其他任务和开销可接受，优先在另一份权重上只复核这一项，先选 64K 和 256K。若效果持平或正负抵消，保留原 `cache`，先定位回退，暂不组合三项或重训。若要单独检验 K12 下 Hybrid 的尝试顺序，再用同权重、同 K12 路由的 Alpha `cache` 作对照。
+
+P1 分组选位通过 `eval.sh` 评测。现有 [needle trace](unused/niah_needle_trace.py) 的 A/B 和留存重放只支持共享选位，不能直接套用到 P1。若需要追踪，须按层和 KV 组记录位置并分别核对精确池与归档归属。
+
+**待验证的方向。** 若错例仍集中在压缩前漏选，可用已有候选和真实合并记录检查能否提前预测压缩损失。先检查候选与实际摘要能否按层、组和原位置对应，再比较基于候选摘要质量和均值的预计 K/V 残差与 Beta 新颖度。若没有额外区分能力就停止。线上打分只允许用当前层决策前可见的状态，保持唯一归属和 O(log N) KV 预算。此方案尚未实现。
 
 ### K12 32K 精确池诊断
 
@@ -484,9 +504,9 @@ bash eval_copy_pool_k24_long.sh 1024 span
 1. **先用配对生成评估答题效果。** 固定 checkpoint、prompt、上下文长度、KV 预算和解码设置，让新策略实际执行缓存决策。按样本 ID 或 prompt hash 对齐，报告两组答对数、答题救回、回退和净增。即使答对数相同，也核对两组答对的样本是否一致。
 2. **再追踪留存和缓存事件来解释答题变化。** 优先检查救回和回退的样本，并选答题结果一致的样本作对照。查看答案 token 在哪些层被保留、在哪次入池或淘汰时发生变化。完整答案留存层数和候选排名用于定位机制，策略效果优先根据实际生成的答案判断。需要验证某一层或某条规则时，重放相同 prompt，每次只改一个因素。
 
-### Qwen3-1.7B Alpha 精确片段池的 `predict_key` 入池诊断
+### Alpha 精确片段池的配对诊断
 
-在 K12 checkpoint、32K `niah_single_2`、每层每样本 P=1024、cue 关闭的配置下，两轮配对生成均支持继续以 `cache` 为基线。Alpha 按连续 span 竞争，遇到自然边界提前切分，单个 span 最长 64 tokens。[实验配置](exp/qwen1.7b-32k/arc_gamma_k12_b128_p1024_2k.yaml) · [Alpha 片段算法](docs/alpha-logkv.md)
+在 Qwen3-1.7B K12 checkpoint、32K `niah_single_2`、每层每样本 P=1024、cue 关闭的配置下，两轮配对生成均支持继续以 `cache` 为基线。Alpha 按连续 span 竞争，遇到自然边界提前切分，单个 span 最长 64 tokens。[实验配置](exp/qwen1.7b-32k/arc_gamma_k12_b128_p1024_2k.yaml) · [Alpha 片段算法](docs/alpha-logkv.md)
 
 | 每轮 32 条，同一轮内共用 prompt | 答对数（cache → predict_key） | 答题救回 / 回退 | prefill 结束时完整答案留存（样本×层，共 896） | 新增 / 丢失 |
 | --- | ---: | ---: | ---: | ---: |
@@ -499,7 +519,18 @@ bash eval_copy_pool_k24_long.sh 1024 span
 
 **第二批的 89 个留存损失。** 在 `cache` 保住完整答案而 `predict_key` 丢失的样本×层中，73 个仅发生首次未入池，16 个仅发生后续淘汰，混合为 0。73 个首次拒绝均有足够的可释放空间，全部卡在整段分数门槛。答案片段的中位排名为候选的前 41%，中位差额为 7.96 个 `predict_key` 分数单位，拟换出的已入池 token 数中位数为 33。固定每次更新开始时的候选、K/V、聚类和池状态，改用 `cache` 评分后，62/73 个样本×层在对应更新中保住所有被追踪的答案 token，11 个仍被拒绝。这是选定失败案例的当次入池结果。后续生成仍由端到端配对评估。
 
-**Hybrid 已完成 1.7B 配对。** Hybrid 用 `predict_key` 排尝试顺序，`cache` 选待换出片段并计算双方的置换价值。在 seed 42 的同一批 32 条 prompt 上，答对数从 `cache` 的 4 条升至 6 条，救回 2 条、回退 0 条，完整答案留存从 169 降至 127 个样本×层。8B K12 checkpoint 的 K24 路由配对长评已有结果，进度见[当前进度](#当前进度)。[长评命令](#alpha-hybrid-长评) · [英文讨论稿](docs/alpha-predict-key-discussion.md)
+**Hybrid 只改变新候选的尝试顺序。** 换出对象和双方价值仍由 `cache` 决定。下表按各自批次配对，样本编号只在本批有效。
+
+| `cache` → Hybrid | 答对数 | 救回 / 回退 | 净增 | prefill 完整答案留存（样本×层） |
+|---|---:|---:|---:|---:|
+| 1.7B K12，seed 42 | 4 → 6 / 32 | 2 / 0 | +2 | 169 → 127 / 896 |
+| 8B K12 权重、K24 路由，32K 小样本 | 52 → 47 / 64 | 5 / 10 | −5 | 321 → 282 / 2304 |
+
+1.7B 救回的 #3、#28 完整留存层数分别从 11 降到 9、17 降到 14。两题均新增第 20 层，但两例不足以判断因果。8B 小样本上 Hybrid 净回退 5 题。长评中 K12 路由的 Hybrid 与旧副本池还同时改变了选择时机、分段和信息归属，单凭该比较无法确认排序收益。
+
+**局部放宽 10% 暂停扩大。** 1.7B seed 42 的 39 个 `predict_key` 独有留存样本×层中，35 个所需 token 更少，20 个从超出 P1024 变为预算内。固定原池状态重放这 20 个和 3 个对照，救回 3 个答案片段、挤出 237 个原有 token。对选出的 15 条 prompt 从头生成，两组均答对 0 条。3 个片段在目标 flush 结束时已全部缺失，仍需区分未入池与同次更新内被挤出。仅在需要定位差异时重放这 3 条 prefill。
+
+[英文实验记录、归档文件与重放命令](docs/alpha-predict-key-discussion.md) · [8B 长评计划](#alpha-长评结果回收与研究计划)
 
 ### 重放与训练计时
 
