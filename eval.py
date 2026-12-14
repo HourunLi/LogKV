@@ -1276,6 +1276,12 @@ class LogKVLM(LM):
         ulysses_size: int = 1,
         eval_prefill_chunk: int | None = None,
         log_kv_alpha_hybrid: bool = False,
+        log_kv_semantic_lambda_attach: float | None = None,
+        log_kv_semantic_lambda_seed: float | None = None,
+        log_kv_semantic_seed_mode: str = "legacy",
+        log_kv_semantic_novelty_dispatch: bool = False,
+        log_kv_semantic_novelty_eps_abs: float = 1e-5,
+        log_kv_semantic_novelty_eps_rel: float = 1e-4,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1316,6 +1322,12 @@ class LogKVLM(LM):
         self.log_kv_semantic_legacy_route = bool(log_kv_semantic_legacy_route)
         self.log_kv_semantic_unified_route = bool(log_kv_semantic_unified_route)
         self.log_kv_semantic_seed_stop = bool(log_kv_semantic_seed_stop)
+        self.log_kv_semantic_lambda_attach = log_kv_semantic_lambda_attach
+        self.log_kv_semantic_lambda_seed = log_kv_semantic_lambda_seed
+        self.log_kv_semantic_seed_mode = log_kv_semantic_seed_mode
+        self.log_kv_semantic_novelty_dispatch = log_kv_semantic_novelty_dispatch
+        self.log_kv_semantic_novelty_eps_abs = log_kv_semantic_novelty_eps_abs
+        self.log_kv_semantic_novelty_eps_rel = log_kv_semantic_novelty_eps_rel
         self.log_kv_semantic_merge_passes = int(log_kv_semantic_merge_passes)
         self.log_kv_semantic_anchor_mode = log_kv_semantic_anchor_mode
         self.log_kv_semantic_pack_backend = log_kv_semantic_pack_backend
@@ -1521,6 +1533,12 @@ class LogKVLM(LM):
             semantic_legacy_route=self.log_kv_semantic_legacy_route,
             semantic_unified_route=self.log_kv_semantic_unified_route,
             semantic_seed_stop=self.log_kv_semantic_seed_stop,
+            semantic_lambda_attach=self.log_kv_semantic_lambda_attach,
+            semantic_lambda_seed=self.log_kv_semantic_lambda_seed,
+            semantic_seed_mode=self.log_kv_semantic_seed_mode,
+            semantic_novelty_dispatch=self.log_kv_semantic_novelty_dispatch,
+            semantic_novelty_eps_abs=self.log_kv_semantic_novelty_eps_abs,
+            semantic_novelty_eps_rel=self.log_kv_semantic_novelty_eps_rel,
             semantic_merge_passes=self.log_kv_semantic_merge_passes,
             semantic_anchor_mode=self.log_kv_semantic_anchor_mode,
             semantic_pack_backend=self.log_kv_semantic_pack_backend,
@@ -2201,6 +2219,9 @@ class LogKVLM(LM):
 
             total_max_len = prompt_tensor.size(0) + max_new_tokens
             prompt_len = prompt_tensor.size(0)
+            if os.environ.get("LOGKV_P1_DIR"):
+                from litgpt.log_kv_p1 import record_prompt
+                record_prompt(prompt_tensor)
 
             with torch.no_grad():
                 # 🧩 长上下文生成使用所选 cache（LogKV slot cache 或 dense KV）。
@@ -2256,6 +2277,9 @@ class LogKVLM(LM):
                 **peak_memory,
             })
 
+            if os.environ.get("LOGKV_P1_DIR"):
+                from litgpt.log_kv_p1 import emit
+                emit("timing", dict(prefill_s=prefill_time_s, prompt_len=int(prompt_len)))
             decoded = self.tokenizer.decode(generated_tokens)
             results.append(_before_stop(decoded, gen_args.get("until")))
 
@@ -2485,6 +2509,12 @@ def main(
     # Base architecture for legacy checkpoints without model_config.yaml; never inferred from experiment tags.
     arch_name: str | None = None,
     log_kv_alpha_hybrid: bool = False,
+    log_kv_semantic_lambda_attach: float | None = None,
+    log_kv_semantic_lambda_seed: float | None = None,
+    log_kv_semantic_seed_mode: str = "legacy",
+    log_kv_semantic_novelty_dispatch: bool = False,
+    log_kv_semantic_novelty_eps_abs: float = 1e-5,
+    log_kv_semantic_novelty_eps_rel: float = 1e-4,
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2612,6 +2642,12 @@ def main(
     log_kv_semantic_seed_stop = bool(
         _o("log_kv_semantic_seed_stop", log_kv_semantic_seed_stop)
     )
+    log_kv_semantic_lambda_attach = _o("log_kv_semantic_lambda_attach", log_kv_semantic_lambda_attach)
+    log_kv_semantic_lambda_seed = _o("log_kv_semantic_lambda_seed", log_kv_semantic_lambda_seed)
+    log_kv_semantic_seed_mode = _o("log_kv_semantic_seed_mode", log_kv_semantic_seed_mode)
+    log_kv_semantic_novelty_dispatch = _o("log_kv_semantic_novelty_dispatch", log_kv_semantic_novelty_dispatch)
+    log_kv_semantic_novelty_eps_abs = _o("log_kv_semantic_novelty_eps_abs", log_kv_semantic_novelty_eps_abs)
+    log_kv_semantic_novelty_eps_rel = _o("log_kv_semantic_novelty_eps_rel", log_kv_semantic_novelty_eps_rel)
     log_kv_semantic_merge_passes = int(_o("log_kv_semantic_merge_passes", log_kv_semantic_merge_passes))
     tokenizer_dir = _o("tokenizer_dir", tokenizer_dir)
     limit = _o("limit", limit)
@@ -2760,6 +2796,12 @@ def main(
             log_kv_semantic_legacy_route=log_kv_semantic_legacy_route,
             log_kv_semantic_unified_route=log_kv_semantic_unified_route,
             log_kv_semantic_seed_stop=log_kv_semantic_seed_stop,
+            log_kv_semantic_lambda_attach=log_kv_semantic_lambda_attach,
+            log_kv_semantic_lambda_seed=log_kv_semantic_lambda_seed,
+            log_kv_semantic_seed_mode=log_kv_semantic_seed_mode,
+            log_kv_semantic_novelty_dispatch=log_kv_semantic_novelty_dispatch,
+            log_kv_semantic_novelty_eps_abs=log_kv_semantic_novelty_eps_abs,
+            log_kv_semantic_novelty_eps_rel=log_kv_semantic_novelty_eps_rel,
             log_kv_semantic_merge_passes=log_kv_semantic_merge_passes,
             log_kv_semantic_anchor_mode=log_kv_semantic_anchor_mode,
             log_kv_semantic_pack_backend=log_kv_semantic_pack_backend,
@@ -2953,6 +2995,12 @@ def main(
                     "log_kv_semantic_legacy_route": log_kv_semantic_legacy_route,
                     "log_kv_semantic_unified_route": log_kv_semantic_unified_route,
                     "log_kv_semantic_seed_stop": log_kv_semantic_seed_stop,
+                    "log_kv_semantic_lambda_attach": log_kv_semantic_lambda_attach,
+                    "log_kv_semantic_lambda_seed": log_kv_semantic_lambda_seed,
+                    "log_kv_semantic_seed_mode": log_kv_semantic_seed_mode,
+                    "log_kv_semantic_novelty_dispatch": log_kv_semantic_novelty_dispatch,
+                    "log_kv_semantic_novelty_eps_abs": log_kv_semantic_novelty_eps_abs,
+                    "log_kv_semantic_novelty_eps_rel": log_kv_semantic_novelty_eps_rel,
                     "log_kv_semantic_merge_passes": log_kv_semantic_merge_passes,
                     "log_kv_semantic_anchor_mode": log_kv_semantic_anchor_mode,
                     "log_kv_semantic_pack_backend": log_kv_semantic_pack_backend,
