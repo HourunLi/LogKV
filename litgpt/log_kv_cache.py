@@ -912,6 +912,7 @@ class LogStructuredKVCache(nn.Module):
             raise ValueError("invalid novelty margin")
         self._p1_layer = layer_idx
         self._p1_stats = bool(os.environ.get("LOGKV_P1_DIR")) and os.environ.get("LOGKV_P1_TIMING_ONLY") != "1"
+        self._p1_compare = self._p1_stats and str(layer_idx) in os.getenv("LOGKV_P1_COMPARE_LAYERS", "").split(",")
 
         self.semantic_merge_passes = int(semantic_merge_passes)
         if self.semantic_merge_passes < 1:
@@ -3130,6 +3131,7 @@ class LogStructuredKVCache(nn.Module):
         k_raw: torch.Tensor,
         positions: torch.Tensor,
         group_start: int = 0,
+        *, trace=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         self._semantic_sync_device_scalars()
         def lanes(tensor):
@@ -3160,6 +3162,8 @@ class LogStructuredKVCache(nn.Module):
         if cap != math.inf:
             n_winner = lanes(self.n_total).gather(-1, winner).float()
             direct = direct & ((n_winner + 1.0) <= cap)
+        if trace is not None:
+            trace.update(cost=cost, winner=winner, s_winner=s_winner, direct=direct)
         return winner, s_winner, direct
 
     def _semantic_join_or_segment(
@@ -5415,9 +5419,9 @@ class LogStructuredKVCache(nn.Module):
             marker = (self.semantic_novelty_dispatch and fused is not None and n_seed > 0
                       and bool(alive.any(-1).all()))
             path = "torch"
-            def plan():
+            def plan(seeds=n_seed, trace=None):
                 return self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
-                                                        n_free_t, n_seed, group_start, device_result=True)
+                                                        n_free_t, seeds, group_start, device_result=True, trace=trace)
             assign = None
             if not marker and (n_seed or fused is None):
                 assign = plan()
@@ -5429,11 +5433,12 @@ class LogStructuredKVCache(nn.Module):
                     return tensor if indices is None else tensor.index_select(0, indices)
                 options = dict(seed_lam=self.semantic_lambda_seed, eps_abs=self.semantic_novelty_eps_abs,
                                eps_rel=self.semantic_novelty_eps_rel) if marker else {}
-                fast = fused.attach_assign(
+                fast_args = (
                     active(k_raw.detach()), active(positions), active(order_t), active(counts_t),
                     active(lanes(self.centroid)), active(lanes(self.alive)), active(lanes(self.p_hi_c)),
-                    active(lanes(self.s_h)), self.seg_eta, self.seg_g0, self.cluster_lambda_rel, **options,
+                    active(lanes(self.s_h)), self.seg_eta, self.seg_g0, self.cluster_lambda_rel,
                 )
+                fast = fused.attach_assign(*fast_args, **options)
                 path = "novelty_fused" if marker else "fused"
                 if indices is None:
                     assign = fast
@@ -5452,7 +5457,15 @@ class LogStructuredKVCache(nn.Module):
                 host_assign = assign.cpu().numpy()
         if self._p1_stats and not self._replaying_updates:
             from litgpt.log_kv_p1 import dispatch
-            dispatch(self, path, alive, host_assign, counts, host_pos, perf_counter() - start_time, dev)
+            elapsed = perf_counter() - start_time
+            comparison = None
+            if self._p1_compare and path == "novelty_fused":
+                from litgpt.log_kv_p1 import compare_attach
+                def replay(details):
+                    return fused.attach_assign(*fast_args, **options, details=details)
+                comparison = compare_attach(plan, replay, host_assign, order, counts, host_pos, alive,
+                                            lanes(self.s_h), self.cluster_lambda_rel, self.semantic_lambda_seed)
+            dispatch(self, path, alive, host_assign, counts, host_pos, elapsed, dev, comparison=comparison)
         return host_assign, order, counts
 
     def _history_coverage(self, k_raw, group_start=0):
@@ -5464,13 +5477,13 @@ class LogStructuredKVCache(nn.Module):
         return d.masked_fill_(~live.unsqueeze(-2), float("inf")).amin(-1).square()
 
     def _semantic_attach_plan_torch(self, k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed,
-                                    group_start=0, *, device_result=False):
+                                    group_start=0, *, device_result=False, trace=None):
         """Reference/seeding form of the attach decisions (int8 [B, G, T], position order)."""
         n_batch, n_groups, tokens, dim = k_raw.shape
         def lanes(tensor):
             return self._attach_lanes(tensor, k_raw, group_start)
         dev = k_raw.device
-        winner, s_winner, direct = self._semantic_existing_assignments(k_raw, positions, group_start)
+        winner, s_winner, direct = self._semantic_existing_assignments(k_raw, positions, group_start, trace=trace)
         perm = order_t[:, None, :].expand(-1, n_groups, -1)
         valid = (torch.arange(tokens, device=dev)[None, :] < counts_t[:, None])[:, None, :]
         direct = direct.gather(2, perm) & valid
@@ -5487,6 +5500,8 @@ class LogStructuredKVCache(nn.Module):
             novelty = s_winner.gather(2, perm)
             if self._historical:
                 prior = self._history_coverage(k_raw, group_start).gather(2, perm)
+                if trace is not None:
+                    trace["prior"] = prior
                 # Preserve the legacy max-norm tie-break on empty lanes.
                 novelty = torch.where(lanes(self.alive).any(-1, keepdim=True), prior, novelty)
             nxt = novelty.masked_fill(~orphan, -float("inf")).argmax(-1)
@@ -5525,7 +5540,10 @@ class LogStructuredKVCache(nn.Module):
         distances = torch.cdist(x.flatten(0, 1), mu[:, :, :self.K_max].flatten(0, 1),
                                 compute_mode="donot_use_mm_for_euclid_dist").view(n_batch, n_groups, tokens, -1)
         distances.masked_fill_(~candidates[:, :, None, :self.K_max], float("inf"))
-        assign = torch.where(orphan, distances.argmin(-1), assign)
+        nearest = distances.argmin(-1)
+        if trace is not None:
+            trace.update(distances=distances, nearest=nearest)
+        assign = torch.where(orphan, nearest, assign)
         if n_seed:
             # A seed opens its own cluster; unused picks land in a spare column.
             assign = torch.cat((assign, assign.new_zeros(n_batch, n_groups, 1)), 2)

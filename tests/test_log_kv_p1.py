@@ -85,6 +85,63 @@ def test_mixed_lanes(device, tmp_path, monkeypatch):
         assert row["path"] == ("torch" if not fused else "fallback" if planned else "novelty_fused")
 
 
+def test_compare_attach_uses_sorted_token_offsets_and_keeps_actual():
+    from litgpt.log_kv_p1 import compare_attach
+
+    actual = torch.tensor([[[1, 1, 1, 1, 0, -1]]], dtype=torch.int8)
+    def plan(seeds=None, trace=None):
+        if trace is not None:
+            trace.update(winner=torch.zeros(1, 1, 6, dtype=torch.long),
+                         direct=torch.tensor([[[False, True, True, False, True, False]]]),
+                         nearest=torch.zeros(1, 1, 6, dtype=torch.long),
+                         s_winner=torch.ones(1, 1, 6), prior=torch.ones(1, 1, 6),
+                         cost=torch.tensor([.9, 1., float("inf")]).expand(1, 1, 6, 3),
+                         distances=torch.tensor([.5, 1., float("inf")]).expand(1, 1, 6, 3))
+        return torch.tensor([[[0, 0, 0, 2 if seeds != 0 else 0, 0, -1]]], dtype=torch.int8)
+
+    def replay(details):
+        details[:] = torch.tensor([1, 1, 1, .8, .91, .93, .7, .8])
+        details[0, 0, 1:3, 1] = 0
+        return actual
+
+    positions = torch.tensor([[40, 50, 20, 30, 10, 999]])
+    args = (actual.numpy(), positions.argsort().numpy(), torch.tensor([5]).numpy(), positions.numpy(),
+            torch.tensor([[[True, True, False]]]).numpy(), torch.ones(1, 1), 1., 3.5)
+    result = compare_attach(plan, replay, *args)
+    assert result["reasons"] == dict(winner=1, admission=1, nearest=1, torch_opened=1)
+    assert result["no_fps_mismatches"] == 1
+    assert [r["pos"] for r in result["details"]] == [10, 20, 30, 40]
+    assert actual.tolist() == [[[1, 1, 1, 1, 0, -1]]]
+    json.dumps(result, allow_nan=False)
+    unstable = compare_attach(plan, lambda details: actual + 1, *args)
+    assert not unstable["replay_exact"] and not unstable["details"]
+
+
+def test_triton_attach_trace_preserves_output():
+    if os.getenv("TRITON_INTERPRET") == "1":
+        device = "cpu"
+    elif torch.cuda.is_available():
+        device = "cuda"
+    else:
+        pytest.skip("requires CUDA or the Triton interpreter")
+    from litgpt.log_kv_route_triton import attach_assign
+
+    x = torch.zeros((1, 1, 4, 8), device=device)
+    x[0, 0, :, 0] = torch.tensor([1.5, 0., 4., 999.], device=device)
+    mu = torch.zeros((1, 1, 3, 8), device=device)
+    mu[0, 0, 1, 0] = 4
+    pos = torch.tensor([[8, 7, 9, 0]], device=device)
+    args = (x, pos, torch.tensor([[1, 0, 2, 3]], device=device), torch.tensor([3], device=device),
+            mu, torch.tensor([[[True, True, False]]], device=device),
+            torch.zeros(1, 1, 3, dtype=torch.long, device=device), torch.ones(1, 1, device=device), 0., 2048., 1.)
+    trace = torch.full((1, 1, 4, 8), -9., device=device)
+    actual = attach_assign(*args, seed_lam=4.)
+    observed = attach_assign(*args, seed_lam=4., details=trace)
+    assert actual.tolist() == observed.tolist() == [[[0, 0, 1, -1]]]
+    assert trace[0, 0, 1].tolist() == [0., 0., 0., 2.25, 2.25, 6.25, 2.25, 6.25]
+    assert (trace[0, 0, 3] == -9).all()
+
+
 def test_replay_does_not_replan():
     src, dst = [cache(semantic_novelty_dispatch=True) for _ in range(2)]
     src.begin_op_log()

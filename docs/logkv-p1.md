@@ -33,6 +33,23 @@ python logkv_p1.py resume "$ROOT" --with-timing
 - 单步等价性判定通过、记录完整且分歧仅为 `nearest_tie` 时可以继续。此类分歧或独立镜像分歧会写入最终 `report.json` 并标为 `REVIEW`（退出码 2）。其他单步分歧或底层判定失败会中止。新诊断中两个候选簇均已活跃的直连分歧还会记录位置代价和 FP64 参考总代价，旧记录不会回填。
 - 续跑 D 要求同一矩阵包含 C 并启用 PROD 阶梯审计。启动计时前，C/D 的每次分配哈希与 PROD 阶梯汇总必须严格一致。差异会中止实验。全部完成后，独立计时位于原目录 `report.json` 的 `prefill_s_without_probes`。
 
+## 定位 C/D 分配差异
+
+在含有完整 C、D 诊断结果的原目录上运行。命令会从分配哈希推断需要对照的层。
+
+```bash
+ROOT=out/logkv_p1/matrix_jpw1m7mp
+python logkv_p1.py diagnose "$ROOT" --plan
+python logkv_p1.py diagnose "$ROOT"
+```
+
+`--plan` 只读列出原始差异的 (layer, seq, flush) 和选中的层。实际诊断复用原标定表和配置，另起一次 D 短评，不运行计时。结果写入与原目录同级的 `diagnose_*/comparison.json`。该目录不会替换原 D 或改变 `resume` 的严格检查。若 C/D 完全相同则不启动评测。
+
+- 在选中层的每次 `novelty_fused` 提交前，使用相同输入和冻结缓存分别执行完整 Torch planner 与禁用 FPS 的 Torch planner。只有原始 D 的输出会提交。诊断耗时不可用于速度评估。
+- `changed_vs_D` 列出本轮未复现原 D 哈希的批次。`torch_matches_C` 检查同状态下完整 Torch 的哈希是否与原 C 相同。前序归档已经分歧时，后续的缓存状态也可能不同。
+- `mismatches` 统计同状态下 D 与完整 Torch 的有效 token-group 分配差异。`no_fps_mismatches` 统计跳过 FPS 与完整 Torch 的差异。两项只统计实际对照的批次。后者为零只支持在这些批次上跳过 FPS。
+- 有差异时额外运行一次带记录的 Triton kernel。仅当 `replay_exact=true` 时解读其内部决策。每批最多展示 8 条明细，计数覆盖所有差异。`winner`、`admission`、`nearest`、`torch_opened` 分别标记直连候选不同、直连状态不同、未直连最近中心不同、Torch 分给了新簇。间距和阈值余量用于排查数值边界，不能单独证明舍入误差。
+
 ## 结果与限制
 
 - winner.json 保存尺度、跨 flush 的 IQR、可用时的批内 IQR 和仅限冷启动的播种回放。用 python logkv_p1.py calibrate 可读取旧 OFF 目录 out/routing_smoke/k24_qcylfjhe，生成 out/logkv_p1/winner.json。旧数据缺少 token 哈希，只支持探索。多次归档需要重新跑模型。

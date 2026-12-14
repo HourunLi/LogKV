@@ -5,6 +5,7 @@ python logkv_p1.py run --plan
 python logkv_p1.py run --fresh --with-timing  # hashed calibration, A/B/C/D, PROD and separate timing
 python logkv_p1.py run --table PATH --timing-only   # separate prefill pass without probes
 python logkv_p1.py resume RUN_DIR --with-timing [--plan]
+python logkv_p1.py diagnose RUN_DIR [--plan]  # separate D, same-state comparison only
 python logkv_p1.py report RUN_DIR
 """
 
@@ -322,7 +323,7 @@ def report(root):
     return save_report(root, collect(root, read(root / "run.json")))
 
 
-def launch(folder, arm, cfg, table, *, plan=False):
+def launch(folder, arm, cfg, table, *, plan=False, compare_layers=()):
     folder.mkdir()
     timing = cfg["timing_only"]
     stop = arm in "CD"
@@ -340,6 +341,7 @@ def launch(folder, arm, cfg, table, *, plan=False):
         )
     env = dict(
         LOGKV_P1_DIR=str(folder),
+        LOGKV_P1_COMPARE_LAYERS=",".join(map(str, compare_layers)),
         LOGKV_P1_SHADOW_LAYERS=",".join(map(str, LAYERS)) if cfg["shadow"] else "",
         LOGKV_SMOKE_ATTACH_PROOF="",
         LOGKV_P1_TIMING_ONLY="1" if timing else "0",
@@ -397,8 +399,7 @@ def restore_checkpoint(root):
         print("No resolved checkpoint in logs. Verify EVAL_CHECKPOINT_DIR matches the original run.")
 
 
-def resume(args):
-    root = args.root.resolve()
+def saved_config(root):
     cfg = read(root / "run.json")
     data = read(root / "winner.json")
     validate(data["s_h"])
@@ -414,7 +415,71 @@ def resume(args):
     if calibration.exists():
         require(fingerprints(calibration) == cfg["calibration_hashes"], "calibration prompt mismatch")
     restore_checkpoint(root)
-    return execute(root, cfg, args.with_timing, plan=args.plan)
+    return cfg
+
+
+def dispatch_index(folder, arm, cfg):
+    _, hashes = arm_report(folder, arm, cfg)
+    # arm_report iterates layers in ascending order, retaining file order within a layer.
+    events = sorted(records(folder, "dispatch"), key=lambda r: r["layer"])
+    return {key[:3]: event for key, event in zip(hashes, events, strict=True)}
+
+
+def diagnose(root, cfg, plan):
+    require({"C", "D"} <= set(cfg["arms"]), "diagnose requires a completed C and D")
+    prompts = fingerprints(root / "C")
+    require(prompts == fingerprints(root / "D") and not set(prompts).intersection(cfg["calibration_hashes"]),
+            "expected identical C/D prompts separate from calibration")
+    c, d = (dispatch_index(root / arm, arm, cfg) for arm in "CD")
+    require(c.keys() == d.keys(), "C/D layer/sequence/flush mismatch")
+    targets = []
+    for key in c:
+        require((c[key]["start"], c[key]["valid"]) == (d[key]["start"], d[key]["valid"]),
+                f"C/D input range mismatch at {key}")
+        if c[key]["assignment_sha256"] != d[key]["assignment_sha256"]:
+            targets.append(key)
+    if not targets:
+        print("No C/D assignment mismatch. Nothing to diagnose.")
+        return
+    layers = sorted({key[0] for key in targets if d[key]["path"] == "novelty_fused"})
+    require(layers, "no mismatch on the novelty_fused path")
+    print("Original C/D mismatches (layer, seq, flush)", targets)
+    print("One diagnostic D run, checking novelty_fused layers", layers)
+    if plan:
+        return
+
+    dest = Path(tempfile.mkdtemp(prefix="diagnose_", dir=str(root.parent)))
+    print("Diagnostic directory", dest, flush=True)
+    launch(dest / "D", "D", cfg, root / "winner.json", compare_layers=layers)
+    require(fingerprints(dest / "D") == prompts, "diagnostic prompt mismatch")
+    new = dispatch_index(dest / "D", "D", cfg)
+    require(new.keys() == d.keys(), "diagnostic coverage mismatch")
+    changed, rows = [], []
+    for key, event in new.items():
+        for field in ("start", "valid"):
+            require(event[field] == d[key][field], f"diagnostic {field} mismatch at {key}")
+        if event["assignment_sha256"] != d[key]["assignment_sha256"]:
+            changed.append(key)
+        comparison = event.get("comparison")
+        if key[0] in layers and event["path"] == "novelty_fused":
+            require(comparison is not None, f"missing same-state comparison at {key}")
+        if key in targets or comparison is not None:
+            row = dict(layer=key[0], seq=key[1], flush=key[2], path=event["path"],
+                       original_mismatch=key in targets, reproduces_D=key not in changed)
+            if comparison is not None:
+                row.update(comparison, torch_matches_C=comparison["torch_sha256"] == c[key]["assignment_sha256"])
+            rows.append(row)
+    compared = [row for row in rows if "mismatches" in row]
+    out = dict(source=str(root), layers=layers, original_mismatches=targets, changed_vs_D=changed,
+               compared_batches=len(compared), mismatches=sum(r["mismatches"] for r in compared),
+               no_fps_mismatches=sum(r["no_fps_mismatches"] for r in compared), batches=rows)
+    write(dest / "comparison.json", out)
+    print(json.dumps({k: v for k, v in out.items() if k != "batches"}, indent=2))
+    for row in rows:
+        if row["original_mismatch"] or row.get("mismatches") or row.get("no_fps_mismatches"):
+            print(json.dumps(dict(row, details=row.get("details", [])[:1])))
+    print("Diagnostic only. Full comparison:", dest / "comparison.json")
+    require(compared, "no novelty_fused comparisons in diagnostic run")
 
 
 def run(args):
@@ -422,8 +487,12 @@ def run(args):
         if any(key.startswith("LOGKV_" + p + "_") for p in smoke.PROBES):
             os.environ.pop(key)
     require(args.plan or os.getenv("TRITON_INTERPRET") != "1", "GPU run requires real Triton")
-    if args.mode == "resume":
-        return resume(args)
+    if args.mode in ("resume", "diagnose"):
+        root = args.root.resolve()
+        cfg = saved_config(root)
+        if args.mode == "diagnose":
+            return diagnose(root, cfg, args.plan)
+        return execute(root, cfg, args.with_timing, plan=args.plan)
     require(0 < args.attach <= args.seed < math.inf, "need 0 < attach <= seed")
     require(len(set(args.arms)) == len(args.arms), "repeated arm")
     OUT.mkdir(parents=True, exist_ok=True)
@@ -482,6 +551,9 @@ def main():
     resume_parser.add_argument("root", type=Path)
     resume_parser.add_argument("--with-timing", action="store_true", help="also fill missing timing arms")
     resume_parser.add_argument("--plan", action="store_true", help="check existing data and list work without writing")
+    diag = sub.add_parser("diagnose", help="compare D against Torch before commit in a separate directory")
+    diag.add_argument("root", type=Path)
+    diag.add_argument("--plan", action="store_true", help="locate affected layers without GPU or writes")
     sub.add_parser("report").add_argument("root", type=Path)
     args = p.parse_args()
     if args.mode == "calibrate":

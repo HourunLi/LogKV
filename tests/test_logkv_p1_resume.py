@@ -120,6 +120,50 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(self.cli(), 2)
         self.assertEqual(self.calls, ["D", "timing/B", "timing/C", "timing/D"])
 
+    def test_diagnose_only_affected_layers_in_separate_directory(self):
+        targets = {(5, 0, 2), (10, 0, 1), (10, 0, 2)}
+
+        def output(folder, compare):
+            self.outputs(folder)
+            p1.write(folder / "summary.json", diagnostic(folder))
+            rows = p1.records(folder, "dispatch")
+            for i, row in enumerate(rows):
+                key = row["layer"], i // 3 % 2, i % 3
+                if key in targets:
+                    row["assignment_sha256"] = "d" * 64
+                if compare and row["layer"] in (5, 10):
+                    row["comparison"] = dict(torch_sha256="a" * 64, mismatches=int(key in targets),
+                                             no_fps_mismatches=0)
+            lines(folder, "dispatch", rows)
+
+        def launch(folder, arm, cfg, table, *, compare_layers):
+            self.assertEqual(arm, "D")
+            self.assertEqual(compare_layers, [5, 10])
+            self.assertEqual(table, self.root / "winner.json")
+            self.assertNotEqual(folder.parent, self.root)
+            self.calls.append(arm)
+            output(folder, True)
+
+        output(self.root / "D", False)
+        old = (self.root / "D/dispatch.jsonl").read_bytes()
+        cmd = ["logkv_p1.py", "diagnose", str(self.root)]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(p1, "launch", launch), redirect_stdout(io.StringIO()):
+            with patch.object(sys, "argv", [*cmd, "--plan"]):
+                p1.main()
+                self.assertFalse(self.calls)
+            with patch.object(sys, "argv", cmd), patch.object(p1.tempfile, "mkdtemp", return_value=tmp):
+                p1.main()
+            report = p1.read(Path(tmp) / "comparison.json")
+        self.assertEqual(self.calls, ["D"])
+        self.assertEqual(report["changed_vs_D"], [])
+        self.assertEqual(report["compared_batches"], 12)
+        self.assertEqual(report["mismatches"], 3)
+        self.assertEqual(report["no_fps_mismatches"], 0)
+        self.assertTrue(all(r["torch_matches_C"] for r in report["batches"]))
+        self.assertEqual((self.root / "D/dispatch.jsonl").read_bytes(), old)
+        with self.assertRaisesRegex(ValueError, "C/D assignment mismatch"):
+            self.cli()
+
     def test_pin_legacy_checkpoint_and_reject_conflicts(self):
         (self.root / "A/eval.log").write_text("Checkpoint weights: /models/step_42/lit_model.pth\n")
         with patch.dict(os.environ, EVAL_CHECKPOINT_DIR="/models"):
