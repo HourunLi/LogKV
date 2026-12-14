@@ -1,0 +1,261 @@
+"""The mixed-lane test also runs under TRITON_INTERPRET=1 LOGKV_TRITON_CPU=1."""
+
+import json
+import os
+from unittest.mock import patch
+
+import pytest
+import torch
+
+from litgpt.log_kv_cache import LogStructuredKVCache
+
+
+def cache(device="cpu", **kwargs):
+    return LogStructuredKVCache(
+        (1, 2, 128, 8),
+        (1, 2, 128, 8),
+        B=3,
+        recent_size=4,
+        device=device,
+        dtype=torch.float32,
+        semantic_clusters=True,
+        cluster_k_max=3,
+        allocate_second_order=False,
+        semantic_flush_granularity=4,
+        semantic_replay_updates=False,
+        cos_cache=torch.ones(256, 8, device=device),
+        sin_cache=torch.zeros(256, 8, device=device),
+        rope_n_elem=8,
+        **dict({"semantic_seed_mode": "historical_aware", "semantic_lambda_seed": 4.0}, **kwargs),
+    )
+
+
+def test_invalid():
+    for params in (
+        dict(semantic_lambda_seed=0.9),
+        dict(semantic_lambda_seed=float("inf")),
+        dict(semantic_novelty_eps_abs=-1),
+        dict(semantic_seed_mode="legacy", semantic_novelty_dispatch=True),
+    ):
+        with pytest.raises(ValueError):
+            cache(**params)
+
+
+def keys(device, x):
+    t = torch.zeros(1, 2, 4, 8, device=device)
+    t[0, 0, :, 0] = torch.tensor([x, 0, 1.5, 999.0])
+    t[0, 1, :, 0] = torch.tensor([100, 0, 8, 999.0])
+    return t
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+    ],
+)
+def test_mixed_lanes(device, tmp_path, monkeypatch):
+    monkeypatch.setenv("LOGKV_P1_DIR", str(tmp_path))
+    prod = cache(device, semantic_novelty_dispatch=True)
+    ref = cache(device)
+    pos = torch.tensor([[8, 7, 9, 0]], device=device)
+    host = pos.tolist()
+
+    def decide(c, x):
+        return c._semantic_attach_decide(keys(device, x), pos, host, [3])[0]
+
+    # Empty lanes, then a partially occupied lane alongside a saturated one.
+    assert (decide(prod, 0) == decide(ref, 0)).all()
+    for c in [prod, ref]:
+        for g, centers in enumerate([[0], [0, 4, 8]]):
+            for j, center in enumerate(centers):
+                x = torch.zeros(8, device=device)
+                x[0] = center
+                c._semantic_new_cluster(0, g, j, j, x, x, pos.new_tensor(j), record=False)
+    fused = device == "cuda" or os.getenv("LOGKV_TRITON_CPU") == "1"
+    for x, planned, cluster in [(1.5, False, 0), (1.99999, True, 0), (2.0, True, 0), (2.001, True, 1)]:
+        expected = decide(ref, x)
+        with patch.object(prod, "_semantic_attach_plan_torch", wraps=prod._semantic_attach_plan_torch) as fps:
+            actual = decide(prod, x)
+        assert actual.tolist() == expected.tolist() == [[[0, cluster, cluster, -1], [0, 2, 2, -1]]]
+        assert fps.call_count == int(planned or not fused)
+        row = json.loads((tmp_path / "dispatch.jsonl").read_text().splitlines()[-1])
+        assert row["mixed"] and row["opened"] == cluster
+        assert row["path"] == ("torch" if not fused else "fallback" if planned else "novelty_fused")
+
+
+def test_replay_does_not_replan():
+    src, dst = [cache(semantic_novelty_dispatch=True) for _ in range(2)]
+    src.begin_op_log()
+    batches = []
+    for i, x in enumerate([0.0, 1.5, 3.0]):
+        k = torch.zeros(1, 2, 4, 8)
+        k[..., 0] = x
+        p = torch.arange(i * 4, i * 4 + 4).view(1, -1)
+        batches.append((k, p))
+        src.route_and_flush_batch(k, k, p, positions_host=p.tolist(), record_op_log=True)
+        assert sum(src._semantic_alive[0][0]) == (2 if i == 2 else 1)
+    log, lengths = src.take_op_log()
+    for k, p in batches:
+        with patch.object(dst, "_semantic_attach_decide", side_effect=AssertionError("replanned")):
+            dst.route_and_flush_batch(
+                k,
+                k,
+                p,
+                positions_host=p.tolist(),
+                replay_op_log=log,
+                replay_op_log_len=lengths,
+                replay_op_log_host=src._last_op_log_host,
+            )
+    for n, val in src.named_buffers():
+        torch.testing.assert_close(val, dict(dst.named_buffers())[n], atol=0, rtol=0)
+
+
+def test_calibration_grid_and_strict_replay():
+    from logkv_p1 import estimate, validate
+
+    rows = {}
+    for s in range(2):
+        for f in range(3):
+            rows[0, 0, s, f] = dict(
+                active_before=0 if not f else 24,
+                cold_start=not f,
+                n_tokens=128,
+                K_max=24,
+                seed_cover=[10.0] * 23,
+                seeds_opened=24,
+                s_winner_p50=1.0 + f if f else 999.0,
+                s_winner_p25=1.0,
+                s_winner_p75=9.0,
+            )
+    result = estimate(rows, [3, 3], 1, 1)
+    assert result["s_h"] == [[2.5]]
+    assert result["spread"][0]["across_iqr"] == 1.0
+    assert result["spread"][0]["median_within_iqr"] == 8.0
+    assert result["first_flush_only"]["4.0"]["mean_opened"] == 1
+    assert result["first_flush_only"]["3.5"]["mean_opened"] == 24
+    del rows[0, 0, 1, 2]
+    with pytest.raises(ValueError):
+        estimate(rows, [3, 3], 1, 1)
+    for bad in [[], [[0.0]], [[float("nan")]], [[float("inf")]]]:
+        with pytest.raises(ValueError):
+            validate(bad, 1, 1)
+
+
+def test_prod_shadow_real_commits(monkeypatch, tmp_path):
+    from test_log_kv_copy_pool import make_model
+    from litgpt.log_kv_r2_ladder import synthetic_fixture_spec
+    from logkv_p1 import records, ladder
+
+    monkeypatch.setenv("LOGKV_P1_SHADOW_LAYERS", "0")
+    monkeypatch.setenv("LOGKV_P1_DIR", str(tmp_path))
+    spec = synthetic_fixture_spec()
+    ck, mk = spec["cache_kwargs"], spec["model_kwargs"]
+    model = make_model(
+        "cpu", ck["copy_pool_tokens"], block_size=mk["block_size"], B=ck["B"], B_prime=ck["B_prime"]
+    )
+    c = model.transformer.h[0].attn.kv_cache
+    grid = {}
+    for i in range(40):
+        p = torch.arange(i * 24, i * 24 + 24)[None]
+        k = torch.zeros(1, 2, 24, 128)
+        k[:, :, ::2, 0] = 4.0
+        c.route_and_flush_batch(k, k, p, positions_host=p.tolist())
+        for g in range(2):
+            grid[0, g, 0, i] = (i + 1) * 24
+    rows = records(tmp_path, "shadow")
+    assert len(rows) == 80 and any(r["shared"] for r in rows)
+    report = ladder(tmp_path, grid)
+    assert report["exact_flush_lanes"] == 80
+    assert report["pooled_final"]["L0"]["mass"] == 1920
+    for key in ("k", "v"):
+        for row in rows:
+            assert row[key + "_ideal"] + row[key + "_surplus"] == pytest.approx(row[key + "_realized"])
+    with pytest.raises(ValueError):
+        ladder(tmp_path, {})
+
+
+def test_report_rejects_prompt_drift_and_assignment_mismatch(monkeypatch, tmp_path):
+    import logkv_p1 as runner
+
+    runner.write(
+        tmp_path / "run.json",
+        dict(arms=["C", "D"], calibration_hashes=["a" * 64], timing_only=False, shadow=True),
+    )
+
+    def prompt(arm, char):
+        runner.write(tmp_path / arm / "prompts.jsonl", [])
+        (tmp_path / arm / "prompts.jsonl").write_text(
+            (json.dumps(dict(tokens=10, sha256=char * 64)) + "\n") * 2
+        )
+
+    prompt("C", "b")
+    prompt("D", "c")
+    simulated = dict(observed_mixed=1, observed_zero_open=1)
+    monkeypatch.setattr(runner, "arm_report", lambda folder, arm, cfg: (simulated, [arm]))
+    with pytest.raises(ValueError, match="prompt identity"):
+        runner.report(tmp_path)
+    prompt("D", "b")
+    with pytest.raises(ValueError, match="assignment mismatch"):
+        runner.report(tmp_path)
+    monkeypatch.setattr(runner, "arm_report", lambda folder, arm, cfg: (simulated, ["matched"]))
+    assert runner.report(tmp_path) == 0
+    simulated["observed_mixed"] = 0
+    assert runner.report(tmp_path) == 2
+    prompt("C", "a")
+    with pytest.raises(ValueError, match="reused"):
+        runner.report(tmp_path)
+
+
+def test_d_report_requires_real_partial_capacity_dispatch(tmp_path, monkeypatch):
+    import logkv_p1 as runner
+
+    runner.write(tmp_path / "summary.json", dict(status="PASS", mirror_disagreements=0, flushes=[2, 2]))
+    cfg = dict(shadow=False, timing_only=False, attach=1.0, seed=3.0, scales=[[2.0] * 8 for _ in range(36)])
+    events, base, dual = [], {}, {}
+    for l in range(36):
+        for seq in range(2):
+            for f in range(2):
+                events.append(
+                    dict(
+                        layer=l,
+                        start=f * 2048,
+                        valid=16384,
+                        device="cuda:0",
+                        interpreter=False,
+                        assignment_sha256="1" * 64,
+                        active_after=[[12] * 4 + [24] * 4],
+                        lanes=8,
+                        path="novelty_fused" if f else "torch",
+                        free=4 if f else 8,
+                        zero_with_free=4 if f else 0,
+                        mixed=bool(f),
+                        opened=0 if f else 144,
+                        decision_ms=0.5,
+                    )
+                )
+                for g in range(8):
+                    k = (l, g, seq, f)
+                    n = events[-1]["active_after"][0][g]
+                    base[k] = dict(
+                        historical=True,
+                        active_after=n,
+                        min_pos=f * 2048,
+                        max_pos=(f + 1) * 2048 - 1,
+                        n_tokens=2048,
+                        r2=2.0,
+                        seed_r2=6.0,
+                        admission_rate=0.25,
+                    )
+                    dual[k + ("PROD",)] = dict(active=n, eff_clusters=n * 0.5)
+    monkeypatch.setattr(runner.smoke, "table", lambda path, *a, **kw: dual if path.name == "stage2a" else base)
+    monkeypatch.setattr(
+        runner, "records", lambda folder, name: events if name == "dispatch" else [dict(prefill_s=1)] * 2
+    )
+    summary, hashes = runner.arm_report(tmp_path, "D", cfg)
+    assert len(hashes) == 144 and summary["observed_mixed"] == 10
+    assert summary["growth"][-1]["observed_effective_fraction"] == 0.5
+    events[1]["interpreter"] = True
+    with pytest.raises(ValueError, match="CUDA"):
+        runner.arm_report(tmp_path, "D", cfg)
