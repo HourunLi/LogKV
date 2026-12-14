@@ -4,6 +4,20 @@
 通用 `litgpt evaluate`、`LLM.benchmark()` 和历史导出文件不自动采用这里的口径。
 本页定义指标，不记录未经核验的质量、速度或显存结论。
 
+## NIAH 配对诊断 D1 与 D2
+
+[`niah_needle_trace.py`](../unused/niah_needle_trace.py) 的 `--admission-ab --admission-score oracle`
+对每条 prompt 分别清空缓存，用原生 cache 和 Oracle 做贪心生成。Oracle 只提权原文中与关联词或答案
+相交的完整原生片段，仍占用原有精确池预算。该对照衡量保护指定证据的效果，不能视作所有策略的严格上界。
+
+- D1 按 RULER 忽略大小写的子串匹配判定正确，报告答对数、错转对、对转错和净增。
+  `evidence_per_layer` 记录 prefill 后关联词与答案是否全部在精确池或近期窗口，以及所涉池中片段
+  的总 token 数和其中非目标 token 数。同一片段只计一次。
+- D2 的 `answer_nll` 是给定原 prompt 和正确前缀时，答案各 token 的负自然对数概率均值。
+  若 prompt 末尾没有空白，续写先加一个空格。单独成 token 的前导空格只作条件，句末标点和 EOS 不计分。
+  `answer_token_nll` 保存逐 token 值。每条 `answer_nll_delta` 为 Oracle 减 cache，负数表示改善。
+  汇总时每条 prompt 等权。正确前缀与生成结果不符时，清空缓存后单独重放评分，不改变 D1 输出。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

@@ -1,0 +1,84 @@
+"""CPU checks for the paired Oracle Admission and Answer NLL diagnostic."""
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from unused import niah_needle_trace as trace
+
+
+def test_oracle_keeps_only_key_and_answer_spans_across_flushes():
+    prompt = "One of the special magic numbers for Alice is: 73. Query Alice"
+    offsets = [(i, i + 1) for i in range(len(prompt))]
+    _, key, value, _, _ = trace.locate(prompt, offsets)
+    assert "".join(prompt[i] for i in key) == "Alice"
+    assert "".join(prompt[i] for i in value) == "73"
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.admission_score = "oracle"
+    tracer.evidence_positions = set(key + value)
+    # Sink, key with one neighbor, unrelated filler, and answer.
+    positions = [0, key[0] - 1, *key, key[-1] + 1, key[-1] + 2, *value]
+    ends = [[True] + [False] * 5 + [True, False, True, False, True]]
+    k = torch.ones(1, 1, len(positions), 2)
+    args = (k, k, [[]], [[]], [positions], ends, 0)
+    assert trace.al.select_spans(*args, 9, 6, sink_tokens=1).positions == [positions[:9]]
+    first = tracer.select(*args, 9, 6, sink_tokens=1)
+    assert first.positions == [[0, key[0] - 1, *key, *value]]
+    assert first.archive == [[7, 8]]
+    with pytest.raises(RuntimeError, match="P8"):
+        tracer.select(*args, 8, 6, sink_tokens=1)
+
+    # New high-variance span cannot displace the old protected spans.
+    k = torch.ones(1, 1, 12, 2)
+    k[:, :, -1] *= -1
+    second = tracer.select(k, k, first.spans, first.positions, [[60, 61]], [[False, True]], 10, 9, 6, sink_tokens=1)
+    assert second.positions == first.positions
+    assert second.archive == [[10, 11]]
+    cache = SimpleNamespace(_alpha_positions=second.positions, _alpha_spans=second.spans,
+                            _recent_pos_host=[[]], recent_count=0)
+    assert trace.evidence_stats(cache, tracer.evidence_positions) == dict(full=True, pool_tokens=8, extra_tokens=1)
+
+
+def test_answer_nll_replays_gold_prefix_only_when_needed():
+    def tokenizer(text, **kwargs):
+        return dict(input_ids=list(map(int, text.replace(" ", "0"))),
+                    offset_mapping=[(i, i + 1) for i in range(len(text))])
+
+    suffix = trace.answer_suffix(tokenizer, "Answer:", "12")
+    assert suffix == ([0, 1, 2], 1)
+    assert trace.answer_suffix(tokenizer, "Answer: ", "12") == ([1, 2], 0)
+    prompt = torch.tensor([4, 5])
+    logits = torch.tensor([[0., 1., 2.], [1., 3., 0.], [2., 1., 0.]], dtype=torch.bfloat16)
+    expected = -logits.float().log_softmax(-1).diagonal()[1:]
+    calls = []
+
+    def model(x, pos, *, input_pos_maxp1, lm_head_start):
+        calls.append((x.tolist(), pos.tolist(), input_pos_maxp1, lm_head_start))
+        return logits[len(calls) - 1].view(1, 1, -1)
+
+    def reset():
+        calls.append("reset")
+
+    match = trace.answer_nll(model, prompt, suffix, torch.tensor([0, 1, 0]), list(logits), reset)
+    assert not calls
+    assert match["answer_token_nll"] == pytest.approx(expected.tolist())
+    assert match["answer_nll"] == pytest.approx(expected.mean().item())
+    wrong = trace.answer_nll(model, prompt, suffix, torch.tensor([0, 2, 1]), list(logits * 0), reset)
+    assert wrong == match
+    assert calls == [([[4, 5]], [0, 1], 2, 1), ([[0]], [2], 3, 0), ([[1]], [3], 4, 0), "reset"]
+
+
+def test_oracle_summary_separates_generation_and_nll(capsys):
+    def arm(correct, nll):
+        return dict(correct=correct, answer_nll=nll, value_full_layers=[0], value_exact_per_layer=[2],
+                    evidence_per_layer=[dict(full=True, pool_tokens=5, extra_tokens=1)])
+
+    trace.summarize_admission_ab([
+        dict(index=4, second_arm="oracle", cache=arm(False, 2), oracle=arm(True, 1), answer_nll_delta=-1),
+        dict(index=9, second_arm="oracle", cache=arm(True, 1), oracle=arm(False, 1.5), answer_nll_delta=.5),
+        dict(index=3, second_arm="oracle", cache=arm(False, 3), oracle=arm(False, 2), answer_nll_delta=-1),
+    ])
+    output = capsys.readouterr().out
+    assert "answers rescued=1 [4] regressed=1 [9] net=+0" in output
+    assert "oracle: mean_answer_nll=1.500000" in output
+    assert "mean=-0.500000 median=-1.000000 improved=2 tied=0 worse=1" in output

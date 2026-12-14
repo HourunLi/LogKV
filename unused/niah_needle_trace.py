@@ -25,6 +25,9 @@ YAML. For each sample it reports:
 
 Score prefetching is disabled while tracing so that every selection runs inside the route.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
+With --admission-score oracle, protect only native spans touching the needle's key or value
+at every flush, inside the same budget. Both arms also score the gold answer under teacher
+forcing (mean nats per answer token, excluding a standalone separator and EOS).
 Both runs use the same Alpha budget and start with an empty cache. Use --ab-input AB.jsonl
 with --admission-ab --admission-score hybrid to rerun the archived prompts and compare all
 three policies by prompt hash.
@@ -61,6 +64,7 @@ import inspect
 import json
 import math
 import os
+import random
 import re
 import statistics
 import sys
@@ -292,6 +296,7 @@ class Tracer:
         self.cache_gain_targets = {}
         self.relax_cache_swaps = False
         self.answer_positions = set()
+        self.evidence_positions = set()
         self.admission_targets = {}
         self.admission_decisions = {}
         self.layer_of: dict[int, int] = {}
@@ -391,7 +396,7 @@ class Tracer:
         targets = None         # replay-ab first-admission comparison, when a saved target matches
         trace_flush = self.watches_flush(new_positions[0])
         relaxed = self.admission_score == "relax10"
-        if self.admission_score != "cache" or trace_flush:
+        if self.admission_score not in ("cache", "oracle") or trace_flush:
             # The same scorer runs even when the flush has no needle (each cache serves one request).
             keys = k[0][:, torch.as_tensor(tokens, device=k.device)].float()
             predict = _predict_key_span_scores(keys, cut.positions[0][tokens], cut.length_rows[0].tolist()).cpu()
@@ -399,7 +404,7 @@ class Tracer:
                 predict = predict.tolist()
                 if cues is not None:
                     predict = al.add_cue_values(cut, predict, *cues)
-        elif hybrid:
+        elif hybrid and self.admission_score != "oracle":
             order_scores = al.predict_key_order_scores(k, cut).cpu().tolist()
             if cues is not None:
                 order_scores = al.add_cue_values(cut, order_scores, *cues)
@@ -420,6 +425,20 @@ class Tracer:
             order_scores = predict  # cache values the swaps; predict_key only orders attempts
         if cues is not None:
             host = al.add_cue_values(cut, host, *cues)
+        if self.admission_score == "oracle":
+            # Reapply the diagnostic priority to incumbents too. Keep real span boundaries,
+            # sink/pending reservations, native scores on other spans and normal archival.
+            positions = cut.positions[0][tokens]
+            spans = np.split(positions, np.cumsum(cut.length_rows[0])[:-1])
+            protected = set()
+            for i, span in enumerate(spans):
+                if not self.evidence_positions.isdisjoint(span):
+                    host[i] = 1e30
+                    protected.update(span)
+            selection = al.choose_spans(cut, host, budget, sink_tokens)
+            if not protected.issubset(selection.positions[0]) or len(selection.positions[0]) > budget:
+                raise RuntimeError(f"Oracle could not retain the required whole spans within P{budget}")
+            return selection
         if relaxed or trace_flush:
             lengths = cut.length_rows[0]
             bonus = np.where(cut.old_rows[0], np.float32(1.1), np.float32(1.0))
@@ -571,15 +590,69 @@ def needle_fate(cache, needle_positions, value_positions):
 
 
 def locate(prompt, offsets):
-    """Token indices of the needle sentence and of its value, from character offsets."""
+    """Locate the needle and the key/value inside it, excluding the query at the end."""
     match = NEEDLE_RE.search(prompt)
     if match is None:
         raise RuntimeError("needle sentence not found in prompt")
     s, e = match.span()
+    ks, ke = match.span(1)
     vs, ve = match.span(2)
     needle = [i for i, (a, b) in enumerate(offsets) if a < e and b > s]
+    key = [i for i, (a, b) in enumerate(offsets) if a < ke and b > ks]
     value = [i for i, (a, b) in enumerate(offsets) if a < ve and b > vs]
-    return needle, value, match.group(2), s / max(len(prompt), 1)
+    return needle, key, value, match.group(2), s / max(len(prompt), 1)
+
+
+def evidence_stats(cache, evidence):
+    """Count only the pool footprint of key/value spans. Recent tokens cost no Alpha slots."""
+    pool = cache._alpha_positions[0]
+    recent = set(cache._recent_pos_host[0][:cache.recent_count])
+    matched = evidence.intersection(pool)
+    start = total = 0
+    for size, _ in cache._alpha_spans[0]:
+        if not matched.isdisjoint(pool[start:start + size]):
+            total += size
+        start += size
+    return dict(full=evidence.issubset(matched | recent), pool_tokens=total, extra_tokens=total - len(matched))
+
+
+def answer_suffix(tokenizer, prompt, answer):
+    """Use the RULER continuation convention, with no BOS, EOS or final period."""
+    separator = "" if prompt[-1].isspace() else " "
+    encoded = tokenizer(separator + answer, add_special_tokens=False, return_offsets_mapping=True)
+    start = next(i for i, (_, end) in enumerate(encoded["offset_mapping"]) if end > len(separator))
+    return list(encoded["input_ids"]), start
+
+
+@torch.inference_mode()
+def answer_nll(model, prompt, suffix, greedy, greedy_logits, reset):
+    """Use greedy logits only if *every conditioning token* matches the gold prefix.
+
+    Otherwise replay the prompt in the reset cache and feed the gold prefix one step
+    at a time, exactly like generation. Project only the last position each time.
+    """
+    ids, start = suffix
+    target = torch.tensor(ids, device=prompt.device, dtype=torch.long)
+    if len(greedy_logits) == len(ids) and greedy[:len(ids) - 1].tolist() == ids[:-1]:
+        logits = greedy_logits
+    else:
+        logits = []
+        try:
+            pos = torch.arange(len(prompt), device=prompt.device)
+            x = prompt
+            for i in range(len(ids)):
+                end = len(prompt) + i
+                out = model(x.view(1, -1), pos, input_pos_maxp1=end, lm_head_start=len(x) - 1)
+                logits.append(out[0, -1].clone())
+                x = target[i:i + 1]
+                pos = pos[-1:] + 1
+        finally:
+            reset()
+    losses = torch.nn.functional.cross_entropy(torch.stack(logits[start:]).float(), target[start:], reduction="none")
+    values = losses.tolist()
+    if not all(map(math.isfinite, values)):
+        raise RuntimeError("Non-finite Answer NLL")
+    return dict(answer_nll=statistics.mean(values), answer_token_nll=values)
 
 
 def span_retention(target, flushes, generation_steps):
@@ -597,8 +670,8 @@ def span_retention(target, flushes, generation_steps):
 
 def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds,
                  *, lost_layers=None, first_admission=None, cache_gain_layers=None, cache_gain_targets=None,
-                 generation_spans=(), trace_flushes=False):
-    needle, value_tokens, value, depth = locate(prompt, offsets)
+                 generation_spans=(), trace_flushes=False, gold_suffix=None):
+    needle, key_tokens, value_tokens, value, depth = locate(prompt, offsets)
     tracer.selection_flushes = 0
     tracer.cache_gain_layers = cache_gain_layers
     tracer.cache_gain_targets = cache_gain_targets or {}
@@ -613,6 +686,10 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
     snapshot = {}
     tracer.answer_trace = {layer: [] for layer in lost_layers} if lost_layers is not None else {}
     tracer.answer_positions = set(value_tokens)
+    tracer.evidence_positions = set(key_tokens) | tracer.answer_positions
+    if gold_suffix is not None and (not key_tokens or len(answers) != 1):
+        raise ValueError("Oracle A/B requires one answer and a locatable needle key")
+    greedy_logits = []
     tracer.span_watch_positions = {}
     for target in generation_spans:
         positions = target["positions"]
@@ -634,10 +711,18 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
 
     def traced_forward(*args, **kwargs):
         out = forward(*args, **kwargs)
+        if gold_suffix is not None and len(greedy_logits) < len(gold_suffix[0]):
+            greedy_logits.append(out[0, -1].clone())
         if not snapshot:  # The first call is the prefill.
             for i, block in enumerate(model.transformer.h):
                 cache = block.attn.kv_cache
-                snapshot[i] = needle_fate(cache, needle if cache_gain_layers is None else (), value_tokens)
+                track_sentence = cache_gain_layers is None and gold_suffix is None
+                snapshot[i] = needle_fate(cache, needle if track_sentence else (), value_tokens)
+                if gold_suffix is not None:
+                    stats = evidence_stats(cache, tracer.evidence_positions)
+                    if tracer.admission_score == "oracle" and not stats["full"]:
+                        raise RuntimeError(f"Oracle lost key or answer at prefill layer {i}")
+                    snapshot[i]["evidence"] = stats
                 if i in tracer.answer_trace:
                     exact = set(cache._alpha_positions[0]) | set(cache._recent_pos_host[0][:cache.recent_count])
                     snapshot[i]["missing_answer_positions"] = sorted(tracer.answer_positions - exact)
@@ -647,9 +732,10 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
             steps.append(tracer.span_watch_positions[layer].intersection(cache._alpha_positions[0]))
         return out
 
+    prompt_ids = torch.as_tensor(ids, device=next(model.parameters()).device)
     model.forward = traced_forward
     try:
-        out = generate(torch.as_tensor(ids, device=next(model.parameters()).device), max_new)
+        out = generate(prompt_ids, max_new)
     finally:
         model.forward = forward
         reset()
@@ -685,6 +771,11 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
             "value_exact_per_layer": [row["value_exact"] for row in snapshot.values()],
             "value_tokens": len(value_tokens), "depth": round(depth, 4),
         }
+        if gold_suffix is not None:
+            if not snapshot or not tracer.selection_flushes:
+                raise RuntimeError("Oracle A/B requires an active Alpha selector and a prefill")
+            record["evidence_per_layer"] = [row["evidence"] for row in snapshot.values()]
+            record.update(answer_nll(model, prompt_ids, gold_suffix, out[len(ids):], greedy_logits, reset))
         if generation_spans:
             record["tracked_spans"] = [
                 span_retention(target, tracer.answer_trace[target["layer"]], generation_steps[target["layer"]])
@@ -739,7 +830,7 @@ def summarize(records, budgets=(256, 1024, 2048)):
 
 def summarize_admission_ab(records, archived=None):
     second_arm = records[0]["second_arm"] if records else "predict_key"
-    second_key = "relax10" if second_arm == "relax10" else "predict_key"
+    second_key = second_arm if second_arm in ("relax10", "oracle") else "predict_key"
     arms = {"cache": [r["cache"] for r in records], second_arm: [r[second_key] for r in records]}
     comparisons = [("cache", second_arm)]
     if archived is not None:
@@ -757,6 +848,12 @@ def summarize_admission_ab(records, archived=None):
         full = sum(len(r["value_full_layers"]) for r in results)
         total = sum(len(r["value_exact_per_layer"]) for r in results)
         print(f"  {policy}: correct={correct}/{len(records)} full_answer_prefill_layers={full}/{total}")
+        if second_arm == "oracle":
+            evidence = [layer for r in results for layer in r["evidence_per_layer"]]
+            print(f"  {policy}: mean_answer_nll={statistics.mean(r['answer_nll'] for r in results):.6f} nats/token "
+                  f"key_and_answer_full={sum(e['full'] for e in evidence)}/{total} "
+                  f"mean_evidence_pool_tokens={statistics.mean(e['pool_tokens'] for e in evidence):.2f} "
+                  f"mean_extra_tokens={statistics.mean(e['extra_tokens'] for e in evidence):.2f}")
 
     for before, after in comparisons:
         rescued, regressed = [], []
@@ -774,6 +871,11 @@ def summarize_admission_ab(records, archived=None):
         print(f"answers rescued={len(rescued)} {rescued} regressed={len(regressed)} {regressed} "
               f"net={len(rescued) - len(regressed):+d}")
         print(f"full_answer_prefill_layers gained={gained} lost={lost} net={gained - lost:+d}")
+    if second_arm == "oracle":
+        deltas = [r["answer_nll_delta"] for r in records]
+        print(f"Answer NLL (oracle - cache) mean={statistics.mean(deltas):+.6f} "
+              f"median={statistics.median(deltas):+.6f} improved={sum(d < 0 for d in deltas)} "
+              f"tied={deltas.count(0)} worse={sum(d > 0 for d in deltas)}")
 
 
 def _mount_candidates(directory):
@@ -838,6 +940,9 @@ def build_lm(args):
 def ruler_samples(args, hf_tokenizer):
     from lm_eval.tasks.ruler.niah_utils import TEMPLATE
     from lm_eval.tasks.ruler.prepare_niah import generate_samples, get_haystack
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
     value_type = {"niah_single_2": "numbers", "niah_single_3": "uuids"}[args.task]
     return generate_samples(get_haystack(type_haystack="essay"), max_seq_length=args.length, template=TEMPLATE,
                             type_haystack="essay", type_needle_k="words", type_needle_v=value_type,
@@ -1194,6 +1299,9 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             tracer.admission_score = "cache" if paired else args.admission_score
             span_args = (dict(generation_spans=sample["generation_spans"], trace_flushes=flush_replay)
                          if generation_ab or flush_replay else {})
+            if args.admission_score == "oracle":
+                suffix = answer_suffix(hf_tokenizer, prompt, sample["outputs"][0])
+                span_args["gold_suffix"] = suffix
             record = trace_sample(*sample_args, **span_args)
             if args.ab_input or generation_ab:
                 original_cache = sample["original"]["cache"]
@@ -1229,10 +1337,19 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                 change = "unchanged"
             cache_layers = set(record["value_full_layers"])
             alternative_layers = set(alternative["value_full_layers"])
+            results = {"relax10" if generation_ab else "predict_key": alternative}
+            nll_text = ""
+            if tracer.admission_score == "oracle":
+                delta = alternative["answer_nll"] - record["answer_nll"]
+                results = dict(oracle=alternative, answer_nll_delta=delta, seed=args.seed,
+                               oracle_scope="key_value_spans", evidence_positions=sorted(tracer.evidence_positions),
+                               answer_suffix_ids=suffix[0], answer_start=suffix[1],
+                               cluster_k_max=lm.log_kv_cluster_k_max, recent_size=lm.log_kv_recent_size)
+                nll_text = f" answer_nll={record['answer_nll']:.5f}->{alternative['answer_nll']:.5f} delta={delta:+.5f}"
             if not generation_ab:
                 print(f"sample {sample['index']}: correct={int(record['correct'])}->{int(alternative['correct'])} "
-                      f"({change}) full_answer_prefill_layers={len(cache_layers)}->{len(alternative_layers)}", flush=True)
-            results = {"relax10" if generation_ab else "predict_key": alternative}
+                      f"({change}) full_answer_prefill_layers={len(cache_layers)}->{len(alternative_layers)}{nll_text}",
+                      flush=True)
             yield dict(index=sample["index"], task=args.task, length=args.length, tokens=len(ids),
                        prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), target=sample["outputs"],
                        checkpoint=lm.checkpoint_dir, alpha_exact_tokens=lm.log_kv_alpha_exact_tokens,
@@ -1316,6 +1433,10 @@ def run_trace(args, rank, world_size):
         raise ValueError("A/B and cache gain replay require the standard Alpha span selector and a single prefill forward")
     if args.replay_cache_gains and lm.log_kv_alpha_hybrid:
         raise ValueError("--replay-cache-gains requires native cache selection")
+    if args.admission_score == "oracle" and rank == 0:
+        print(f"Oracle A/B checkpoint={lm.checkpoint_dir} K={lm.log_kv_cluster_k_max} "
+              f"P={lm.log_kv_alpha_exact_tokens} recent={lm.log_kv_recent_size} "
+              f"task={args.task} length={args.length} samples={args.samples} seed={args.seed}", flush=True)
     from transformers import AutoTokenizer
     hf_dir = None
     if args.hf_tokenizer:
@@ -1360,6 +1481,11 @@ def run_trace(args, rank, world_size):
 
     if expected_gains is not None:
         validate_cache_gain_coverage(expected_gains, records)
+    if args.admission_score == "oracle":
+        records = list(records)
+        if (len(records) != args.samples or len({r["index"] for r in records}) != args.samples
+                or len({r["prompt_hash"] for r in records}) != args.samples):
+            raise RuntimeError("Oracle A/B requires exactly one pair per distinct sample and prompt hash")
     if expected_pairs is not None:
         keys = {(r["index"], r["prompt_hash"]) for r in records}
         if keys != expected_pairs or len(records) != len(expected_pairs):
@@ -1417,6 +1543,7 @@ def main():
     p.add_argument("--task", choices=("niah_single_2", "niah_single_3"), default="niah_single_2")
     p.add_argument("--length", type=int, default=32768)
     p.add_argument("--samples", type=int, default=8, help="total samples across all ranks")
+    p.add_argument("--seed", type=int, help="seed Python and NumPy before drawing RULER prompts on rank 0")
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
@@ -1439,12 +1566,14 @@ def main():
     p.add_argument("--ab-input", help="with Hybrid A/B, reuse prompts and checkpoint from a pure predict_key A/B JSONL")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
-    p.add_argument("--admission-score", choices=("cache", "predict_key", "hybrid"), default="cache",
+    p.add_argument("--admission-score", choices=("cache", "predict_key", "hybrid", "oracle"), default="cache",
                    help="score that drives exact-pool selection (hybrid: predict_key orders attempts, cache values "
-                        "each swap); non-AB records the per-flush needle timeline, AB uses it as the second arm")
+                        "each swap; oracle: paired key/value protection and teacher-forced Answer NLL)")
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    if args.admission_score == "oracle" and (not args.admission_ab or args.samples < 1 or args.max_new < 1):
+        p.error("oracle requires --admission-ab, positive --samples and positive --max-new")
     if (args.admission_ab or args.replay_ab or args.replay_cache_gains) and args.oracle != "none":
         p.error("A/B and archived replay require --oracle none")
     if args.replay_cache_gains and args.admission_score != "cache":
