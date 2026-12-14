@@ -5,6 +5,7 @@ python logkv_p1.py run --plan
 python logkv_p1.py run --fresh --with-timing  # hashed calibration, A/B/C/D, PROD and separate timing
 python logkv_p1.py run --table PATH --timing-only   # separate prefill pass without probes
 python logkv_p1.py resume RUN_DIR --with-timing [--plan]
+python logkv_p1.py resume RUN_DIR --redo-d --with-timing  # reuse A/B/C in a sibling matrix
 python logkv_p1.py diagnose RUN_DIR [--plan]  # separate D, same-state comparison only
 python logkv_p1.py report RUN_DIR
 """
@@ -228,7 +229,9 @@ def arm_report(folder, arm, cfg):
                 accumulated[s, g] += base["n_tokens"]
                 if l in LAYERS:
                     grid[k] = accumulated[s, g]
-    fast = [e for e in dispatch if e["path"] == "novelty_fused"]
+    fast = [e for e in dispatch if e["path"] in ("torch_no_fps", "novelty_fused")]
+    if cfg.get("reuse_abc") and arm == "D":
+        require(all(e["path"] != "novelty_fused" for e in fast), "unexpected legacy fused D")
     require(all(e["free"] and not e["opened"] for e in fast), "invalid zero-open proof")
     result.update(
         growth=[
@@ -264,6 +267,9 @@ def collect(root, cfg, *, table=None, plan=False, prompts=None):
     assignments, reports, review = {}, {}, []
     for arm in cfg["arms"]:
         folder = root / arm
+        if cfg.get("reuse_abc") and not cfg["timing_only"] and arm != "D":
+            folder = Path(cfg["reuse_abc"]) / arm
+            require(folder.is_dir(), f"missing original diagnostic {folder}")
         if table is not None:
             if not folder.exists():
                 print("Would run" if plan else "Run", folder, flush=True)
@@ -418,6 +424,21 @@ def saved_config(root):
     return cfg
 
 
+def redo_d(source, cfg, with_timing, plan):
+    """Keep the original matrix read-only, including its D and any previous timings."""
+    require(set(cfg["arms"]) == set("ABCD") and "reuse_abc" not in cfg, "expected the original ABCD matrix")
+    root = source.with_name(source.name + "_torch")
+    cfg = dict(cfg, arms=list("ABCD"), reuse_abc=str(source))
+    print("Torch D matrix", root, flush=True)
+    if root.exists():
+        require(saved_config(root) == cfg, f"incompatible existing matrix {root}")
+    elif not plan:
+        root.mkdir()
+        write(root / "winner.json", read(source / "winner.json"))
+        write(root / "run.json", cfg)
+    return execute(root, cfg, with_timing, plan=plan)
+
+
 def dispatch_index(folder, arm, cfg):
     _, hashes = arm_report(folder, arm, cfg)
     # arm_report iterates layers in ascending order, retaining file order within a layer.
@@ -492,6 +513,8 @@ def run(args):
         cfg = saved_config(root)
         if args.mode == "diagnose":
             return diagnose(root, cfg, args.plan)
+        if args.redo_d:
+            return redo_d(root, cfg, args.with_timing, args.plan)
         return execute(root, cfg, args.with_timing, plan=args.plan)
     require(0 < args.attach <= args.seed < math.inf, "need 0 < attach <= seed")
     require(len(set(args.arms)) == len(args.arms), "repeated arm")
@@ -549,6 +572,7 @@ def main():
     )
     resume_parser = sub.add_parser("resume", help="validate existing arms and run only missing ones in place")
     resume_parser.add_argument("root", type=Path)
+    resume_parser.add_argument("--redo-d", action="store_true", help="reuse A/B/C, run Torch D in RUN_DIR_torch")
     resume_parser.add_argument("--with-timing", action="store_true", help="also fill missing timing arms")
     resume_parser.add_argument("--plan", action="store_true", help="check existing data and list work without writing")
     diag = sub.add_parser("diagnose", help="compare D against Torch before commit in a separate directory")

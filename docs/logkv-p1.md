@@ -13,16 +13,27 @@ python logkv_p1.py run --fresh --with-timing
 | A | 单位阈值 | 旧规则，关闭 seed_stop | Torch |
 | B | 校准 | 旧规则，关闭 seed_stop | Torch |
 | C | 校准 | 历史中心加本批种子 | Torch |
-| D | 同 C | 同 C | Triton 标记，可能回退到 Torch |
+| D | 同 C | 同 C | Torch 跳过 FPS，必要时整批回退到完整规划 |
 
-新增参数均为可选。每层每组从非冷启动 flush 的 winner 平方距离中位数再取中位数，得到正的 FP32 尺度 s_h。winner 由语义距离加位置代价选出。直连与播种阈值分别为 s_h 乘 --attach 和 --seed，要求后者不小于前者。实验入口初值为 1 和 3.5，仅供验证。历史中心模式对首个候选也做覆盖检验。空缓存保持原有首种子，已有中心时允许零开簇。未直连的 token 按原逻辑选纯语义最近中心。保守标记只决定是否重跑 FPS，不进入提交或回放。同批存在完全没有活跃中心的组时直接走 Torch。标记回退会增加一次读回，稳定的零开簇路径复用已有读回。参考路径单独计算到活跃中心的坐标差距离以降低消减误差。
+新增参数均为可选。每层每组从非冷启动 flush 的 winner 平方距离中位数再取中位数，得到正的 FP32 尺度 s_h。winner 由语义距离加位置代价选出。直连与播种阈值分别为 s_h 乘 --attach 和 --seed，要求后者不小于前者。实验入口初值为 1 和 3.5，仅供验证。历史中心模式对首个候选也做覆盖检验。空缓存保持原有首种子，已有中心时允许零开簇。未直连的 token 按原逻辑选纯语义最近中心。D 复用 C 的直连胜者和最近中心计算。对有空位的组，只有未直连的有效 token 到最近中心的平方距离严格大于播种阈值才标记回退。标记不进入提交或回放。同批存在完全没有活跃中心的组时直接走 Torch。标记回退会增加一次读回，稳定的零开簇路径复用已有读回。参考路径单独计算到活跃中心的坐标差距离以降低消减误差。
 
-## 续跑已有实验
-
-在原评测环境中指定已有的矩阵目录。下面以标定、A、B、C 已完成的实验为例。
+## 用修复后的 D 复评旧矩阵
 
 ```bash
 ROOT=out/logkv_p1/matrix_jpw1m7mp
+python logkv_p1.py resume "$ROOT" --redo-d --with-timing
+```
+
+可加 `--plan` 只读检查。首次运行在同级 `matrix_jpw1m7mp_torch/` 保存配置、标定表副本、新 D、计时和报告。原目录保持只读，A/B/C 直接从原目录复用，请保留原路径。缺少 A/B/C 时停止。C/D 全层分配哈希和观测层 PROD 阶梯汇总严格一致后才运行四组独立计时。重复执行同一命令只补新目录中缺少的组。
+
+查看新目录 `report.json` 中的 `arms.D.paths`。零开簇路径记作 `torch_no_fps`，整批回退记作 `torch_fps_fallback`。旧的 `novelty_fused` 仅用于旧数据与下方历史诊断。原 C 的近距离分歧仍保留为 `REVIEW`，四组计时完成后也可能返回 2。
+
+## 续跑已有实验
+
+在原评测环境中指定已有的矩阵目录。普通续跑适用于只有标定、A、B、C 已完成的实验。已有旧 D 时请用上面的 `--redo-d`。
+
+```bash
+ROOT=out/logkv_p1/matrix_example
 python logkv_p1.py resume "$ROOT" --with-timing --plan
 python logkv_p1.py resume "$ROOT" --with-timing
 ```
@@ -33,7 +44,7 @@ python logkv_p1.py resume "$ROOT" --with-timing
 - 单步等价性判定通过、记录完整且分歧仅为 `nearest_tie` 时可以继续。此类分歧或独立镜像分歧会写入最终 `report.json` 并标为 `REVIEW`（退出码 2）。其他单步分歧或底层判定失败会中止。新诊断中两个候选簇均已活跃的直连分歧还会记录位置代价和 FP64 参考总代价，旧记录不会回填。
 - 续跑 D 要求同一矩阵包含 C 并启用 PROD 阶梯审计。启动计时前，C/D 的每次分配哈希与 PROD 阶梯汇总必须严格一致。差异会中止实验。全部完成后，独立计时位于原目录 `report.json` 的 `prefill_s_without_probes`。
 
-## 定位 C/D 分配差异
+## 复现旧 Triton D 的分配差异
 
 在含有完整 C、D 诊断结果的原目录上运行。命令会从分配哈希推断需要对照的层。
 

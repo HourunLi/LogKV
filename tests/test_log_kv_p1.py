@@ -68,21 +68,27 @@ def test_mixed_lanes(device, tmp_path, monkeypatch):
     # Empty lanes, then a partially occupied lane alongside a saturated one.
     assert (decide(prod, 0) == decide(ref, 0)).all()
     for c in [prod, ref]:
-        for g, centers in enumerate([[0], [0, 4, 8]]):
+        for g, centers in enumerate([[0], [0, 1, 8]]):
             for j, center in enumerate(centers):
                 x = torch.zeros(8, device=device)
                 x[0] = center
                 c._semantic_new_cluster(0, g, j, j, x, x, pos.new_tensor(j), record=False)
-    fused = device == "cuda" or os.getenv("LOGKV_TRITON_CPU") == "1"
-    for x, planned, cluster in [(1.5, False, 0), (1.99999, True, 0), (2.0, True, 0), (2.001, True, 1)]:
+    for x, cluster in [(1.5, 0), (1.99999, 0), (2.0, 0), (2.001, 1)]:
         expected = decide(ref, x)
-        with patch.object(prod, "_semantic_attach_plan_torch", wraps=prod._semantic_attach_plan_torch) as fps:
+        with patch.object(prod, "_history_coverage", wraps=prod._history_coverage) as coverage:
             actual = decide(prod, x)
         assert actual.tolist() == expected.tolist() == [[[0, cluster, cluster, -1], [0, 2, 2, -1]]]
-        assert fps.call_count == int(planned or not fused)
+        assert coverage.call_count == cluster  # only a real opening needs the full planner
         row = json.loads((tmp_path / "dispatch.jsonl").read_text().splitlines()[-1])
         assert row["mixed"] and row["opened"] == cluster
-        assert row["path"] == ("torch" if not fused else "fallback" if planned else "novelty_fused")
+        assert row["path"] == ("torch_fps_fallback" if cluster else "torch_no_fps")
+
+    # In the full group, 0 is nearest but the more recent center 1 wins on cost.
+    k = keys(device, 1.5)
+    k[0, 1, 0, 0] = 0.4999
+    actual = prod._semantic_attach_decide(k, pos, host, [3])[0]
+    assert actual[0, 1, 1] == 1
+    assert (actual == ref._semantic_attach_decide(k, pos, host, [3])[0]).all()
 
 
 def test_compare_attach_uses_sorted_token_offsets_and_keeps_actual():
@@ -286,7 +292,7 @@ def test_d_report_requires_real_partial_capacity_dispatch(tmp_path, monkeypatch)
                         assignment_sha256="1" * 64,
                         active_after=[[12] * 4 + [24] * 4],
                         lanes=8,
-                        path="novelty_fused" if f else "torch",
+                        path="torch_no_fps" if f else "torch",
                         free=4 if f else 8,
                         zero_with_free=4 if f else 0,
                         mixed=bool(f),

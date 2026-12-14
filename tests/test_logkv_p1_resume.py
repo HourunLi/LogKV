@@ -23,7 +23,7 @@ def prompts(folder, chars):
     lines(folder, "prompts", [dict(tokens=8192, sha256=c * 64) for c in chars])
 
 
-def diagnostic(folder, *, bad_hash=False, bad_ladder=False):
+def diagnostic(folder, *, bad_hash=False, bad_ladder=False, d_path="novelty_fused"):
     arm = folder.name
     rows, dual, shadow, dispatch = [], [], [], []
     for layer in range(36):
@@ -32,7 +32,7 @@ def diagnostic(folder, *, bad_hash=False, bad_ladder=False):
                 start = flush * 2048
                 dispatch.append(dict(layer=layer, start=start, valid=16384, device="cuda:0", interpreter=False,
                                      assignment_sha256=("f" if bad_hash else "a") * 64, active_after=[[22] * 8],
-                                     path="novelty_fused" if arm == "D" else "torch", decision_ms=1,
+                                     path=d_path if arm == "D" else "torch", decision_ms=1,
                                      free=4, lanes=8, opened=0, mixed=True, zero_with_free=4))
                 for g in range(8):
                     k = dict(layer=layer, seq=seq, flush=flush, g=g)
@@ -57,7 +57,7 @@ class ResumeTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name) / "matrix"
         self.calls = []
         self.bad_hash = self.bad_ladder = False
         prompts(self.root / "calibration", "ab")
@@ -81,11 +81,11 @@ class ResumeTest(unittest.TestCase):
         self.assertFalse(plan)
         self.assertEqual(experiment["timing_only"], folder.parent.name == "timing")
         self.assertEqual(experiment["config"]["log_kv_semantic_novelty_dispatch"], folder.name == "D")
-        self.calls.append(str(folder.relative_to(self.root)))
+        self.calls.append(f"timing/{folder.name}" if experiment["timing_only"] else folder.name)
         self.outputs(folder)
 
     def check(self, folder, *unused):
-        return diagnostic(folder, bad_hash=self.bad_hash, bad_ladder=self.bad_ladder)
+        return diagnostic(folder, bad_hash=self.bad_hash, bad_ladder=self.bad_ladder, d_path="torch_no_fps")
 
     def cli(self, *args):
         self.log = io.StringIO()
@@ -119,6 +119,28 @@ class ResumeTest(unittest.TestCase):
         self.outputs(self.root / "timing/A")
         self.assertEqual(self.cli(), 2)
         self.assertEqual(self.calls, ["D", "timing/B", "timing/C", "timing/D"])
+
+    def test_redo_d_keeps_original_matrix_and_checks_pair_before_timing(self):
+        source = self.root
+        self.outputs(source / "D")
+        p1.write(source / "D/summary.json", diagnostic(source / "D", bad_hash=True))
+        self.outputs(source / "timing/D")
+        old = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        dest = source.with_name("matrix_torch")
+        with patch.object(self, "gpu", wraps=self.gpu) as gpu:
+            self.cli("--redo-d", "--plan")
+            self.assertFalse(dest.exists())
+            self.assertEqual(self.log.getvalue().count("Would run"), 5)
+            gpu.assert_not_called()
+        self.assertEqual(self.cli("--redo-d"), 2)
+        self.assertEqual(self.calls, ["D", "timing/A", "timing/B", "timing/C", "timing/D"])
+        out = p1.read(dest / "report.json")
+        self.assertEqual(out["arms"]["D"]["paths"], {"torch_no_fps": 216})
+        self.assertEqual(set(out["prefill_s_without_probes"]), set("ABCD"))
+        self.calls.clear()
+        self.assertEqual(self.cli("--redo-d"), 2)
+        self.assertFalse(self.calls)
+        self.assertEqual(old, {p: p.read_bytes() for p in source.rglob("*") if p.is_file()})
 
     def test_diagnose_only_affected_layers_in_separate_directory(self):
         targets = {(5, 0, 2), (10, 0, 1), (10, 0, 2)}

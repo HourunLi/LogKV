@@ -912,7 +912,10 @@ class LogStructuredKVCache(nn.Module):
             raise ValueError("invalid novelty margin")
         self._p1_layer = layer_idx
         self._p1_stats = bool(os.environ.get("LOGKV_P1_DIR")) and os.environ.get("LOGKV_P1_TIMING_ONLY") != "1"
-        self._p1_compare = self._p1_stats and str(layer_idx) in os.getenv("LOGKV_P1_COMPARE_LAYERS", "").split(",")
+        compare_layers = os.getenv("LOGKV_P1_COMPARE_LAYERS", "")
+        # Reproduce the old fused D on every layer only for the historical diagnostic.
+        self._p1_legacy_fused = self._p1_stats and bool(compare_layers)
+        self._p1_compare = self._p1_legacy_fused and str(layer_idx) in compare_layers.split(",")
 
         self.semantic_merge_passes = int(semantic_merge_passes)
         if self.semantic_merge_passes < 1:
@@ -5416,14 +5419,21 @@ class LogStructuredKVCache(nn.Module):
             fused = (_triton_route() if _fused_on(dev) and self.semantic_capacity_beta == 0.0
                      and k_raw.dtype in (torch.float16, torch.bfloat16, torch.float32) else None)
             # A lane with no live center always needs the bootstrap planner.
-            marker = (self.semantic_novelty_dispatch and fused is not None and n_seed > 0
+            marker = (self.semantic_novelty_dispatch and n_seed > 0
                       and bool(alive.any(-1).all()))
+            if marker and not self._p1_legacy_fused:
+                fused = None
             path = "torch"
-            def plan(seeds=n_seed, trace=None):
+            def plan(seeds=n_seed, trace=None, check_seed=False):
                 return self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
-                                                        n_free_t, seeds, group_start, device_result=True, trace=trace)
+                                                        n_free_t, seeds, group_start, device_result=True,
+                                                        trace=trace, check_seed=check_seed)
             assign = None
-            if not marker and (n_seed or fused is None):
+            if marker and fused is None:
+                # All groups, including full ones in a mixed batch, use C's exact winner.
+                path = "torch_no_fps"
+                assign = plan(seeds=0, check_seed=True)
+            elif not marker and (n_seed or fused is None):
                 assign = plan()
             full = np.asarray(self._semantic_alive, dtype=bool).all(axis=(0, 2)) if group_start is None else None
             if fused is not None and (marker or not n_seed or (full is not None and full.any())):
@@ -5450,7 +5460,7 @@ class LogStructuredKVCache(nn.Module):
         if marker and (host_assign == -2).any():
             # Never commit or replay provisional decisions. Only a fallback pays
             # for a second transfer, and the planner sees the original state.
-            path = "fallback"
+            path = "torch_fps_fallback" if path == "torch_no_fps" else "fallback"
             with logkv_timed("route_assign"):
                 assign = plan()
             with logkv_timed("route_readback"):
@@ -5477,7 +5487,7 @@ class LogStructuredKVCache(nn.Module):
         return d.masked_fill_(~live.unsqueeze(-2), float("inf")).amin(-1).square()
 
     def _semantic_attach_plan_torch(self, k_raw, positions, order_t, counts_t, slots_t, n_free_t, n_seed,
-                                    group_start=0, *, device_result=False, trace=None):
+                                    group_start=0, *, device_result=False, trace=None, check_seed=False):
         """Reference/seeding form of the attach decisions (int8 [B, G, T], position order)."""
         n_batch, n_groups, tokens, dim = k_raw.shape
         def lanes(tensor):
@@ -5544,6 +5554,12 @@ class LogStructuredKVCache(nn.Module):
         if trace is not None:
             trace.update(distances=distances, nearest=nearest)
         assign = torch.where(orphan, nearest, assign)
+        if check_seed:
+            # With no provisional seeds these are the historical distances. FPS opens
+            # a first seed iff a valid orphan in a non-full lane exceeds the radius.
+            prior = distances.gather(-1, nearest.unsqueeze(-1)).squeeze(-1).square()
+            r2 = (self.semantic_lambda_seed * lanes(self.s_h))[..., None]
+            assign.masked_fill_(orphan & (n_free_t[..., None] > 0) & (prior > r2), -2)
         if n_seed:
             # A seed opens its own cluster; unused picks land in a spare column.
             assign = torch.cat((assign, assign.new_zeros(n_batch, n_groups, 1)), 2)
