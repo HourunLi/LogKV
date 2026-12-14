@@ -50,3 +50,59 @@ def test_reject_damaged_stage2a(cpu_run, tmp_path, fault):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match=error):
         smoke.check(folder, [0], 2, False, True)
+
+
+@pytest.mark.parametrize("case", ["confirmed", "fallback", "empty", "cpu", "wrong_kernel"])
+def test_gpu_verdict_requires_cuda_write(tmp_path, monkeypatch, case):
+    def fake_gpu(folder, stop, layers, plan):
+        if case == "fallback":
+            return
+        proof = dict(kernel="_attach_assign", device="cuda:0", k=24, valid_assignments=4)
+        if case == "empty":
+            proof["valid_assignments"] = 0
+        elif case == "cpu":
+            proof["device"] = "cpu"
+        elif case == "wrong_kernel":
+            proof["kernel"] = "_minimum"
+        (folder / "triton_attach.json").write_text(json.dumps(proof))
+
+    monkeypatch.setattr(smoke, "gpu", fake_gpu)
+    monkeypatch.setattr(smoke, "check", lambda *args: dict(status="PASS", probe={"verdict": True}))
+    monkeypatch.setattr(sys, "argv", ["logkv_8k_smoke.py", "--gpu", "--out", str(tmp_path)])
+    confirmed = case == "confirmed"
+    assert smoke.main() == (0 if confirmed else 1)
+    summary = json.loads(next(tmp_path.glob("*/summary.json")).read_text())
+    assert summary["probe"]["verdict"]
+    assert summary["triton_attach"]["confirmed"] is confirmed
+    assert summary["status"] == ("PASS" if confirmed else "FAIL")
+
+
+def test_real_attach_output_once(tmp_path, monkeypatch):
+    """Run on CUDA, or verify that the CPU interpreter cannot certify CUDA."""
+    import os
+    import torch
+
+    interpreter = os.environ.get("TRITON_INTERPRET") == "1"
+    if not interpreter and not torch.cuda.is_available():
+        pytest.skip("requires CUDA or TRITON_INTERPRET=1")
+    pytest.importorskip("triton")
+    from litgpt import log_kv_route_triton as route
+
+    path = tmp_path / "triton_attach.json"
+    monkeypatch.setattr(route, "_ATTACH_PROOF", str(path))
+    device = "cpu" if interpreter else "cuda"
+    x = torch.zeros(1, 1, 4, 32, device=device)
+    pos = torch.arange(4, device=device)[None]
+    mu = torch.zeros(1, 1, 24, 32, device=device)
+    alive = torch.zeros(1, 1, 24, dtype=torch.bool, device=device)
+    alive[..., 3] = True
+    hi = torch.zeros_like(alive, dtype=torch.long)
+    scale = torch.ones(1, 1, device=device)
+    for n in (0, 3, 4):
+        out = route.attach_assign(x, pos, pos, torch.tensor([n], device=device),
+                                  mu, alive, hi, scale, 1., 1., 1.)
+        assert out.flatten().tolist() == [3] * n + [-1] * (4 - n)
+        if interpreter or not n:
+            assert not path.exists()
+        else:
+            assert json.loads(path.read_text())["valid_assignments"] == 3
