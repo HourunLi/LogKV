@@ -158,6 +158,25 @@ def test_k12_checkpoint_hybrid_long_eval_launch(tmp_path, clusters, width):
         assert "--ulysses_size 1" in args
 
 
+def test_k24_alpha_cache_checkpoint_comparison(tmp_path):
+    import yaml
+
+    configs = ROOT / "exp/qwen8b-32k"
+    train = yaml.safe_load((configs / "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml").read_text())
+    tag = "ulysses_k24_checkpoint_k24_p1024_alpha_cache"
+    path = configs / f"eval_{tag}.yaml"
+    cfg = yaml.safe_load(path.read_text())
+    assert cfg["save_path"] == train["save_path"]
+    assert cfg["eval_checkpoint_fallback_dir"] == f"/data/lihourun/ckpt-logKV/{train['expid']}"
+    old, reference = _launcher(tmp_path, configs / "eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml")
+    new, passes = _launcher(tmp_path, path)
+    assert old.returncode == new.returncode == 0, old.stderr + new.stderr
+    assert len(reference) == len(passes) == 6
+    for baseline, current in zip(reference, passes):
+        assert Path(current[0]) == Path(train["save_path"]) / "evaluate" / tag / Path(baseline[0]).name
+        assert current[1:] == baseline[1:]
+
+
 def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
     import runpy
 

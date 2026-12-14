@@ -1,0 +1,4 @@
+config: eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml
+eval_tag: ulysses_k24_checkpoint_k24_p1024_alpha_cache
+save_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
+eval_checkpoint_fallback_dir: /data/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k24-gb8-2k-copy-pool
