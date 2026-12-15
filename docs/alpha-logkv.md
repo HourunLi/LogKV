@@ -15,8 +15,11 @@ Alpha 在 SemanticLogKV 的 recent window 与压缩层之间增加可替换的�
 | 策略 | 何时选择 | 选中后如何归档 |
 |---|---|---|
 | Alpha `cache` | 每层 recent 窗口 flush 时，用本层的[段内失真与 Beta 新颖度](beta-logkv.md)决定顺序和置换 | 选中片段留在精确池，未入选或被淘汰的片段才进入梯子 |
+| Alpha `novelty_tok`（评测可选） | 与 `cache` 同时选位，用本层 token 的 Key 到最近有效簇中心的归一化平方距离为新旧片段评分 | 与 `cache` 相同，共享选位并整段置换 |
 | Alpha Hybrid | 同一时点，`predict_key` 只改变新候选的尝试顺序 | 与 `cache` 相同，仍由原分数选择换出对象并给双方估值 |
 | `copy_pool/per_token`、`copy_pool/span` | singleton 首次实际合并成多 token 摘要时提名，按 KV 组在 flush 结束时选取 | 梯子已包含该 token 的质量，保留额外副本，副本淘汰时不再归档 |
+
+正式长评默认 `log_kv_alpha_score: cache`。设为 `novelty_tok` 时，使用 PyTorch 对每组的 RoPE 前 Key 计算 `min_c ||k − c||² / ||k||²`，仅考虑有效中心，Key 均方能量下限为 1e-12。每组取段内分数最高的 `max(1, floor(段长 / 4))` 个 token 求平均，再取最高两个有效组求平均。仅一组有效时使用该组，无有效组时记零。该分数直接替换原生失真和 Beta 新颖度，保留旧闭合段加成。预取与即时计算共用同一评分函数。运行配置见 [D/E/F 长评](../README.md#alpha-def-正式长评)。
 
 以上 Alpha 评测在本层决策，不读取最终层 logits。`predict_key` 以当次候选中位置更早的 Key 估计当前 Key，语言模型 surprisal 则依赖前文对真实 token 的预测概率。两者的误差空间不同。段内失真与新颖度分别来自早期 Alpha 和 Beta，`cache` 是后来配对诊断中对原生评分的称呼。
 
@@ -43,7 +46,7 @@ density(s) = 1.1 × q(s)  （原精确池中已闭合的片段）
              q(s)      （新片段，包括刚拼完整的旧尾段）
 ```
 
-K、V 两项权重均为 1。候选片段由整数组 NumPy 切出；CUDA 上一个 Triton 核为每个片段
+原生 `cache` 中 K、V 两项权重均为 1。候选片段由整数组 NumPy 切出；CUDA 上一个 Triton 核为每个片段
 读一遍各 KV group 的 K/V，在 FP32 中按 token 分块求和，与 PyTorch 参考实现只差舍入
 （CPU 走参考实现）。每次 flush 一次分数回传，CPU 完成整段预算决策。这是**丢弃片段内
 差异的风险代理**，不是语义重要性的保证；没有问题、答案标签或 UUID 正则，单 token 的

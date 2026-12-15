@@ -111,9 +111,15 @@ def test_k24_seed_stop_matches_the_p1024_baseline_launch(tmp_path):
         assert new[-1] == old[-1].replace("--log_kv_semantic_seed_stop false", "--log_kv_semantic_seed_stop true")
 
 
-@pytest.mark.parametrize("pool", [1024, 2048])
-def test_k24_seed_stop_checkpoint_mount_priority(tmp_path, pool):
-    tag = f"ulysses_k12_checkpoint_k24_p{pool}_seed_stop"
+@pytest.mark.parametrize("suffix,pass_count", [
+    ("p1024_seed_stop", 5),
+    ("p2048_seed_stop", 5),
+    ("p2048_alpha_cache_span32", 6),
+    ("p1024_alpha_novelty_tok", 6),
+    ("p2048_alpha_novelty_tok_span32", 6),
+])
+def test_k24_checkpoint_mount_priority(tmp_path, suffix, pass_count):
+    tag = f"ulysses_k12_checkpoint_k24_{suffix}"
     training = tmp_path / "home-checkpoint"
     notebook = tmp_path / "data-checkpoint"
     notebook_step = notebook / "step_002000"
@@ -129,7 +135,7 @@ def test_k24_seed_stop_checkpoint_mount_priority(tmp_path, pool):
     def output_root(env=None):
         done, passes = _launcher(tmp_path, config, env=env)
         assert done.returncode == 0, done.stderr
-        assert len(passes) == 5
+        assert len(passes) == pass_count
         assert all(Path(entry[0]).parent.name == tag for entry in passes)
         return Path(passes[0][0]).parents[2]
 
@@ -202,6 +208,9 @@ def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
         ("p2048_alpha_cache", 2048, False, 64),
         ("p1024_alpha_cache_per_group", 1024, True, 64),
         ("p1024_alpha_cache_span32", 1024, False, 32),
+        ("p2048_alpha_cache_span32", 2048, False, 32),
+        ("p1024_alpha_novelty_tok", 1024, False, 64),
+        ("p2048_alpha_novelty_tok_span32", 2048, False, 32),
     ]:
         variant = launch(suffix)
         assert len(variant) == len(baseline)
@@ -214,6 +223,9 @@ def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
             expected["--log_kv_B_prime"] = str(width)
             expected["--log_kv_alpha_exact_tokens"] = str(pool)
             expected["--log_kv_alpha_span_max_tokens"] = str(span)
+            assert "--log_kv_alpha_score" not in expected
+            if "novelty_tok" in suffix:
+                expected["--log_kv_alpha_score"] = "novelty_tok"
             if grouped:
                 path = args["--log_kv_group_budgets_path"]
                 assert json.loads((ROOT / path).read_text()) == [[1024] * 8] * 36

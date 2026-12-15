@@ -819,6 +819,20 @@ def _predict_key_error(keys, positions):
     return error.index_select(1, torch.as_tensor(inverse, device=keys.device))
 
 
+def _top_quarter(error, lengths):
+    """Per group and span, average the largest max(1, floor(length / 4)) token scores."""
+    tokens = error.size(1)
+    sizes = torch.as_tensor(lengths, device=error.device)
+    starts = sizes.cumsum(0) - sizes
+    offsets = torch.arange(int(lengths.max()), device=error.device)
+    gather = (starts[:, None] + offsets).clamp_max(tokens - 1)
+    candidates = error[:, gather].masked_fill(offsets >= sizes[:, None], -torch.inf)
+    quota = (sizes // 4).clamp_min(1)
+    top = candidates.topk(max(1, int(lengths.max()) // 4), dim=-1).values
+    top = top.masked_fill(offsets[:top.size(-1)] >= quota[:, None], 0.)
+    return top.sum(-1) / quota
+
+
 def predict_key_order_scores(k, cut):
     """Predictive order for Alpha spans. Average the top token quarter and top two KV groups."""
     result = []
@@ -827,22 +841,37 @@ def predict_key_order_scores(k, cut):
             continue
         indices = torch.as_tensor(tokens, device=k.device)
         error = _predict_key_error(k[row].index_select(1, indices), positions[tokens])
-        sizes = torch.as_tensor(lengths, device=k.device)
-        starts = sizes.cumsum(0) - sizes
-        offsets = torch.arange(int(lengths.max()), device=k.device)
-        gather = (starts[:, None] + offsets).clamp_max(len(tokens) - 1)
-        candidates = error[:, gather].masked_fill(offsets >= sizes[:, None], -torch.inf)
-        quota = (sizes // 4).clamp_min(1)
-        top = candidates.topk(max(1, int(lengths.max()) // 4), dim=-1).values
-        top = top.masked_fill(offsets[:top.size(-1)] >= quota[:, None], 0.)
-        per_group = top.sum(-1) / quota
+        per_group = _top_quarter(error, lengths)
         result.append(per_group.topk(min(2, error.size(0)), dim=0).values.mean(0))
+    return torch.cat(result)
+
+
+def novelty_tok_scores(k, cut, centroids, centroid_valid):
+    """D7 scoring for both old and new spans. Invalid groups never dilute a live group."""
+    result = []
+    for row, (tokens, lengths) in enumerate(zip(cut.token_rows, cut.length_rows)):
+        if not len(lengths):
+            continue
+        x = k[row].index_select(1, torch.as_tensor(tokens, device=k.device)).float()
+        centers = centroids[row].float()
+        valid = centroid_valid[row]
+        energy = x.square().mean(-1).clamp_min(1e-12)
+        dist = energy[..., None] + centers.square().mean(-1)[:, None, :]
+        dist -= 2 * (x @ centers.transpose(1, 2)) / x.size(-1)
+        nearest = dist.masked_fill_(~valid[:, None, :], torch.inf).amin(-1).clamp_min_(0)
+        scores = _top_quarter(nearest / energy, lengths)
+        # Nonnegative scores allow zero padding. Divide by the actual number
+        # of contributing groups. With no live centers all candidates tie at zero.
+        live = valid.any(-1)
+        scores.masked_fill_(~live[:, None], 0.)
+        top = scores.topk(min(2, k.size(1)), dim=0).values
+        result.append(top.sum(0) / live.sum().clamp(1, 2))
     return torch.cat(result)
 
 
 def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width, budget, max_span,
                  *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None,
-                 hybrid=False):
+                 hybrid=False, alpha_score="cache"):
     """Indices refer to [padded old pool | current flush], shared across KV groups.
 
     A final unfinished span is mandatory until a boundary or the length cap.
@@ -855,7 +884,7 @@ def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width,
     if cut is None:
         return _empty_selection(len(ends))
     scores = score_spans(k, v, cut, beta_novelty=beta_novelty, centroids=centroids, centroid_valid=centroid_valid,
-                         retention=retention)
+                         retention=retention, alpha_score=alpha_score)
     order_scores = None
     if hybrid:
         scores, order_scores = torch.stack((scores, predict_key_order_scores(k, cut))).cpu().tolist()
@@ -912,16 +941,19 @@ def cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span
     return SpanCut(positions, token_rows, length_rows, old_rows, closed_rows)
 
 
-def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid=None, retention=None):
+def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid=None, retention=None,
+                alpha_score="cache"):
     """Device tensor of span scores in candidate order; nothing is read back.
 
-    CUDA (and the Triton interpreter) scores every span in one fused kernel;
+    The native cache score uses one fused kernel on CUDA (and the Triton interpreter);
     the PyTorch form below is the reference it follows up to rounding.
     ``retention`` is a layer's learned head (litgpt.retention); its span values
     are added on the device, so the selection still reads back one score per span.
     """
     from litgpt.log_kv_cache import _fused_on, _triton_alpha, _upload
 
+    if alpha_score == "novelty_tok":
+        return novelty_tok_scores(k, cut, centroids, centroid_valid)
     if beta_novelty and (centroids is None or centroid_valid is None):
         raise ValueError("Beta span scoring requires centroids and centroid_valid from before the flush")
     token_rows, length_rows = cut.token_rows, cut.length_rows

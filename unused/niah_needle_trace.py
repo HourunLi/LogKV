@@ -494,7 +494,9 @@ class Tracer:
             finally:
                 tracer.current = None
 
-        def traced_select(k, v, old_spans, old_positions, new_positions, *args, hybrid=False, **kwargs):
+        def traced_select(k, v, old_spans, old_positions, new_positions, *args, hybrid=False, alpha_score="cache", **kwargs):
+            if alpha_score != "cache":
+                raise ValueError("Admission diagnostics require the native cache baseline YAML")
             tracer = _ACTIVE[0]
             args = (k, v, old_spans, old_positions, new_positions, *args)
             if tracer.cache_gain_layers is not None:

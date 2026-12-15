@@ -168,6 +168,87 @@ def test_predict_key_admission_changes_selection_without_a_needle():
     assert tracer.select(*candidates, sink_tokens=1).keep == [[0, 4]]
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+def test_novelty_tok_matches_d7_with_ragged_spans_and_partially_live_groups(device):
+    from litgpt.alpha_log_kv import cut_spans, score_spans
+    from unused.niah_needle_trace import _novelty_tok_scores
+
+    torch.manual_seed(42)
+    k = torch.randn(4, 8, 144, 128, device=device, dtype=torch.bfloat16)
+    centers = torch.randn(4, 8, 24, 128, device=device)
+    live = torch.zeros(4, 8, 24, device=device, dtype=torch.bool)
+    live[1, 5, :3] = True
+    live[2, :6, :7] = True
+    positions = [list(range(8, n)) for n in (144, 80, 144, 8)]
+    ends = [[i in (8, 22, 30, 49, 113, 141) for i in row] for row in positions]
+    cut = cut_spans([[(3, True)]] * 3 + [[]], [[0, 1, 2]] * 3 + [[]], positions, ends, 8, 64)
+    actual = score_spans(k, k, cut, centroids=centers, centroid_valid=live, alpha_score="novelty_tok")
+    expected = []
+    for b in range(3):
+        x = k[b][:, cut.token_rows[b]].float()
+        lengths = cut.length_rows[b].tolist()
+        ref = _novelty_tok_scores(x, lengths, centers[b:b+1], live[b:b+1])
+        expected.append(x.new_zeros(len(lengths)) if ref is None else ref)
+    torch.testing.assert_close(actual, torch.cat(expected))
+
+
+@pytest.mark.parametrize("conflict", [dict(alpha_hybrid=True), dict(gamma_cue_tokens=4),
+                                     dict(alpha_exact_tokens=0), dict(retention_head=True)])
+def test_novelty_tok_rejects_nonstandard_selection(conflict):
+    with pytest.raises(ValueError, match="novelty_tok"):
+        cache_for(alpha_score="novelty_tok", **conflict)
+
+
+@torch.inference_mode()
+def test_novelty_tok_prefill_and_generation_match_d7(monkeypatch):
+    from unused import niah_needle_trace as trace
+
+    torch.manual_seed(127)
+    cfg = Config(block_size=96, n_layer=2, n_embd=64, n_head=2, head_size=128, n_query_groups=2,
+                 vocab_size=41, padding_multiple=1, rotary_percentage=1.)
+    model = GPT(cfg).eval()
+    model.set_alpha_span_boundary_ids([0, 3, 7], line_end_ids=[7])
+    prompt = torch.randint(41, (1, 62))
+
+    def run(score, tracer=None):
+        model.set_log_kv_cache(batch_size=1, B=128, recent_size=8, prefill_block=8, second_order_scale=0.,
+                               semantic_clusters=True, cluster_k_max=4, semantic_flush_granularity=8,
+                               semantic_anchor_mode="post_rope_mean", alpha_exact_tokens=8, alpha_span_max_tokens=4,
+                               budget_mode="direct_int8", storage_bits=8, shared_tier=True, B_prime=4,
+                               gamma_level_slack=0, gamma_level0_reinsert=True, gamma_top_merge="lightest",
+                               beta_novelty=True, beta_adaptive_merge=True, alpha_score=score)
+        if tracer is not None:
+            tracer.install(model)
+        x = prompt
+        generated, pools = [], []
+        start = 0
+        for _ in range(6):
+            logits = model(x, input_pos=torch.arange(start, start + x.size(1)))
+            start += x.size(1)
+            x = logits[:, -1].argmax(-1, keepdim=True)
+            generated.append(x.item())
+            pools.append([deepcopy(block.attn.kv_cache._alpha_positions) for block in model.transformer.h])
+        return generated, pools
+
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.admission_score = "novelty_tok"
+    # Isolate the diagnostic's class-wide hooks from the production runs.
+    with monkeypatch.context() as mp:
+        mp.setattr(trace, "_ACTIVE", [None])
+        mp.setattr(trace.al, "select_spans", select_spans)
+        mp.setattr(LogStructuredKVCache, "_niah_trace_installed", False, raising=False)
+        for name in ("_alpha_route_flush", "_alpha_prefetch_scores"):
+            mp.setattr(LogStructuredKVCache, name, getattr(LogStructuredKVCache, name))
+        reference = run("cache", tracer)
+    # P equals the flush size, so the first block fits without creating centers.
+    assert tracer.cold_flushes == 2 * cfg.n_layer
+    assert run("cache")[1] != reference[1]
+    assert run("novelty_tok") == reference
+    with patch.object(LogStructuredKVCache, "_alpha_prefetch_on_cpu", True):
+        assert run("novelty_tok") == reference
+
+
 def test_hybrid_order_scores_match_the_diagnostic_across_ema_blocks():
     import numpy as np
 

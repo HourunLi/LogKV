@@ -658,6 +658,7 @@ class GPT(nn.Module):
         semantic_novelty_eps_abs: float = 1e-5,
         semantic_novelty_eps_rel: float = 1e-4,
         semantic_lambda_seed_warm: float | None = None,
+        alpha_score: str = "cache",
     ) -> None:
         """Initialize log-structured KV caches for all attention layers.
 
@@ -695,6 +696,8 @@ class GPT(nn.Module):
                 < 1.0 dampens outlier tokens). Orthogonal to
                 ``importance_pooling_lambda``. See ``LogStructuredKVCache``.
         """
+        if alpha_score == "novelty_tok" and gamma_surprisal:
+            raise ValueError("novelty_tok and gamma_surprisal both replace the Alpha score")
         self._alpha_enabled = bool(alpha_exact_tokens)
         if alpha_exact_tokens and second_order_scale != 0.:
             raise ValueError("AlphaLogKV requires second_order_scale=0")
@@ -779,6 +782,7 @@ class GPT(nn.Module):
                 retention_head=retention_head,
                 copy_pool_tokens=copy_pool_tokens,
                 copy_pool_policy=copy_pool_policy,
+                alpha_score=alpha_score,
                 alpha_hybrid=alpha_hybrid,
                 copy_pool_seed=copy_pool_seed,
                 cos_cache=cos_cache,
@@ -1923,6 +1927,7 @@ class CausalSelfAttention(nn.Module):
         semantic_novelty_eps_abs: float = 1e-5,
         semantic_novelty_eps_rel: float = 1e-4,
         semantic_lambda_seed_warm: float | None = None,
+        alpha_score: str = "cache",
     ) -> "LogStructuredKVCache":
         """Build a log-structured KV cache with strict O(B * log(N)) memory.
 
@@ -2006,6 +2011,7 @@ class CausalSelfAttention(nn.Module):
             semantic_replay_updates=semantic_replay_updates,
             alpha_exact_tokens=alpha_exact_tokens,
             alpha_span_max_tokens=alpha_span_max_tokens,
+            alpha_score=alpha_score,
             alpha_hybrid=alpha_hybrid,
             beta_novelty=beta_novelty,
             beta_adaptive_merge=beta_adaptive_merge,

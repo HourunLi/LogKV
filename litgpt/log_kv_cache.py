@@ -760,6 +760,7 @@ class LogStructuredKVCache(nn.Module):
         semantic_novelty_eps_abs: float = 1e-5,
         semantic_novelty_eps_rel: float = 1e-4,
         semantic_lambda_seed_warm: float | None = None,
+        alpha_score: str = "cache",
     ) -> None:
         super().__init__()
         self._p1_shadow_args = None
@@ -782,6 +783,14 @@ class LogStructuredKVCache(nn.Module):
         self.allocate_second_order = bool(allocate_second_order)
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
+        if alpha_score not in ("cache", "novelty_tok"):
+            raise ValueError(f"unknown alpha_score: {alpha_score}")
+        if alpha_score == "novelty_tok" and (
+            not semantic_clusters or not alpha_exact_tokens or alpha_hybrid or group_budgets_path or copy_pool_tokens
+            or gamma_query_pool_tokens or gamma_query_cue or gamma_cue_tokens or gamma_literals or retention_head
+        ):
+            raise ValueError("novelty_tok requires the shared Alpha span pool without hybrid, cues or retention")
+        self.alpha_score = alpha_score
         self.alpha_hybrid = alpha_hybrid
         if alpha_hybrid and (not semantic_clusters or not alpha_exact_tokens or group_budgets_path
                              or gamma_query_pool_tokens or copy_pool_tokens):
@@ -4426,7 +4435,7 @@ class LogStructuredKVCache(nn.Module):
         keys = torch.cat((old_k, self.recent_k_raw[:, :, :take]), dim=2)
         values = torch.cat((old_v, self.recent_v[:, :, :take]), dim=2)
         device_scores = score_spans(keys, values, cut.merged if self.gamma_query_pool_tokens else cut,
-                                    beta_novelty=self.beta_novelty,
+                                    beta_novelty=self.beta_novelty, alpha_score=self.alpha_score,
                                     centroids=self.centroid, centroid_valid=self.alive,
                                     retention=self._retention_for_selection())
         scores = torch.empty(device_scores.shape, dtype=torch.float32, pin_memory=cuda)
@@ -4743,7 +4752,8 @@ class LogStructuredKVCache(nn.Module):
                                             positions_host, span_ends, old_width, self.alpha_exact_tokens,
                                             self.alpha_span_max_tokens, sink_tokens=self.sink_tokens, beta_novelty=self.beta_novelty,
                                             centroids=self.centroid, centroid_valid=self.alive, cues=cues,
-                                            retention=self._retention_for_selection(), hybrid=self.alpha_hybrid)
+                                            retention=self._retention_for_selection(), hybrid=self.alpha_hybrid,
+                                            alpha_score=self.alpha_score)
 
         counts = list(map(len, selected.archive))
         width = max(counts, default=0)

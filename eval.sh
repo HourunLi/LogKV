@@ -282,6 +282,7 @@ emit("LOG_KV_SEMANTIC_REPLAY_UPDATES", str(bool(cfg.get("log_kv_semantic_replay_
 # Alpha/Beta default on (semantic only); YAML 0/false disables them.
 emit("LOG_KV_ALPHA_EXACT_TOKENS", int(value_or("log_kv_alpha_exact_tokens", 256)))
 emit("LOG_KV_ALPHA_SPAN_MAX_TOKENS", int(value_or("log_kv_alpha_span_max_tokens", 64)))
+emit("LOG_KV_ALPHA_SCORE", value_or("log_kv_alpha_score", "cache"))
 emit("LOG_KV_ALPHA_HYBRID", str(bool(value_or("log_kv_alpha_hybrid", False))).lower())
 emit("LOG_KV_BETA_NOVELTY", str(bool(value_or("log_kv_beta_novelty", True))).lower())
 emit("LOG_KV_BETA_ADAPTIVE_MERGE", str(bool(value_or("log_kv_beta_adaptive_merge", True))).lower())
@@ -489,6 +490,9 @@ done
 
 LOG_KV_ARG_LIST=(--log_kv_dense_mode "${LOG_KV_DENSE_MODE}" --log_kv_B "${LOG_KV_B}" --log_kv_recent_size "${LOG_KV_RECENT}" --log_kv_prefill_block "${LOG_KV_PREFILL}")
 LOG_KV_ARG_LIST+=(--ulysses_size "${ULYSSES_SIZE}")
+if [ "${LOG_KV_ALPHA_SCORE}" != "cache" ]; then
+    LOG_KV_ARG_LIST+=(--log_kv_alpha_score "${LOG_KV_ALPHA_SCORE}")
+fi
 if [ "${LOG_KV_ALPHA_HYBRID}" = "true" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_alpha_hybrid true)
 fi
