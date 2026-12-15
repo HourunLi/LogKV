@@ -1,0 +1,5 @@
+config: eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml
+eval_tag: ulysses_k12_checkpoint_k24_p1024_alpha_cache_span16
+eval_checkpoint_fallback_dir: /data/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k
+log_kv_alpha_span_max_tokens: 16
+log_kv_alpha_score: cache

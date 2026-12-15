@@ -22,7 +22,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 |---|---|
 | [共享算法规格](docs/algorithm-spec.md) | 缓存结构、attach / unified 路由、层级压缩、训推边界 |
 | [Alpha 精确片段算法](docs/alpha-logkv.md) | 分段、打分、替换、预算，以及延迟归档 |
-| [Alpha 实验与下一步](#alpha-长评结果回收与研究计划) | [作业进度](#当前进度)、[D/E/F/G 长评](#alpha-defg-正式长评)、[8B 入池诊断 D1–D7](#8b-精确池入池诊断)、[正式评测与 D8 计划](#正式评测与-d8-计划)、[早期配对与重放记录（英文）](docs/alpha-predict-key-discussion.md)、[指标口径](docs/evaluation-metrics.md) |
+| [Alpha 实验与下一步](#alpha-长评结果回收与研究计划) | [作业进度](#当前进度)、[D/E/F/G/H 长评](#alpha-defgh-正式长评)、[8B 入池诊断 D1–D7](#8b-精确池入池诊断)、[正式评测与 D8 计划](#正式评测与-d8-计划)、[早期配对与重放记录（英文）](docs/alpha-predict-key-discussion.md)、[指标口径](docs/evaluation-metrics.md) |
 | [Beta 算法与运行入口](docs/beta-logkv.md) | 新颖度评分、低失真切分、回放约束、训练与评测 |
 | [Gamma 梯子修正与 cue](docs/gamma-logkv.md) | 延迟归档只重排第 0 层、顶层最轻对合并、同字节余量层、精确池的开头提示词与字面量选择、针的去向诊断 |
 | [niahLogKV 学习保留打分](docs/niah-logkv.md) | 不看开头与问题的精确池打分头、合成检索数据、`train_retention.py`、惊异度准入与诊断、评测与 CPT 配置 |
@@ -40,7 +40,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 
 ### 当前进度
 
-**精确池研究（2026-12-15）**　[8B 本地八卡诊断](#8b-精确池入池诊断)已完成。D7 中 `novelty_tok` 相对原生 `cache` 救回 42 题、回退 3 题，答对数从 140/256 增至 179/256。纯评分方案已接入 [D/E/F/G 正式长评](#alpha-defg-正式长评)，默认仍用 `cache`。上述数字仅来自 P1024、span64 的配对诊断。128K 收益较小，[D8](#正式评测与-d8-计划) 将先检查精确保留证据还能救回多少题。
+**精确池研究（2026-12-15）**　[8B 本地八卡诊断](#8b-精确池入池诊断)已完成。D7 中 `novelty_tok` 相对原生 `cache` 救回 42 题、回退 3 题，答对数从 140/256 增至 179/256。纯评分方案已接入 [D/E/F/G/H 正式长评](#alpha-defgh-正式长评)，默认仍用 `cache`。上述数字仅来自 P1024、span64 的配对诊断。128K 收益较小，[D8](#正式评测与-d8-计划) 将先检查精确保留证据还能救回多少题。
 
 **分簇研究（2026-12-15）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。下一步优先在 ModelArts 运行 [Phase 2 32K B/E 配对实验](#phase-2-32k-be-配对实验)，判断预留簇位在换文时的收益能否抵消早期压缩代价。负载感知仅作影子诊断。
 
@@ -62,10 +62,11 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 | K12 | K24 Alpha P0，P2048 扩池 | 128K 之前的阶段结果明显提升 | [等预算对照](#k24-alpha-cache-等预算对照) |
 | K12 | K24 Alpha P1，逐 KV group 独立选位 | 128K 之前的阶段结果下降 | [等预算对照](#k24-alpha-cache-等预算对照) |
 | K12 | K24 Alpha P2，`span32` | 128K 之前的阶段结果明显提升 | [等预算对照](#k24-alpha-cache-等预算对照) |
-| K12 | K24 Alpha D，P2048 `cache` span32 | 配置就绪，待运行 | [D](#alpha-defg-正式长评) |
-| K12 | K24 Alpha E，P1024 `novelty_tok` span32 | 配置就绪，待运行 | [E](#alpha-defg-正式长评) |
-| K12 | K24 Alpha F，P2048 `novelty_tok` span32 | 配置就绪，待运行 | [F](#alpha-defg-正式长评) |
-| K12 | K24 Alpha G，P2048 `novelty_tok` span16 | 配置就绪，待运行 | [G](#alpha-defg-正式长评) |
+| K12 | K24 Alpha D，P2048 `cache` span32 | 配置就绪，待运行 | [D](#alpha-defgh-正式长评) |
+| K12 | K24 Alpha E，P1024 `novelty_tok` span32 | 配置就绪，待运行 | [E](#alpha-defgh-正式长评) |
+| K12 | K24 Alpha F，P2048 `novelty_tok` span32 | 配置就绪，待运行 | [F](#alpha-defgh-正式长评) |
+| K12 | K24 Alpha G，P2048 `novelty_tok` span16 | 配置就绪，待运行 | [G](#alpha-defgh-正式长评) |
+| K12 | K24 Alpha H，P1024 `cache` span16 | 配置就绪，待运行 | [H](#alpha-defgh-正式长评) |
 | K24 | K24 P1024 Alpha `cache` | 已有阶段结果，较同推理配置的 K12 权重下降 | [更换权重](#k24-路由下的-checkpoint-对照) |
 | K12 | K24 旧版 `seed_stop`，P1024 `per_token` | 已有同预算开关对照的阶段反馈，暂缓触发率核查和收益归因 | [复现命令](#精确池运行命令) |
 | K12 | K24 旧版 `seed_stop`，P2048 `per_token` | 保留配置，启动情况未确认，暂缓追加验证 | [复现命令](#精确池运行命令) |
@@ -353,9 +354,9 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_pe
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_span32.yaml
 ```
 
-#### Alpha D/E/F/G 正式长评
+#### Alpha D/E/F/G/H 正式长评
 
-四组复用 K12 零池 CPT 的 `qwen8b-256k-ulysses-k12-gb8-2k`，使用 K24 attach，关闭旧版 `seed_stop`。保持 32K 外层 prefill 分块、2K recent 和 2K flush。每层在片段离开 recent 时统一选位，各 KV 组共享位置，未入池或被换出的片段才归档。关闭 Hybrid、cue 和归档后的副本池。
+五组复用 K12 零池 CPT 的 `qwen8b-256k-ulysses-k12-gb8-2k`，使用 K24 attach，关闭旧版 `seed_stop`。保持 32K 外层 prefill 分块、2K recent 和 2K flush。每层在片段离开 recent 时统一选位，各 KV 组共享位置，未入池或被换出的片段才归档。关闭 Hybrid、cue 和归档后的副本池。
 
 | 组别 | 评分 | 精确槽 P | 片段长度上限 | 主要对照 |
 |---|---|---:|---:|---|
@@ -363,8 +364,9 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_sp
 | E | `novelty_tok` | 1024 | 32 | 对 [P2](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_span32.yaml) 只切换评分，验证小池下的收益 |
 | F | `novelty_tok` | 2048 | 32 | 对 D 只切换评分，检验扩池后是否仍有收益 |
 | G | `novelty_tok` | 2048 | 16 | 对 F 只降低片段长度上限，检验更细切分的收益与开销 |
+| H | `cache` | 1024 | 16 | 对 P2 只降低片段长度上限，验证原生评分下更短片段的效果 |
 
-在 ModelArts 仓库根目录分别运行以下四条命令。本轮 E 使用独立的 span32 配置，旧 P1024 span64 配置仅留作复现。显式设置的 `EVAL_CHECKPOINT_DIR` 优先，否则先查训练挂载 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV`，再查 Notebook 的 `/data/lihourun/ckpt-logKV`。比较前确认启动日志里的 checkpoint 步数相同。
+在 ModelArts 仓库根目录分别运行以下五条命令。本轮 E 使用独立的 span32 配置，旧 P1024 span64 配置仅留作复现。显式设置的 `EVAL_CHECKPOINT_DIR` 优先，否则先查训练挂载 `/home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV`，再查 Notebook 的 `/data/lihourun/ckpt-logKV`。比较前确认启动日志里的 checkpoint 步数相同。
 
 ```bash
 # D
@@ -375,9 +377,11 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_novelty_
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml
 # G
 bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span16.yaml
+# H
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_span16.yaml
 ```
 
-四组沿用同一套任务和样本设置，按 32K、64K、128K、256K、512K、1M 运行，分别写入 `evaluate/<eval_tag>/long<长度>/`。D、F、G 的 B′ 依次为 350、354、356、357、358、358，E 各档均为 364。核对输出配置中的 `log_kv_alpha_score` 和实际常驻字节。
+五组沿用同一套任务和样本设置，按 32K、64K、128K、256K、512K、1M 运行，分别写入 `evaluate/<eval_tag>/long<长度>/`。D、F、G 的 B′ 依次为 350、354、356、357、358、358，E、H 各档均为 364。核对输出配置中的 `log_kv_alpha_score` 和实际常驻字节。
 
 `log_kv_alpha_score` 省略时为 `cache`。选择 `novelty_tok` 时，[D7 评分](#8b-精确池入池诊断)替换新旧片段的原生评分，不再叠加 Beta 新颖度。分段、未闭合尾段保护、旧闭合段 1.1 倍加成、整段置换和 Beta 自适应合并保持不变。尚无有效簇中心时评分全为零，沿用原有同分处理。P2048 可容纳整个首批，因此第二批评分时也可能还没有可用中心。
 
@@ -395,7 +399,7 @@ P0–P2 的阶段反馈来自 128K 之前已看到的结果。各任务分数和
 
 1. **核对可比性。** 按任务、请求长度、实际样本数和协议取交集。记录实际 checkpoint、解码设置、`persistent_cache_bytes`、峰值显存与 prefill/decode 速度。InfiniteBench 截至 256K，RULER SQuAD 截至 128K。区分不支持、缺结果和得分为零。
 2. **先判效果。** 按[指标口径](docs/evaluation-metrics.md)分别报告各长度的任务分数。二值题有逐条输出时按 ID 和输入核对，列出答对数、救回、回退、净增和不匹配数。多答案任务保留部分得分，PPL 单列。只有汇总分时不推算逐题翻转。先看收益是否跨任务、长度和样本，再追踪少量变化样本。
-3. **先比较同配置下的评分。** 按 [D/E/F/G](#alpha-defg-正式长评) 的对照关系，先看 E 相对 P2、F 相对 D 的收益和开销。E 与 F 均用 span32，可比较固定总预算下扩大精确池并缩窄梯子的效果。G 与 F 只改变片段上限，结合实际段长分布和 prefill 耗时判断 span16 是否值得保留。
+3. **先比较同配置下的评分。** 按 [D/E/F/G/H](#alpha-defgh-正式长评) 的对照关系，先看 E 相对 P2、F 相对 D 的收益和开销。E 与 F 均用 span32，可比较固定总预算下扩大精确池并缩窄梯子的效果。G 对 F、H 对 P2 各自只改变片段上限，结合实际段长分布和 prefill 耗时判断 span16 是否值得保留。
 
 P1 分组选位通过 `eval.sh` 评测。现有 [needle trace](unused/niah_needle_trace.py) 的 A/B 和留存重放只支持共享选位，不能直接套用到 P1。若需要追踪，须按层和 KV 组记录位置并分别核对精确池与归档归属。
 
@@ -625,7 +629,7 @@ D7 沿用 seed 123，四组各 64 条，续跑后校验 256 个哈希互异，�
 
 #### 正式评测与 D8 计划
 
-1. **正式长评已接入，结果待回收。** [E 组](#alpha-defg-正式长评)保留 D7 的 P1024，将片段上限从 64 调至 32，评分对照改用 P2。D/F 比较 P2048 下的两种评分，F/G 比较 span32 与 span16。四组均未启用 P3。按 [Alpha 长评计划](#alpha-长评结果回收与研究计划)比较 32K–1M 各档支持的 RULER、BABILong、LongBench2、InfiniteBench 和 PPL。同步核对常驻 KV 字节、峰值显存及预填充和解码速度。
+1. **正式长评已接入，结果待回收。** [E 组](#alpha-defgh-正式长评)保留 D7 的 P1024，将片段上限从 64 调至 32，评分对照改用 P2。D/F 比较 P2048 下的两种评分，F/G 和 P2/H 分别比较 span32 与 span16。五组均未启用 P3。按 [Alpha 长评计划](#alpha-长评结果回收与研究计划)比较 32K–1M 各档支持的 RULER、BABILong、LongBench2、InfiniteBench 和 PPL。同步核对常驻 KV 字节、峰值显存及预填充和解码速度。
 2. **D8 先查 128K 的可改善空间，尚未运行。** 从 D7 两组都答错的 50 条中按证据深度分层选 16 条，按哈希复用原 prompt 和两组结果，同预算补跑持续保护 Oracle。该子集只用于定位失败原因。
 3. **根据 D8 决定是否验证 P3。** 若 Oracle 能救回多题，先追踪 `novelty_tok` 首次入池与后续淘汰，仅在整段成本仍是主要障碍时单独验证 P3。若 NLL 明显改善但答对很少，检查生成前缀和证据利用。若两项改善都小，先用相同 prompt 核对 Dense 的长距离检索能力。
 

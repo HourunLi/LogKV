@@ -119,6 +119,7 @@ def test_k24_seed_stop_matches_the_p1024_baseline_launch(tmp_path):
     ("p1024_alpha_novelty_tok_span32", 6),
     ("p2048_alpha_novelty_tok_span32", 6),
     ("p2048_alpha_novelty_tok_span16", 6),
+    ("p1024_alpha_cache_span16", 6),
 ])
 def test_k24_checkpoint_mount_priority(tmp_path, suffix, pass_count):
     tag = f"ulysses_k12_checkpoint_k24_{suffix}"
@@ -215,6 +216,7 @@ def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
         ("p1024_alpha_novelty_tok_span32", 1024, False, 32),
         ("p2048_alpha_novelty_tok_span32", 2048, False, 32),
         ("p2048_alpha_novelty_tok_span16", 2048, False, 16),
+        ("p1024_alpha_cache_span16", 1024, False, 16),
     ]:
         variant = launch(suffix)
         assert len(variant) == len(baseline)
