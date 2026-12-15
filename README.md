@@ -709,7 +709,9 @@ python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <bound
 `within`（`d >= horizon`，文档内稳态）。各层各组距离尺度相差数量级，只有同一 lane 内的比值可以汇总，
 因此每条 lane 对两个基准配对：`pre` 取该 lane 首个文档的中位数，不被任何边界污染，判定以它为准；
 `local` 取边界前若干个稳态 flush，更贴近局部，但文档只有几个 flush 时持续性漂移会渗入并抵消掉要测的效应，只能当下界读。
-`s_winner` 分位数按该 lane 的 `r2 = λ_attach × s_h` 归一化；符号检验只看方向，需与 `delta_p50` 一并读。
+`s_winner` 分位数（p10/25/50/75/90）按该 lane 的 `r2 = λ_attach × s_h` 归一化，即直连半径；符号检验只看方向，需与 `delta_p50` 一并读。
+报告开头注明记录自带的播种半径 `seed_r2` 相对直连半径的倍数（分冷启动与后续）和 `historical` 标志，用来认定这批记录属于哪一组。
+缺少这两个字段的旧记录照常分析，只按 `(K_max, seed_stop)` 认定。
 
 **限制**　最近邻字段每 `LOGKV_ROUTING_DIAG_NN_STRIDE` 个 flush 写一次（默认 4），文档只有几个 flush 时该步长
 可能整体错开基准窗口，`nn_p50_n` 无法配对，门控采集时把步长设为 1。32K、2048 的 flush 粒度共 16 个 flush，

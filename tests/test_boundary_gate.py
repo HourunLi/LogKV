@@ -57,6 +57,8 @@ def write_run(folder, profile, *, seqs=None, nn_stride=1, unsaturated=()):
                         "key_norm2": 10.0 * scale, "centroid_norm2": 9.0 * scale,
                         "active_before": active, "active_after": KMAX,
                         "new_clusters": KMAX if cold else 0, "K_max": KMAX, "seed_stop": False,
+                        "s_winner_p25": 0.4 * scale, "s_winner_p75": 2.0 * scale,
+                        "seed_r2": 3.0 * scale if cold else 1.75 * scale, "historical": True,
                         "attach_gap_p50": 120.0, "attach_gap_p90": 900.0,
                         "n_free": KMAX - active, "seeds_opened": KMAX if cold else 0,
                         "seed_cover": [float(KMAX - i) for i in range(KMAX - 1)] if cold else [],
@@ -168,6 +170,21 @@ def test_malformed_input_is_refused(tmp_path, damage, error):
             {"sequences": [{"seq": 0, "boundaries": [8192, 4096]}, {"seq": 1, "boundaries": MISALIGNED}]}))
     proc = run(folder, tmp_path / "out")
     assert proc.returncode != 0 and error in proc.stdout + proc.stderr
+
+
+def test_split_seeding_radius_is_reported_and_optional(tmp_path):
+    report, *_ = load(write_run(tmp_path / "run", "flat"), tmp_path / "out")
+    assert "cold ['3'], warm ['1.75']" in report, report
+    assert "history-aware coverage: ['True']" in report
+    # records written before the radii were split must still analyse
+    folder = write_run(tmp_path / "old", "flat")
+    path = folder / "routing_diag_rank0.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        row.pop("seed_r2"), row.pop("historical")
+    path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    report, *_ = load(folder, tmp_path / "out2")
+    assert "predate the split seeding radius" in report
 
 
 def test_sign_test_matches_the_exact_binomial():

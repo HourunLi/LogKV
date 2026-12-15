@@ -65,8 +65,8 @@ from statistics import median
 
 # metric -> (record field or derived name, higher means more routing pressure)
 PRESSURE = ("orphan_frac", "sw_p50_n", "sw_p90_n", "nn_p50_n")
-METRICS = ("orphan_frac", "admission_rate", "sw_p10_n", "sw_p50_n", "sw_p90_n",
-           "nn_p50_n", "attach_gap_p50")
+METRICS = ("orphan_frac", "admission_rate", "sw_p10_n", "sw_p25_n", "sw_p50_n", "sw_p75_n",
+           "sw_p90_n", "nn_p50_n", "attach_gap_p50")
 LANE_KEYS = ("rank", "layer", "b", "g")
 
 _lines: list[str] = []
@@ -236,7 +236,9 @@ def lane_metrics(rec: dict) -> dict:
         "orphan_frac": rec["n_orphan"] / n_tokens if n_tokens else None,
         "admission_rate": rec.get("admission_rate"),
         "sw_p10_n": over_r2("s_winner_p10"),
+        "sw_p25_n": over_r2("s_winner_p25"),
         "sw_p50_n": over_r2("s_winner_p50"),
+        "sw_p75_n": over_r2("s_winner_p75"),
         "sw_p90_n": over_r2("s_winner_p90"),
         "nn_p50_n": over_r2("nn_p50"),
         "attach_gap_p50": rec.get("attach_gap_p50"),
@@ -251,7 +253,9 @@ def build_table(records: list[dict]) -> dict[tuple, dict]:
         row = lane_metrics(rec)
         row.update(cold=bool(rec["cold_start"]), active_before=rec["active_before"],
                    n_free=rec["n_free"], new_clusters=rec["new_clusters"], K_max=rec["K_max"],
-                   seed_stop=bool(rec["seed_stop"]), n_tokens=rec["n_tokens"])
+                   seed_stop=bool(rec["seed_stop"]), n_tokens=rec["n_tokens"],
+                   attach_r2=rec["r2"], seed_r2=rec.get("seed_r2"),
+                   historical=rec.get("historical"))
         table[lane + (rec["seq"], rec["flush"])] = row
     return table
 
@@ -392,6 +396,18 @@ def main() -> None:
         f"{len(spans)} (seq, flush) spans, policies(K_max, seed_stop)={sorted(policies)}")
     if len(policies) > 1:
         say("WARNING: the directory mixes routing policies; split it before comparing arms.")
+    historical = {row["historical"] for row in table.values()}
+    seeds = {phase: sorted({row["seed_r2"] / row["attach_r2"]
+                            for row in table.values() if row["cold"] is (phase == "cold")
+                            and row["seed_r2"] is not None and row["attach_r2"]})
+             for phase in ("cold", "warm")}
+    if any(seeds.values()):
+        say("Seeding radius as a multiple of the lane's attach radius r2 = lambda_attach * s_h "
+            f"(cold {[fmt(v, 4) for v in seeds['cold']]}, warm {[fmt(v, 4) for v in seeds['warm']]}); "
+            f"history-aware coverage: {sorted(str(h) for h in historical)}")
+    else:
+        say("No seed_r2 field: these records predate the split seeding radius, so the arm is "
+            "identified by (K_max, seed_stop) alone.")
 
     # the gate's premise: a fully occupied budget, so pressure cannot be relieved by opening a cluster
     warm = [(key, row) for key, row in table.items() if not row["cold"]]
