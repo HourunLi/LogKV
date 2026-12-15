@@ -691,16 +691,26 @@ python logkv_p1.py resume "$E" --warm-seed 1.75
 
 #### B-only 32K 交叉实验
 
-从仓库根目录运行，单进程、单卡、batch=1。沿用 P1 的 K12 CPT 权重、K24、P=1024 per-token、INT8 共享顶层和
+从仓库根目录运行，默认单卡，支持单机八卡按样本并行，每卡 batch=1。沿用 P1 的 K12 CPT 权重、K24、P=1024 per-token、INT8 共享顶层和
 已有 `winner.json`，固定直连平方半径 `s_h`，关闭提前停止播种。只跑 B，8 次 prefill，不解码。输出目录必须是新目录。
 
 ```bash
+# 单机八卡，脚本自行启动进程。单卡与八卡任选一种
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 bash diag.sh logkv_boundary_gate.py run --gpus 8 \
+  --table out/logkv_p1/matrix_jpw1m7mp/winner.json --out out/gate_b32k_8gpu
+
 CUDA_VISIBLE_DEVICES=0 bash diag.sh logkv_boundary_gate.py run \
   --table out/logkv_p1/matrix_jpw1m7mp/winner.json --out out/gate_b32k
 
 # 已采完时可单独重算报告，无需 GPU 或模型
 python logkv_boundary_gate.py report out/gate_b32k
 ```
+
+`--gpus 8` 直接用 `diag.sh` 启动一次，不加 `--torchrun`。主进程统一选文、分词和解析 checkpoint。
+每张卡加载完整模型，按可见设备顺序分别处理一条完整序列。原始日志保存在 `gpu0` 到 `gpu7`，
+全部成功后按序列编号合并，沿用单卡的前缀分配哈希、路由状态、满簇和 Shadow Ladder 校验。
+八卡报告可用 `python logkv_boundary_gate.py report out/gate_b32k_8gpu` 重算。校验覆盖本次实验内部配对，
+跨运行逐位一致性需另与相同输入、权重和标定表的单卡结果比对。
 
 默认读取 `LONG_PPL_BOOKS`，未设置时用评测 YAML 的 `long_ppl_books`。支持离线 Parquet、JSONL 或目录。
 按文件名和记录顺序取最多 8 篇满足长度的不同长文，按前 32768 个 token 的加权词频余弦相似度，先取相似度最低的一对，

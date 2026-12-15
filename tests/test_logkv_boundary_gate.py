@@ -119,3 +119,37 @@ def test_gate_cache_reset_and_shadow(tmp_path, monkeypatch):
     assert len(shadow) == 2 * 7 * 2 and shadow[-1]["suffix_mass"] == 24
     for row in shadow:
         bg.storage(row)
+
+
+def test_parallel_collection_reorders_private_logs(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    devices = []
+    monkeypatch.setattr(torch.cuda, "set_device", devices.append)
+
+    def fake_prefill(folder, jobs, model_args):
+        ((seq, ids),) = jobs
+        assert folder.name == f"gpu{seq}" and ids == [seq]
+        (folder / "stage1").mkdir()
+        for name, n in (("prompts", 1), ("dispatch", 540), ("shadow", 600), ("stage1/routing_diag_rank0", 4320)):
+            local = ', "seq": 0' if name in ("shadow", "stage1/routing_diag_rank0") else ""
+            (folder / f"{name}.jsonl").write_text(f'{{"source": {seq}{local}}}\n' * n)
+
+    monkeypatch.setattr(bg, "prefill", fake_prefill)
+    prompts = [[i] for i in range(8)]
+    for i in reversed(range(8)):
+        bg.worker(i, tmp_path, prompts, {})
+    assert devices == list(reversed(range(8)))
+    bg.merge_workers(tmp_path)
+    for name in ("prompts", "dispatch", "shadow", "stage1/routing_diag_rank0"):
+        rows = bg.p1.records(tmp_path, name)
+        assert [r["source"] for r in rows[:: len(rows) // 8]] == list(range(8))
+        if "seq" in rows[0]:
+            assert all(r["source"] == r["seq"] for r in rows)
+
+
+def test_failed_worker_cannot_produce_report(tmp_path):
+    (tmp_path / "gpu0").mkdir()
+    (tmp_path / "gpu0/prompts.jsonl").write_text("")
+    with pytest.raises(ValueError, match="incomplete prompts"):
+        bg.merge_workers(tmp_path)
+    assert not (tmp_path / "gate_report.txt").exists()

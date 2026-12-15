@@ -2,6 +2,7 @@
 
 import argparse
 import inspect
+import json
 import math
 import os
 import struct
@@ -116,12 +117,13 @@ def collect(args):
     import torch
 
     import eval as ev
-    from litgpt.log_kv_p1 import record_prompt
     from unused.niah_needle_trace import _probe_model_paths
 
     root = args.out.resolve()
     require(not root.exists(), f"{root} exists; use report or choose a new --out")
-    require(int(os.getenv("WORLD_SIZE", "1")) == 1, "use a single process")
+    require(int(os.getenv("WORLD_SIZE", "1")) == 1, "launch once with diag.sh, without torchrun")
+    if args.gpus == 8:
+        require(torch.cuda.device_count() >= 8, "--gpus 8 requires eight visible CUDA devices")
     table = p1.read(args.table)
     p1.validate(table["s_h"])
     p1.restore_checkpoint(args.table.parent)
@@ -149,6 +151,66 @@ def collect(args):
             ("LOGKV_P1_", "LOGKV_ROUTING_DIAG_", "LOGKV_CALIB_", "LOGKV_ROUTE_EQUIV_", "LOGKV_DUAL_ROUTE_")
         ):
             del os.environ[key]
+    root.mkdir(parents=True)
+    p1.write(root / "winner.json", table)
+    p1.write(
+        root / "boundaries.json", dict(meta, checkpoint=checkpoint, tokenizer=tok_dir, config=kwargs, gpus=args.gpus)
+    )
+    model_args = dict(
+        checkpoint_dir=checkpoint,
+        tokenizer_dir=tok_dir,
+        arch_name=cfg["arch_name"],
+        config_overrides=cfg["config_overrides"],
+        eval_prefill_chunk=LENGTH,
+        **kwargs,
+    )
+    if args.gpus == 1:
+        prefill(root, enumerate(prompts), model_args)
+        return
+
+    # Independent model replicas. No distributed process group or cross-device reductions.
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
+        os.environ.setdefault(name, "1")
+    torch.multiprocessing.spawn(worker, args=(root, prompts, model_args), nprocs=8)
+    merge_workers(root)
+
+
+def worker(seq, root, prompts, model_args):
+    import torch
+
+    torch.cuda.set_device(seq)
+    folder = root / f"gpu{seq}"
+    folder.mkdir()
+    prefill(folder, [(seq, prompts[seq])], model_args)
+
+
+def merge_workers(root):
+    """Concatenate in prompt order. Each private collector saw only local sequence zero."""
+    (root / "stage1").mkdir()
+    for name, count in (
+        ("prompts", 1),
+        ("dispatch", 36 * 15),
+        ("shadow", len(p1.LAYERS) * 8 * 15),
+        ("stage1/routing_diag_rank0", 36 * 8 * 15),
+    ):
+        with (root / f"{name}.jsonl").open("x") as out:
+            for seq in range(8):
+                folder = root / f"gpu{seq}"
+                rows = p1.records(folder, name)
+                require(len(rows) == count, f"incomplete {name} in {folder}")
+                for row in rows:
+                    if name in ("shadow", "stage1/routing_diag_rank0"):
+                        require(row["seq"] == 0, f"unexpected local sequence in {folder}")
+                        row["seq"] = seq
+                    print(json.dumps(row, allow_nan=False), file=out)
+
+
+def prefill(root, jobs, model_args):
+    import torch
+
+    import eval as ev
+    from litgpt.log_kv_p1 import record_prompt
+
     os.environ.update(
         LOGKV_P1_DIR=str(root),
         LOGKV_P1_SHADOW_LAYERS=",".join(map(str, p1.LAYERS)),
@@ -156,17 +218,7 @@ def collect(args):
         LOGKV_ROUTING_DIAG_NN_STRIDE="1",
         LOGKV_GATE_BOUNDARY=str(CUT),
     )
-    root.mkdir(parents=True)
-    p1.write(root / "winner.json", table)
-    p1.write(root / "boundaries.json", dict(meta, checkpoint=checkpoint, tokenizer=tok_dir, config=kwargs))
-    lm = ev.LogKVLM(
-        checkpoint,
-        tokenizer_dir=tok_dir,
-        arch_name=cfg["arch_name"],
-        config_overrides=cfg["config_overrides"],
-        eval_prefill_chunk=LENGTH,
-        **kwargs,
-    )
+    lm = ev.LogKVLM(**model_args)
     require(
         (
             lm.config.n_layer,
@@ -181,8 +233,8 @@ def collect(args):
         "expected uncapped Qwen8B K24, 2048 recent and flush",
     )
     with torch.inference_mode():
-        for seq, ids in enumerate(prompts):
-            print(f"[{seq + 1}/8] {meta['sequences'][seq]['label']} -> {root}", flush=True)
+        for seq, ids in jobs:
+            print(f"[{seq + 1}/8] pair{seq // 4 + 1}_{ORDERS[seq % 4]} -> {root}", flush=True)
             lm._set_eval_cache()
             tokens = torch.tensor(ids, device=lm.device, dtype=torch.long)
             record_prompt(tokens)
@@ -434,6 +486,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
     run = sub.add_parser("run")
+    run.add_argument(
+        "--gpus", type=int, choices=(1, 8), default=1, help="one GPU per prompt with 8, serial by default"
+    )
     run.add_argument("--table", type=Path, required=True, help="P1 winner.json")
     run.add_argument("--texts", nargs=4, type=Path, help="ordered UTF-8 sources instead of LONG_PPL_BOOKS")
     run.add_argument("--out", type=Path, required=True, help="new directory")
