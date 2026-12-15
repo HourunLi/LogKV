@@ -66,6 +66,15 @@ token 的均值（至少一个），再取分数最高的两个有效组求平�
 原错题中，若 Oracle 平均 NLL 低于 cache，报告
 `(mean_cache - mean_novelty_tok) / (mean_cache - mean_oracle)`，衡量恢复的 NLL 降幅比例。
 
+### D6 独立样本配对验证
+
+`--admission-ab --admission-score novelty_tok --held-out-from <D5.jsonl> --seed 123 --samples 64`
+沿用 D5 的 checkpoint，核对任务、长度、K、近期窗口和精确池预算。rank 0 重新生成 64 条
+`niah_single_2` 样本，按最终 prompt 的 SHA-256 检查批内唯一性和与 D5 的重叠，发现重复即停止。
+每条样本由同一张卡分别从空缓存运行原生 cache 和 D5 的纯 `novelty_tok`，不运行 Oracle。
+合并时逐条核对样本编号和哈希。输出两组答对数、救回和退化的样本编号、净增题数，
+并按 cache 原错、原对分组报告变化。`answer_nll_delta` 为 novelty_tok 减 cache，负值表示改善。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

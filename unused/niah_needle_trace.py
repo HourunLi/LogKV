@@ -33,6 +33,8 @@ from that archive. Protect each evidence span only on its first closed flush. --
 must match the number of mistakes. Reuse both archived arms for the three-way report.
 With --admission-score novelty_tok --ab-input ORACLE.jsonl, run only token novelty
 on all archived prompts and compare generation and Answer NLL by baseline correctness.
+Without --ab-input, novelty_tok runs both arms on fresh seeded prompts. Use
+--held-out-from D5.jsonl to pin the checkpoint and reject repeated prompts.
 --replay-d3 D3.jsonl runs only native prefill, comparing predictive, token novelty and
 P3 decisions from the same incoming pool at evidence admission and eviction flushes.
 Both runs use the same Alpha budget and start with an empty cache. Use --ab-input AB.jsonl
@@ -518,7 +520,7 @@ class Tracer:
         tokens = cut.token_rows[0]
         if self.admission_score == "novelty_tok":
             if centroids is None or centroid_valid is None or cues is not None or retention is not None or hybrid:
-                raise ValueError("D5 needs cluster centers and unmodified Alpha selection without cues or retention")
+                raise ValueError("novelty_tok needs cluster centers and unmodified Alpha selection without cues or retention")
             lengths = cut.length_rows[0].tolist()
             keys = k[0][:, torch.as_tensor(tokens, device=k.device)].float()
             novelty = _novelty_tok_scores(keys, lengths, centroids, centroid_valid)
@@ -835,7 +837,7 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
     tracer.answer_positions = set(value_tokens)
     tracer.evidence_positions = set(key_tokens) | tracer.answer_positions
     if gold_suffix is not None and (not key_tokens or len(answers) != 1):
-        raise ValueError("Oracle A/B requires one answer and a locatable needle key")
+        raise ValueError("Answer NLL requires one answer and a locatable needle key")
     greedy_logits = []
     tracer.span_watch_positions = {}
     for target in generation_spans:
@@ -920,14 +922,14 @@ def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate,
         }
         if gold_suffix is not None:
             if not snapshot or not tracer.selection_flushes:
-                raise RuntimeError("Oracle A/B requires an active Alpha selector and a prefill")
+                raise RuntimeError("Answer NLL requires an active Alpha selector and a prefill")
             record["evidence_per_layer"] = [row["evidence"] for row in snapshot.values()]
             if tracer.admission_score == "admission_only":
                 record["first_admission_spans"] = tracer.first_admissions
             if tracer.admission_score == "novelty_tok":
                 record["cold_flushes"] = tracer.cold_flushes
                 if tracer.cold_flushes == tracer.selection_flushes:
-                    raise RuntimeError("D5 never saw a live centroid")
+                    raise RuntimeError("novelty_tok never saw a live centroid")
             record.update(answer_nll(model, prompt_ids, gold_suffix, out[len(ids):], greedy_logits, reset))
         if generation_spans:
             record["tracked_spans"] = [
@@ -991,7 +993,8 @@ def summarize_nll(records, before, after):
 def summarize_admission_ab(records, archived=None):
     second_arm = records[0]["second_arm"] if records else "predict_key"
     d3 = second_arm == "admission_only"
-    d5 = second_arm == "novelty_tok"
+    novelty = second_arm == "novelty_tok"
+    d5 = novelty and "oracle" in records[0]
     second_key = "predict_key" if second_arm == "hybrid" else second_arm
     arms = {"cache": [r["cache"] for r in records], second_arm: [r[second_key] for r in records]}
     comparisons = [("cache", second_arm)]
@@ -1007,6 +1010,8 @@ def summarize_admission_ab(records, archived=None):
     if d5:
         heading = "D5 by prompt_hash (archived cache and Oracle, live novelty_tok)"
         arms["oracle"] = [r["oracle"] for r in records]
+    elif novelty:
+        heading = "D6 paired generation (cache vs novelty_tok)"
     if d3:
         heading = "D3 by prompt_hash (archived cache mistakes only)"
         arms["oracle"] = [r["oracle"] for r in records]
@@ -1023,7 +1028,7 @@ def summarize_admission_ab(records, archived=None):
         full = sum(len(r["value_full_layers"]) for r in results)
         total = sum(len(r["value_exact_per_layer"]) for r in results)
         print(f"  {policy}: correct={correct}/{len(records)} full_answer_prefill_layers={full}/{total}")
-        if second_arm == "oracle" or d3 or d5:
+        if second_arm == "oracle" or d3 or novelty:
             evidence = [layer for r in results for layer in r["evidence_per_layer"]]
             print(f"  {policy}: mean_answer_nll={statistics.mean(r['answer_nll'] for r in results):.6f} nats/token "
                   f"key_and_answer_full={sum(e['full'] for e in evidence)}/{total} "
@@ -1041,15 +1046,16 @@ def summarize_admission_ab(records, archived=None):
             a_layers, b_layers = set(a["value_full_layers"]), set(b["value_full_layers"])
             gained += len(b_layers - a_layers)
             lost += len(a_layers - b_layers)
-        if archived is not None or d3 or d5:
+        if archived is not None or d3 or novelty:
             print(f"{before} -> {after}")
         print(f"answers rescued={len(rescued)} {rescued} regressed={len(regressed)} {regressed} "
               f"net={len(rescued) - len(regressed):+d}")
         print(f"full_answer_prefill_layers gained={gained} lost={lost} net={gained - lost:+d}")
-        if second_arm == "oracle" or d3 or d5:
+        if second_arm == "oracle" or d3 or novelty:
             summarize_nll(records, before, after)
     if d5:
         summarize_nll(records, "oracle", second_arm)
+    if novelty:
         for baseline, label, change in ((False, "wrong", "rescued"), (True, "correct", "regressed")):
             group = [r for r in records if r["cache"]["correct"] == baseline]
             if not group:
@@ -1059,8 +1065,8 @@ def summarize_admission_ab(records, archived=None):
             means = {arm: statistics.mean(r[arm]["answer_nll"] for r in group) for arm in arms}
             print("  mean_answer_nll", " ".join(f"{k}={v:.6f}" for k, v in means.items()))
             summarize_nll(group, "cache", second_arm)
-            gap = means["cache"] - means["oracle"]
-            if not baseline and gap > 0:
+            if d5 and not baseline and means["cache"] > means["oracle"]:
+                gap = means["cache"] - means["oracle"]
                 print(f"  Oracle NLL gain recovered={(means['cache'] - means[second_arm])/gap:.2%}")
     if d3:
         remaining = [r for r in records if not r["admission_only"]["correct"]]
@@ -1097,6 +1103,14 @@ def _probe_model_paths(ev, cfg, checkpoint):
                             "Pass --checkpoint with the weights directory on this machine.")
 
 
+def admission_archive(args):
+    # Other diagnostics also call build_lm without the admission flags.
+    for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from"):
+        if path := getattr(args, name, None):
+            return path
+    return None
+
+
 def build_lm(args):
     ev = importlib.import_module("eval")
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
@@ -1118,7 +1132,7 @@ def build_lm(args):
     if isinstance(paths, OSError):
         raise paths
     checkpoint, tokenizer_dir = paths
-    if (args.replay_ab or args.ab_input or args.replay_cache_gains or args.replay_d3) and Path(checkpoint).resolve() not in {
+    if admission_archive(args) and Path(checkpoint).resolve() not in {
         p.resolve() for p in _mount_candidates(args.checkpoint)
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
@@ -1130,13 +1144,20 @@ def build_lm(args):
 def ruler_samples(args, hf_tokenizer):
     from lm_eval.tasks.ruler.niah_utils import TEMPLATE
     from lm_eval.tasks.ruler.prepare_niah import generate_samples, get_haystack
+    seed_args = {}
     if args.seed is not None:
         random.seed(args.seed)
         np.random.seed(args.seed)
+        # Some RULER versions also use a private RNG for needle generation.
+        params = inspect.signature(generate_samples).parameters
+        if "random_seed" in params:
+            seed_args["random_seed"] = args.seed
+        elif "seed" in params:
+            seed_args["seed"] = args.seed
     value_type = {"niah_single_2": "numbers", "niah_single_3": "uuids"}[args.task]
     return generate_samples(get_haystack(type_haystack="essay"), max_seq_length=args.length, template=TEMPLATE,
                             type_haystack="essay", type_needle_k="words", type_needle_v=value_type,
-                            num_samples=args.samples, TOKENIZER=hf_tokenizer)
+                            num_samples=args.samples, TOKENIZER=hf_tokenizer, **seed_args)
 
 
 def render_prompt(sample):
@@ -1144,6 +1165,17 @@ def render_prompt(sample):
         return sample["prompt"]
     prefix = sample.get("gen_prefix") or ""
     return sample["input"] + (" " + prefix if prefix else "")  # lm-eval's plain-text context
+
+
+def fresh_prompt_pairs(samples, excluded_hashes):
+    pairs = [(s["index"], hashlib.sha256(render_prompt(s).encode()).hexdigest()) for s in samples]
+    hashes = {digest for _, digest in pairs}
+    if len(hashes) != len(samples) or len({index for index, _ in pairs}) != len(samples):
+        raise ValueError("D6 requires distinct sample indices and prompt hashes")
+    overlap = hashes.intersection(excluded_hashes)
+    if overlap:
+        raise ValueError(f"D6 overlaps the previous archive by {len(overlap)} prompt hashes")
+    return set(pairs)
 
 
 def read_jsonl(path):
@@ -1554,7 +1586,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                        generate, lm._reset_eval_cache, 1 if prefill_only else args.max_new,
                        kind_of[np.asarray(ids, dtype=np.int64)])
         with torch.no_grad():
-            if args.admission_score in ("admission_only", "novelty_tok"):
+            if args.ab_input and args.admission_score in ("admission_only", "novelty_tok"):
                 original = sample["original"]
                 suffix = answer_suffix(hf_tokenizer, prompt, sample["outputs"][0])
                 _, key, value, _, _ = locate(prompt, offsets)
@@ -1610,7 +1642,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             tracer.admission_score = "cache" if paired else args.admission_score
             span_args = (dict(generation_spans=sample["generation_spans"], trace_flushes=flush_replay)
                          if generation_ab or flush_replay else {})
-            if args.admission_score == "oracle":
+            if args.admission_score in ("oracle", "novelty_tok"):
                 suffix = answer_suffix(hf_tokenizer, prompt, sample["outputs"][0])
                 span_args["gold_suffix"] = suffix
             record = trace_sample(*sample_args, **span_args)
@@ -1650,12 +1682,15 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
             alternative_layers = set(alternative["value_full_layers"])
             results = {"relax10" if generation_ab else "predict_key": alternative}
             nll_text = ""
-            if tracer.admission_score == "oracle":
+            if tracer.admission_score in ("oracle", "novelty_tok"):
                 delta = alternative["answer_nll"] - record["answer_nll"]
-                results = dict(oracle=alternative, answer_nll_delta=delta, seed=args.seed,
-                               oracle_scope="key_value_spans", evidence_positions=sorted(tracer.evidence_positions),
+                results = dict(answer_nll_delta=delta, seed=args.seed, max_new=args.max_new,
+                               evidence_positions=sorted(tracer.evidence_positions),
                                answer_suffix_ids=suffix[0], answer_start=suffix[1],
                                cluster_k_max=lm.log_kv_cluster_k_max, recent_size=lm.log_kv_recent_size)
+                results[tracer.admission_score] = alternative
+                if tracer.admission_score == "oracle":
+                    results["oracle_scope"] = "key_value_spans"
                 nll_text = f" answer_nll={record['answer_nll']:.5f}->{alternative['answer_nll']:.5f} delta={delta:+.5f}"
             if not generation_ab:
                 print(f"sample {sample['index']}: correct={int(record['correct'])}->{int(alternative['correct'])} "
@@ -1678,21 +1713,31 @@ def run_trace(args, rank, world_size):
     original = samples = timeline = None
     expected_gains = None
     expected_pairs = None
-    d5 = args.admission_score == "novelty_tok"
+    d5 = args.admission_score == "novelty_tok" and bool(args.ab_input)
+    d6 = args.admission_score == "novelty_tok" and not args.ab_input
+    excluded_hashes = set()
     oracle_replay = args.admission_score == "admission_only" or d5
-    archive_path = args.replay_ab or args.ab_input or args.replay_cache_gains or args.replay_d3
+    archive_path = admission_archive(args)
     if archive_path:
         metadata = [None]
         if rank == 0:
             original = read_jsonl(archive_path)
             required_arm = "oracle" if oracle_replay or args.replay_d3 else "predict_key"
+            if args.held_out_from:
+                required_arm = "novelty_tok"
             if not original or not {"cache", required_arm, "prompt_hash"} <= original[0].keys():
                 raise ValueError("A/B input must be a nonempty --admission-ab JSONL")
             settings = {(row["checkpoint"], row["alpha_exact_tokens"], row["task"], row["length"]) for row in original}
             if len(settings) != 1:
                 raise ValueError("A/B input requires one checkpoint, budget, task and length")
             metadata[0] = (*settings.pop(), len(original))
-            if args.replay_d3:
+            if args.held_out_from:
+                if metadata[0][2:4] != (args.task, args.length):
+                    raise ValueError("D6 task and length must match the D5 archive")
+                archived_ab_samples(original, second_arm="novelty_tok")  # Verify the archived text and hashes.
+                excluded_hashes = {row["prompt_hash"] for row in original}
+                metadata[0] = (*metadata[0][:4], args.samples)
+            elif args.replay_d3:
                 samples = archived_ab_samples(original, second_arm="admission_only")
                 if (len(samples) != args.samples or len({s["index"] for s in samples}) != args.samples
                         or any(r["cache"]["correct"] or r["oracle_scope"] != "key_value_spans" for r in original)):
@@ -1759,11 +1804,11 @@ def run_trace(args, rank, world_size):
             args.admission_ab = True  # Reuse the original A/B selection and prefill path.
 
     ev, lm = build_lm(args)
-    if (oracle_replay or args.replay_d3) and rank == 0:
+    if (oracle_replay or args.replay_d3 or args.held_out_from) and rank == 0:
         if {(r["cluster_k_max"], r["recent_size"]) for r in original} != {
             (lm.log_kv_cluster_k_max, lm.log_kv_recent_size)
         }:
-            raise ValueError("K or recent window differs from Oracle archive")
+            raise ValueError("K or recent window differs from the input archive")
     if archive_path and lm.log_kv_alpha_exact_tokens != original_budget:
         raise ValueError(f"original budget was P{original_budget}, config loaded P{lm.log_kv_alpha_exact_tokens}")
     if (args.admission_ab or args.replay_cache_gains) and (
@@ -1773,8 +1818,8 @@ def run_trace(args, rank, world_size):
         raise ValueError("A/B and cache gain replay require the standard Alpha span selector and a single prefill forward")
     if (args.replay_cache_gains or args.replay_d3) and lm.log_kv_alpha_hybrid:
         raise ValueError("cache replay requires native cache selection")
-    if args.admission_score == "oracle" and rank == 0:
-        print(f"Oracle A/B checkpoint={lm.checkpoint_dir} K={lm.log_kv_cluster_k_max} "
+    if (args.admission_score == "oracle" or d6) and rank == 0:
+        print(f"{'D6' if d6 else 'Oracle'} A/B checkpoint={lm.checkpoint_dir} K={lm.log_kv_cluster_k_max} "
               f"P={lm.log_kv_alpha_exact_tokens} recent={lm.log_kv_recent_size} "
               f"task={args.task} length={args.length} samples={args.samples} seed={args.seed}", flush=True)
     from transformers import AutoTokenizer
@@ -1790,7 +1835,7 @@ def run_trace(args, rank, world_size):
     if rank == 0:
         if samples is None:
             samples = list(ruler_samples(args, hf_tokenizer))
-            if original is not None:
+            if args.replay_ab:
                 samples = match_replay_prompts(original, samples, timeline)
         if args.replay_ab:
             print(f"Matched original prompt hashes for samples {[s['index'] for s in samples]}", flush=True)
@@ -1801,6 +1846,10 @@ def run_trace(args, rank, world_size):
                 print(f"Tracing {count} lost full-answer sample-layers", flush=True)
         elif args.admission_ab and len(samples) != args.samples:
             raise RuntimeError(f"expected {args.samples} paired samples, got {len(samples)}")
+        if d6:
+            expected_pairs = fresh_prompt_pairs(samples, excluded_hashes)
+            print(f"D6: {len(expected_pairs)} unique prompts, excluded {len(excluded_hashes)} prior hashes. "
+                  "Running cache and novelty_tok.", flush=True)
     if world_size > 1:
         shards = [samples[i::world_size] for i in range(world_size)] if rank == 0 else None
         local = [None]
@@ -1816,8 +1865,8 @@ def run_trace(args, rank, world_size):
             return
         records = sorted((record for shard in gathered for record in shard),
                          key=lambda record: (record["index"], record.get("layer", -1)))
-    elif archive_path:
-        records = list(records)  # Validate every archived sample before writing the report.
+    elif archive_path or d6:
+        records = list(records)  # Validate every pair before writing the report.
 
     if expected_gains is not None:
         validate_cache_gain_coverage(expected_gains, records)
@@ -1829,7 +1878,7 @@ def run_trace(args, rank, world_size):
     if expected_pairs is not None:
         keys = {(r["index"], r["prompt_hash"]) for r in records}
         if keys != expected_pairs or len(records) != len(expected_pairs):
-            raise RuntimeError("generation A/B must cover each selected archived prompt exactly once")
+            raise RuntimeError("generation A/B must cover each selected prompt exactly once")
     if oracle_replay:
         by_hash = {r["prompt_hash"]: r for r in original}
         for record in records:
@@ -1920,6 +1969,7 @@ def main():
                    help="also trace this both-fit sample-layer from the swap timeline")
     p.add_argument("--expected-hits", type=int, help="require this many P1024 crossovers in the swap timeline")
     p.add_argument("--ab-input", help="predict_key archive for Hybrid, cache/Oracle archive for admission_only or novelty_tok")
+    p.add_argument("--held-out-from", help="D6: use the D5 checkpoint and exclude D5 prompt hashes from fresh samples")
     p.add_argument("--prompts", help="with --replay-ab, JSONL containing the original prompt text or RULER input rows")
     p.add_argument("--first-admission-timeline", help="with --replay-ab, use a saved timeline to compare first-admission swap decisions")
     p.add_argument("--admission-score", choices=("cache", "predict_key", "hybrid", "oracle", "admission_only", "novelty_tok"),
@@ -1950,18 +2000,25 @@ def main():
         p.error("--expected-rescued-spans must be positive and requires --relax-generation-ab or --relax-flush-replay")
     if args.relax_generation_ab and args.max_new < 1:
         p.error("--relax-generation-ab requires --max-new of at least one")
-    if args.admission_score in ("admission_only", "novelty_tok") and (not args.ab_input or args.max_new < 1):
+    if args.admission_score == "admission_only" and (not args.ab_input or args.max_new < 1):
         p.error(f"{args.admission_score} requires --ab-input with the Oracle archive and positive --max-new")
+    if args.admission_score == "novelty_tok":
+        if not args.admission_ab or args.samples < 1 or args.max_new < 1:
+            p.error("novelty_tok requires --admission-ab, positive --samples and positive --max-new")
+        if not args.ab_input and args.seed is None:
+            p.error("D6 requires --seed for fresh prompts")
+    if args.held_out_from and (args.ab_input or args.admission_score != "novelty_tok"):
+        p.error("--held-out-from requires novelty_tok without --ab-input")
     if args.ab_input and not (args.admission_ab and args.admission_score in ("hybrid", "admission_only", "novelty_tok")):
         p.error("--ab-input requires --admission-ab --admission-score hybrid, admission_only or novelty_tok")
     if args.prompts and not args.replay_ab:
         p.error("--prompts requires --replay-ab")
     if args.first_admission_timeline and not args.replay_ab:
         p.error("--first-admission-timeline requires --replay-ab")
-    if (args.replay_ab or args.ab_input or args.replay_cache_gains or args.replay_d3) and args.checkpoint:
+    if admission_archive(args) and args.checkpoint:
         p.error("archived A/B runs read the exact checkpoint from the input JSONL")
     if Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains, args.replay_d3, swap_input,
+        Path(src).resolve() for src in (admission_archive(args), swap_input,
                                         args.relax_flush_replay, args.prompts, args.first_admission_timeline) if src
     }:
         p.error("--out must differ from the A/B, prompt and timeline inputs")
