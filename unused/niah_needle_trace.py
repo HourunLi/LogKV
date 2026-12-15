@@ -31,6 +31,8 @@ forcing (mean nats per answer token, excluding a standalone separator and EOS).
 With --admission-score admission_only --ab-input ORACLE.jsonl, rerun only cache mistakes
 from that archive. Protect each evidence span only on its first closed flush. --samples
 must match the number of mistakes. Reuse both archived arms for the three-way report.
+--replay-d3 D3.jsonl runs only native prefill, comparing predictive, token novelty and
+P3 decisions from the same incoming pool at evidence admission and eviction flushes.
 Both runs use the same Alpha budget and start with an empty cache. Use --ab-input AB.jsonl
 with --admission-ab --admission-score hybrid to rerun the archived prompts and compare all
 three policies by prompt hash.
@@ -133,6 +135,16 @@ def _predict_key_error(x, positions):
 
 def _predict_key_span_scores(keys, positions, lengths):
     return _top_groups(_top_quarter(_predict_key_error(keys, positions), lengths))
+
+
+def _novelty_tok_scores(x, lengths, centroids, centroid_valid):
+    if centroids is None or centroid_valid is None or not bool(centroid_valid[0].any()):
+        return None
+    c, valid = centroids[0].float(), centroid_valid[0]
+    energy = x.square().mean(-1).clamp_min(1e-12)
+    dist = energy[..., None] + c.square().mean(-1)[:, None, :] - 2 * (x @ c.transpose(1, 2)) / x.size(-1)
+    dist = dist.masked_fill(~valid[:, None, :], float("inf")).amin(-1).clamp_min(0) / energy
+    return _top_groups(_top_quarter(dist[valid.any(-1)], lengths))
 
 
 def swap_attempt_details(span, attempt, spans, old, densities):
@@ -283,6 +295,109 @@ def describe_flush_candidates(cut, selection, density, needed, diagnostics, budg
     return candidates
 
 
+def d4_decision(i, spans, old, kept, diagnostics, partial=False):
+    """Separate the local price test from the result after the entire flush."""
+    density, attempts = diagnostics["densities"], diagnostics["attempts"]
+    higher = [j for j, d in enumerate(density) if d > density[i]]
+    size = len(spans[i])
+    detail = dict(rank=1 + len(higher), tokens_needed=size + sum(len(spans[j]) for j in higher),
+                  density=density[i], total_score=density[i] * size, kept=spans[i][0] in kept)
+    if i in attempts:
+        a = attempts[i]
+        detail.update(swap_attempt_details(i, a, spans, old, density))
+        detail["attempt_rank"] = list(attempts).index(i) + 1
+        detail["capacity_ok"] = a["available"] >= size
+        price = al.consumed_swap_cost(a["cost"], a["available"], size, a["victims"], density)
+        detail.update(consumed_cost=price, consumed_margin=detail["total_score"] - price,
+                      effective_threshold=price if partial else a["cost"])
+        detail["effective_margin"] = detail["total_score"] - detail["effective_threshold"]
+    if not detail["kept"]:
+        for j, a in attempts.items():
+            if a["accepted"] and i in a["victims"]:
+                detail["evicted_by"] = dict(span=j, positions=spans[j], density=density[j],
+                                            **swap_attempt_details(j, a, spans, old, density))
+                break
+    return detail
+
+
+def d4_reason(native, incumbent):
+    if native["kept"]:
+        return "kept"
+    if incumbent:
+        return "later_eviction"
+    if native["accepted"]:
+        return "same_flush_eviction"
+    if not native["capacity_ok"]:
+        return "capacity"
+    # Hold this exact attempt's victims fixed. Earlier P3 swaps may change them in a full replay.
+    return "whole_span_threshold" if native["consumed_margin"] > 0 else "score_insufficient"
+
+
+def d4_components(keys, values, centroids, valid):
+    """Reference decomposition on the same top two KV groups as Beta scoring."""
+    def distortion(x):
+        energy = x.square().mean((1, 2))
+        return (energy - x.mean(1).square().mean(-1)).clamp_min(0) / energy.clamp_min(1e-12)
+
+    variance = (distortion(keys) + distortion(values)) * .5
+    distance = (keys.mean(1)[:, None] - centroids[0].float()).square().mean(-1)
+    nearest = distance.masked_fill(~valid[0], torch.inf).amin(-1)
+    ratio = torch.where(valid[0].any(-1), nearest, 0.) / keys.square().mean((1, 2)).clamp_min(1e-12)
+    beta = ratio / (1 + ratio)
+    groups = (variance + beta).topk(min(2, len(variance))).indices
+    return dict(distortion=float(variance[groups].mean()), beta_novelty=float(beta[groups].mean()))
+
+
+def d4_flush(tracer, cut, k, v, host, budget, sink_tokens, centroids, valid, end, old_positions):
+    trace = []
+    native = al.choose_spans(cut, host, budget, sink_tokens, diagnostics=trace)
+    kept = set(native.positions[0])
+    tokens, old = cut.token_rows[0], cut.old_rows[0]
+    lengths = cut.length_rows[0].tolist()
+    positions = cut.positions[0][tokens]
+    spans = [p.tolist() for p in np.split(positions, np.cumsum(lengths)[:-1])]
+    evidence = tracer.evidence_positions
+    # Pending tails are already mandatory. Observe the first closed decision and any later loss.
+    targets = [i for i, span in enumerate(spans) if cut.closed_rows[0][i] and not evidence.isdisjoint(span)
+               and (not old[i] or span[0] not in kept)]
+    if not targets:
+        return native
+    layer = tracer.layer_of[id(tracer.current)]
+    x = k[0][:, torch.as_tensor(tokens, device=k.device)].float()
+    starts = np.cumsum(lengths) - lengths
+    predict = _predict_key_span_scores(x, positions, lengths).cpu().tolist()
+    novelty = _novelty_tok_scores(x, lengths, centroids, valid)
+    policies = {"predict_key": predict, "p3": host}
+    if novelty is not None:
+        policies["novelty_tok"] = novelty.cpu().tolist()
+
+    rows = []
+    for i in targets:
+        detail = d4_decision(i, spans, old, kept, trace[0])
+        block = slice(starts[i], starts[i] + lengths[i])
+        values = v[0][:, torch.as_tensor(tokens[block], device=v.device)].float()
+        parts = d4_components(x[:, block], values, centroids, valid)
+        rows.append(dict(span=i, positions=spans[i], length=lengths[i], incumbent=bool(old[i]),
+                         key_positions=sorted((evidence - tracer.answer_positions).intersection(spans[i])),
+                         answer_positions=sorted(tracer.answer_positions.intersection(spans[i])),
+                         **parts, cache_score=host[i], reason=d4_reason(detail, old[i]), cache=detail))
+    effects = {}
+    for name, scores in policies.items():
+        diag = []
+        alt = al.choose_spans(cut, scores, budget, sink_tokens, diagnostics=diag, replay_partial_cost=name == "p3")
+        selected = set(alt.positions[0])
+        for row in rows:
+            row[name] = d4_decision(row["span"], spans, old, selected, diag[0], partial=name == "p3")
+        added, lost = selected - kept, kept - selected
+        effects[name] = dict(
+            other_added=sum(p[0] in added and evidence.isdisjoint(p) for p in spans),
+            other_lost=sum(p[0] in lost and evidence.isdisjoint(p) for p in spans),
+            evidence_gained=sorted(added & evidence), evidence_lost=sorted(lost & evidence),
+            displaced_old_positions=sorted(lost.intersection(old_positions)))
+    tracer.d4[layer].append(dict(flush_end=end, candidates=len(spans), targets=rows, effects=effects))
+    return native
+
+
 class Tracer:
     """Wraps Alpha selection; records needle ranks and optionally forces the needle in."""
 
@@ -301,6 +416,7 @@ class Tracer:
         self.answer_positions = set()
         self.evidence_positions = set()
         self.first_admissions = 0
+        self.d4 = None
         self.admission_targets = {}
         self.admission_decisions = {}
         self.layer_of: dict[int, int] = {}
@@ -375,7 +491,9 @@ class Tracer:
                     return select(*args, hybrid=hybrid, **kwargs)
             if tracer.admission_ab:
                 tracer.selection_flushes += 1
-                if tracer.admission_score == "cache" and not tracer.watches_flush(new_positions[0]):
+                observe = tracer.d4 is not None and not (tracer.evidence_positions.isdisjoint(new_positions[0])
+                                                         and tracer.evidence_positions.isdisjoint(old_positions[0]))
+                if tracer.admission_score == "cache" and not observe and not tracer.watches_flush(new_positions[0]):
                     return select(*args, hybrid=False, **kwargs)
             return tracer.select(*args, hybrid=hybrid, **kwargs)
 
@@ -430,6 +548,11 @@ class Tracer:
             order_scores = predict  # cache values the swaps; predict_key only orders attempts
         if cues is not None:
             host = al.add_cue_values(cut, host, *cues)
+        if self.d4 is not None:
+            if not beta_novelty or cues is not None or retention is not None:
+                raise ValueError("D4 requires native Beta scoring without cues or a retention head")
+            return d4_flush(self, cut, k, v, host, budget, sink_tokens, centroids, centroid_valid,
+                            int(max(new_positions[0])), old_positions[0])
         if oracle:
             positions = cut.positions[0][tokens]
             spans = np.split(positions, np.cumsum(cut.length_rows[0])[:-1])
@@ -523,12 +646,9 @@ class Tracer:
             scores["variance"] = variance.float()
         else:
             scores["variance"] = scores["cache"]
-        if centroids is not None and centroid_valid is not None and bool(centroid_valid[0].any()):
-            c, valid = centroids[0].float(), centroid_valid[0]
-            energy = x.square().mean(-1).clamp_min(1e-12)
-            dist = energy[..., None] + c.square().mean(-1)[:, None, :] - 2 * (x @ c.transpose(1, 2)) / x.size(-1)
-            dist = dist.masked_fill(~valid[:, None, :], float("inf")).amin(-1).clamp_min(0) / energy
-            scores["novelty_tok"] = _top_groups(_top_quarter(dist, lengths))
+        novelty = _novelty_tok_scores(x, lengths, centroids, centroid_valid)
+        if novelty is not None:
+            scores["novelty_tok"] = novelty
         if layer in self.instruction_keys:
             sim = torch.nn.functional.normalize(x, dim=-1) @ self.instruction_keys[layer].transpose(1, 2)
             scores["instruction"] = _top_groups(_top_quarter(sim.amax(-1), lengths))
@@ -955,7 +1075,7 @@ def build_lm(args):
     if isinstance(paths, OSError):
         raise paths
     checkpoint, tokenizer_dir = paths
-    if (args.replay_ab or args.ab_input or args.replay_cache_gains) and Path(checkpoint).resolve() not in {
+    if (args.replay_ab or args.ab_input or args.replay_cache_gains or args.replay_d3) and Path(checkpoint).resolve() not in {
         p.resolve() for p in _mount_candidates(args.checkpoint)
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
@@ -1270,6 +1390,87 @@ def match_replay_prompts(original, candidates, timeline=None):
                  original=row, lost_layers=layers, first_admission=first) for row, layers, first in losses]
 
 
+@torch.inference_mode()
+def replay_d3_prefill(lm, tracer, source, ids, prompt, offsets):
+    _, key, answer, value, _ = locate(prompt, offsets)
+    evidence = set(key + answer)
+    if (not key or not answer or [value] != source["target"]
+            or sorted(evidence) != source["evidence_positions"]):
+        raise ValueError(f"sample {source['index']}: key or answer differs from D3")
+    tracer.answer_positions = set(answer)
+    tracer.evidence_positions = evidence
+    blocks = lm.model.transformer.h
+    tracer.d4 = [[] for _ in blocks]
+    tracer.selection_flushes = 0
+    lm._set_eval_cache()
+    tracer.install(lm.model)
+    layers = []
+    try:
+        x = torch.as_tensor(ids, device=next(lm.model.parameters()).device)
+        lm.model(x[None], torch.arange(len(ids), device=x.device),
+                 input_pos_maxp1=len(ids), lm_head_start=len(ids) - 1)
+        if not tracer.selection_flushes:
+            raise RuntimeError("D4 requires an active Alpha selector")
+        for layer, block in enumerate(blocks):
+            cache = block.attn.kv_cache
+            recent = set(cache._recent_pos_host[0][:cache.recent_count])
+            positions = evidence.intersection(recent.union(cache._alpha_positions[0]))
+            flushes = tracer.d4[layer]
+            events = [r for f in flushes for r in f["targets"]]
+            lost = {p for r in events if not r["cache"]["kept"] for p in r["positions"] if p in evidence}
+            if lost != evidence - positions:
+                raise RuntimeError(f"sample {source['index']} layer {layer}: unaccounted evidence loss")
+            reasons = sorted({r["reason"] for r in events if not r["cache"]["kept"]})
+            layers.append(dict(layer=layer, flushes=flushes, loss_reasons=reasons,
+                               exact_positions=sorted(positions), recent_positions=sorted(evidence & recent),
+                               answer_exact=len(positions.intersection(answer)), evidence=evidence_stats(cache, evidence)))
+        baseline = source["cache"]
+        if ([r["answer_exact"] for r in layers] != baseline["value_exact_per_layer"]
+                or [r["evidence"] for r in layers] != baseline["evidence_per_layer"]):
+            raise RuntimeError(f"sample {source['index']}: native prefill did not reproduce archived cache retention")
+    finally:
+        tracer.d4 = None
+        lm._reset_eval_cache()
+    return dict(index=source["index"], prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(),
+                task=source["task"], length=source["length"], tokens=len(ids), checkpoint=lm.checkpoint_dir,
+                alpha_exact_tokens=lm.log_kv_alpha_exact_tokens, cluster_k_max=lm.log_kv_cluster_k_max,
+                recent_size=lm.log_kv_recent_size, key_positions=key, answer_positions=answer, layers=layers)
+
+
+def summarize_d4(records):
+    layers = [layer for r in records for layer in r["layers"]]
+    flushes = [f for layer in layers for f in layer["flushes"]]
+    events = [t for f in flushes for t in f["targets"]]
+    first = [t for t in events if not t["incumbent"]]
+    print(f"D4 native prefill: prompts={len(records)} layers={len(layers)}")
+    print("Layer outcomes (key + answer):", dict(Counter(
+        "+".join(layer["loss_reasons"]) or ("kept" if layer["flushes"] else "recent_or_pending")
+        for layer in layers)))
+    print(f"First closed spans={len(first)}:", dict(Counter(t["reason"] for t in first)))
+    print(f"Later evicted spans={len(events) - len(first)}")
+    print("Prompts affected by each loss reason:", dict(Counter(
+        reason for r in records for reason in {x for layer in r["layers"] for x in layer["loss_reasons"]})))
+    rejected = [t for t in first if not t["cache"]["kept"]]
+    print("First misses with cache tokens_needed within budget:",
+          sum(t["cache"]["tokens_needed"] <= records[0]["alpha_exact_tokens"] for t in rejected), "/", len(rejected))
+    for name in ("predict_key", "novelty_tok", "p3"):
+        comparable = [t for t in first if name in t]
+        gained = [t for t in comparable if not t["cache"]["kept"] and t[name]["kept"]]
+        lost = sum(t["cache"]["kept"] and not t[name]["kept"] for t in comparable)
+        evicted = [t for t in events if t["incumbent"] and name in t]
+        changes = [f["effects"][name] for f in flushes if name in f["effects"]]
+        gain_prompts = sum(any(not t["incumbent"] and not t["cache"]["kept"] and name in t and t[name]["kept"]
+                               for layer in r["layers"] for f in layer["flushes"] for t in f["targets"])
+                           for r in records)
+        print(f"{name}: comparable_first={len(comparable)}/{len(first)} gained={len(gained)} lost={lost} "
+              f"net={len(gained)-lost:+d} prompts_with_gain={gain_prompts} "
+              f"prevented_later_evictions={sum(t[name]['kept'] for t in evicted)}/{len(evicted)} "
+              f"gains_by_reason={dict(Counter(t['reason'] for t in gained))}")
+        print(f"  observed_flushes={len(changes)} other_spans_added={sum(c['other_added'] for c in changes)} "
+              f"other_spans_lost={sum(c['other_lost'] for c in changes)} "
+              f"displaced_old_tokens={sum(len(c['displaced_old_positions']) for c in changes)}")
+
+
 def trace_records(args, ev, lm, hf_tokenizer, samples):
     generation_ab = bool(args.relax_generation_ab)
     flush_replay = bool(args.relax_flush_replay)
@@ -1291,13 +1492,16 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
     for sample in samples:
         prompt = render_prompt(sample)
         ids = lm.tokenizer.encode(prompt).tolist()
-        if (args.replay_ab or args.ab_input or args.replay_cache_gains) and len(ids) != sample["original"]["tokens"]:
+        if "original" in sample and len(ids) != sample["original"]["tokens"]:
             raise ValueError(f"sample {sample['index']}: tokenizer did not reproduce original token count")
         encoded = hf_tokenizer(prompt, add_special_tokens=False, return_offsets_mapping=True)
         shift = len(ids) - len(encoded["input_ids"])
         if shift < 0 or ids[shift:] != list(encoded["input_ids"]):
             raise RuntimeError("the eval tokenizer and the HF tokenizer disagree on this prompt")
         offsets = [(0, 0)] * shift + [tuple(o) for o in encoded["offset_mapping"]]
+        if args.replay_d3:
+            yield replay_d3_prefill(lm, tracer, sample["original"], ids, prompt, offsets)
+            continue
         prefill_only = args.replay_ab or (args.replay_cache_gains and not generation_ab)
         sample_args = (lm.model, tracer, ids, offsets, prompt, sample["outputs"], lm.tokenizer.decode,
                        generate, lm._reset_eval_cache, 1 if prefill_only else args.max_new,
@@ -1427,19 +1631,26 @@ def run_trace(args, rank, world_size):
     expected_gains = None
     expected_pairs = None
     d3 = args.admission_score == "admission_only"
-    archive_path = args.replay_ab or args.ab_input or args.replay_cache_gains
+    archive_path = args.replay_ab or args.ab_input or args.replay_cache_gains or args.replay_d3
     if archive_path:
         metadata = [None]
         if rank == 0:
             original = read_jsonl(archive_path)
-            required_arm = "oracle" if d3 else "predict_key"
+            required_arm = "oracle" if d3 or args.replay_d3 else "predict_key"
             if not original or not {"cache", required_arm, "prompt_hash"} <= original[0].keys():
                 raise ValueError("A/B input must be a nonempty --admission-ab JSONL")
             settings = {(row["checkpoint"], row["alpha_exact_tokens"], row["task"], row["length"]) for row in original}
             if len(settings) != 1:
                 raise ValueError("A/B input requires one checkpoint, budget, task and length")
             metadata[0] = (*settings.pop(), len(original))
-            if d3:
+            if args.replay_d3:
+                samples = archived_ab_samples(original, second_arm="admission_only")
+                if (len(samples) != args.samples or len({s["index"] for s in samples}) != args.samples
+                        or any(r["cache"]["correct"] or r["oracle_scope"] != "key_value_spans" for r in original)):
+                    raise ValueError("D4 requires exactly --samples distinct D3 cache mistakes with key/value protection")
+                expected_pairs = {(r["index"], r["prompt_hash"]) for r in original}
+                print("D4 verified D3 prompt hashes for samples", sorted(r["index"] for r in original), flush=True)
+            elif d3:
                 samples = oracle_misses(original, args.samples)
                 expected_pairs = {(s["index"], s["original"]["prompt_hash"]) for s in samples}
                 metadata[0] = (*metadata[0][:4], len(samples))
@@ -1491,7 +1702,7 @@ def run_trace(args, rank, world_size):
             args.admission_ab = True  # Reuse the original A/B selection and prefill path.
 
     ev, lm = build_lm(args)
-    if d3 and rank == 0:
+    if (d3 or args.replay_d3) and rank == 0:
         if {(r["cluster_k_max"], r["recent_size"]) for r in original} != {
             (lm.log_kv_cluster_k_max, lm.log_kv_recent_size)
         }:
@@ -1503,8 +1714,8 @@ def run_trace(args, rank, world_size):
         or lm.log_kv_gamma_query_pool_tokens or lm.log_kv_gamma_surprisal
     ):
         raise ValueError("A/B and cache gain replay require the standard Alpha span selector and a single prefill forward")
-    if args.replay_cache_gains and lm.log_kv_alpha_hybrid:
-        raise ValueError("--replay-cache-gains requires native cache selection")
+    if (args.replay_cache_gains or args.replay_d3) and lm.log_kv_alpha_hybrid:
+        raise ValueError("cache replay requires native cache selection")
     if args.admission_score == "oracle" and rank == 0:
         print(f"Oracle A/B checkpoint={lm.checkpoint_dir} K={lm.log_kv_cluster_k_max} "
               f"P={lm.log_kv_alpha_exact_tokens} recent={lm.log_kv_recent_size} "
@@ -1576,7 +1787,9 @@ def run_trace(args, rank, world_size):
             out.write(json.dumps(record) + "\n")
             out.flush()
             saved.append(record)
-    if args.relax_flush_replay:
+    if args.replay_d3:
+        summarize_d4(saved)
+    elif args.relax_flush_replay:
         summarize_relax_flush_replay(saved)
     elif args.relax_generation_ab:
         summarize_relax_generation_ab(saved)
@@ -1628,6 +1841,7 @@ def main():
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--admission-ab", action="store_true", help="compare cache with the selected second arm")
+    mode.add_argument("--replay-d3", help="D4 native prefill and same-state selection diagnostics from D3 JSONL")
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
     mode.add_argument("--replay-cache-gains", help="record cache-only prefill ranks where predict_key alone kept the full answer")
     p.add_argument("--expected-gain-layers", type=int, help="require this many sample-layers with --replay-cache-gains")
@@ -1652,6 +1866,8 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    if args.replay_d3 and (args.oracle != "none" or args.admission_score != "cache"):
+        p.error("--replay-d3 requires native cache scoring without Oracle protection")
     if args.admission_score == "oracle" and (not args.admission_ab or args.samples < 1 or args.max_new < 1):
         p.error("oracle requires --admission-ab, positive --samples and positive --max-new")
     if (args.admission_ab or args.replay_ab or args.replay_cache_gains) and args.oracle != "none":
@@ -1679,10 +1895,10 @@ def main():
         p.error("--prompts requires --replay-ab")
     if args.first_admission_timeline and not args.replay_ab:
         p.error("--first-admission-timeline requires --replay-ab")
-    if (args.replay_ab or args.ab_input or args.replay_cache_gains) and args.checkpoint:
+    if (args.replay_ab or args.ab_input or args.replay_cache_gains or args.replay_d3) and args.checkpoint:
         p.error("archived A/B runs read the exact checkpoint from the input JSONL")
     if Path(args.out).resolve() in {
-        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains, swap_input,
+        Path(src).resolve() for src in (args.replay_ab, args.ab_input, args.replay_cache_gains, args.replay_d3, swap_input,
                                         args.relax_flush_replay, args.prompts, args.first_admission_timeline) if src
     }:
         p.error("--out must differ from the A/B, prompt and timeline inputs")

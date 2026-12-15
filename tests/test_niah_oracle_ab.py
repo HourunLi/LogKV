@@ -132,3 +132,51 @@ def test_oracle_summary_separates_generation_and_nll(capsys):
     assert "answers rescued=1 [4] regressed=1 [9] net=+0" in output
     assert "oracle: mean_answer_nll=1.500000" in output
     assert "mean=-0.500000 median=-1.000000 improved=2 tied=0 worse=1" in output
+
+
+def test_d4_keeps_native_selection_and_prices_only_consumed_slots():
+    # A(32, .55) and B(16, .66) fill P48. C(16, .9) fails the full price
+    # of A but passes P3. Neither replay can change the returned live pool.
+    old = list(range(48))
+    cut = trace.al.cut_spans([[(32, True), (16, True)]], [old], [list(range(48, 64))],
+                             [[False] * 15 + [True]], 48, 32)
+    cache = object()
+    tracer = SimpleNamespace(current=cache, layer_of={id(cache): 0}, d4=[[]],
+                             evidence_positions={48, 49}, answer_positions={49})
+    k = torch.ones(1, 2, 64, 4)
+    c = torch.zeros(1, 2, 2, 4)
+    valid = torch.ones(1, 2, 2, dtype=torch.bool)
+    native = trace.d4_flush(tracer, cut, k, k, [.5, .6, .9], 48, 0, c, valid, 63, old)
+    assert native.positions == [old]
+    event, = tracer.d4[0]
+    target, = event["targets"]
+    assert target["reason"] == "whole_span_threshold"
+    assert target["cache"]["score_margin"] == pytest.approx(-3.2)
+    assert target["cache"]["consumed_margin"] == pytest.approx(5.6)
+    assert target["p3"]["effective_threshold"] == pytest.approx(8.8)
+    assert target["p3"]["kept"] and not target["cache"]["kept"]
+    assert event["effects"]["p3"]["displaced_old_positions"] == list(range(32))
+    assert target["key_positions"] == [48] and target["answer_positions"] == [49]
+    assert target["beta_novelty"] == pytest.approx(.5)
+    assert "predict_key" in target and "novelty_tok" in target
+    assert trace.al.consumed_swap_cost(8., 7, 5, [0, 1], [1., 2.]) == 4.
+    with pytest.raises(ValueError, match="diagnostic replay"):
+        trace.al.choose_spans(cut, [.5, .6, .9], 48, replay_partial_cost=True)
+
+
+def test_d4_separates_weak_scores_capacity_and_eviction_timing():
+    assert trace.d4_reason(dict(kept=False, accepted=False, capacity_ok=True,
+                                consumed_margin=0.), False) == "score_insufficient"
+    assert trace.d4_reason(dict(kept=False, accepted=False, capacity_ok=False), False) == "capacity"
+    assert trace.d4_reason(dict(kept=False, accepted=True), False) == "same_flush_eviction"
+    assert trace.d4_reason(dict(kept=False), True) == "later_eviction"
+    assert trace.d4_reason(dict(kept=True), False) == "kept"
+
+
+def test_d4_novelty_skips_cold_start_and_ignores_empty_groups():
+    keys = torch.ones(2, 2, 4)
+    centers = torch.zeros(1, 2, 1, 4)
+    valid = torch.zeros(1, 2, 1, dtype=torch.bool)
+    assert trace._novelty_tok_scores(keys, [2], centers, valid) is None
+    valid[0, 1, 0] = True
+    assert trace._novelty_tok_scores(keys, [2], centers, valid).tolist() == [1.]

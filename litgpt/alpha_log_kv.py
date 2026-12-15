@@ -986,11 +986,20 @@ def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid
     return scores
 
 
-def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, diagnostics=None, swap_cost_factors=None):
+def consumed_swap_cost(loss, available, length, victims, density):
+    """P3 diagnostic price. Only the last whole victim can supply surplus slots."""
+    surplus = max(0, available - length)
+    return loss - surplus * density[victims[-1]] if victims else loss
+
+
+def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, diagnostics=None, swap_cost_factors=None,
+                 replay_partial_cost=False):
     """Bounded whole-span greedy. host_scores value both sides of every swap; order_scores,
     when given, only set the order candidates are tried (otherwise the value order is used).
     Optional diagnostics record the actual per-row swap attempts. In a counterfactual replay,
     swap_cost_factors scales only the incoming candidate's acceptance threshold."""
+    if replay_partial_cost and (diagnostics is None or swap_cost_factors is not None):
+        raise ValueError("partial cost is for diagnostic replay only, without swap discounts")
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
     for positions, tokens, lengths, old_spans, closed_spans in zip(
@@ -1036,6 +1045,8 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
                     if available >= length:
                         break
             threshold = loss if swap_cost_factors is None else loss * swap_cost_factors[offset + i]
+            if replay_partial_cost:
+                threshold = consumed_swap_cost(loss, available, length, remove, density)
             accepted = available >= length and (not remove or density[i] * length > threshold)
             if diagnostics is not None:
                 attempts[i] = dict(room=room, available=available, victims=remove, cost=loss, accepted=accepted)
