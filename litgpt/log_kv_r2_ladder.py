@@ -162,6 +162,7 @@ populates a summary from a live cache lands with step A once equivalence passes.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 
 # ---------------------------------------------------------------------------
@@ -773,7 +774,7 @@ def _cpu_state(cache):
     return SimpleNamespace(shared_tier=True, **{n: getattr(cache, n).detach().cpu() for n in fields.split()})
 
 
-def _distortion(state, positions, blocks):
+def _distortion(state, positions, blocks, boundary=None):
     """Direct member SSE, including singletons. The copy pool is checked separately."""
     import numpy as np
 
@@ -782,12 +783,30 @@ def _distortion(state, positions, blocks):
     weights = np.asarray(state.masses, dtype=np.int64)
     starts = np.cumsum(weights) - weights
     result = {}
+    if boundary is not None:
+        # Use recovered members, not the slot range (different owners interleave).
+        prefix = np.asarray(members) < boundary
+        left = np.add.reduceat(prefix.astype(np.int64), starts)
+        mixed = np.flatnonzero((left > 0) & (left < weights))
+        result.update(prefix_mass=int(prefix.sum()), suffix_mass=int((~prefix).sum()),
+                      mixed_summaries=len(mixed), mixed_mass=int(weights[mixed].sum()))
     for key, col in (("k", 0), ("v", 1)):
         x = np.concatenate([pair[col] for pair in blocks])[idx].astype(np.float64)
         mu = np.add.reduceat(x, starts, axis=0) / weights[:, None]
         stored = np.asarray([getattr(row, "vec_" + key) for row in state.summaries], dtype=np.float64)
         ideal = float(np.square(x - np.repeat(mu, weights, axis=0)).sum())
-        realized = float(np.square(x - np.repeat(stored, weights, axis=0)).sum())
+        residual = np.square(x - np.repeat(stored, weights, axis=0))
+        realized = float(residual.sum())
+        if boundary is not None:
+            per_token = residual.sum(axis=1)
+            result["prefix_" + key] = float(per_token[prefix].sum())
+            result["suffix_" + key] = float(per_token[~prefix].sum())
+            # Sorted members within each summary. Ward uses raw means, not decoded INT8.
+            ward = 0.0
+            for i in mixed:
+                a, n, w = starts[i], left[i], weights[i]
+                ward += ward_increment(n, w - n, x[a:a+n].mean(0), x[a+n:a+w].mean(0))
+            result["mix_" + key] = float(ward)
         surplus = float((weights[:, None] * np.square(mu - stored)).sum())
         if not np.isclose(ideal + surplus, realized, rtol=1e-9, atol=1e-8):
             raise ValueError("ladder SSE decomposition failed")
@@ -849,7 +868,7 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         emit("shadow", dict(layer=prod._p1_layer, g=g, seq=prod._p1_seq, flush=len(raw[g])-1,
                             match=True, mass=sum(a.masses), private=a.private_ladder_occupancy,
                             shared=a.shared_tier_occupancy, copies=a.copy_pool_occupancy,
-                            **_distortion(a, index, raw[g])))
+                            **_distortion(a, index, raw[g], int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None)))
 
 
 def to_json(reports: list[LadderDistortionReport], path: str) -> None:

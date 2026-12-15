@@ -689,8 +689,49 @@ python logkv_p1.py resume "$E" --warm-seed 1.75
 
 ### 文档边界路由压力门控
 
+#### B-only 32K 交叉实验
+
+从仓库根目录运行，单进程、单卡、batch=1。沿用 P1 的 K12 CPT 权重、K24、P=1024 per-token、INT8 共享顶层和
+已有 `winner.json`，固定直连平方半径 `s_h`，关闭提前停止播种。只跑 B，8 次 prefill，不解码。输出目录必须是新目录。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash diag.sh logkv_boundary_gate.py run \
+  --table out/logkv_p1/matrix_jpw1m7mp/winner.json --out out/gate_b32k
+
+# 已采完时可单独重算报告，无需 GPU 或模型
+python logkv_boundary_gate.py report out/gate_b32k
+```
+
+默认读取 `LONG_PPL_BOOKS`，未设置时用评测 YAML 的 `long_ppl_books`。支持离线 Parquet、JSONL 或目录。
+按文件名和记录顺序取最多 8 篇满足长度的不同长文，按前 32768 个 token 的加权词频余弦相似度，先取相似度最低的一对，
+再从剩余文档取最高的一对。词汇相似度只能近似反映主题。已有指定材料时，在 run 命令后加
+`--texts A.txt B.txt C.txt D.txt`，UTF-8，每篇至少 32768 tokens，依次配成两对。分词后从 16384 切分，
+直接拼接 token，不插分隔符。每对按 AA、AB、BB、BA 构造前半篇与后半篇的组合，AA 和 BB 也在相同位置标记对照切点。
+`boundaries.json` 记录来源、片段哈希、输入哈希和 checkpoint。先检查同前缀分配、边界前路由状态和满簇条件。
+
+每条归档 15 批，0 为冷启动，1–7 为前缀基准，8–14 对应 d=0–6，最后 2048 个 token 留在 recent。
+36 层逐组记录 Torch 参考路由的 pre-RoPE K 几何，每批使用相同查询偏移采样 NN。四类互斥事件依次为赢家未变、
+换赢家仍直连、失去直连、换赢家且原本也无法直连。`threshold_band` 为最近语义平方距离落入
+`(s_h − η, s_h]` 的比例。`novel_frac` 统计超过 `1.75 s_h` 的比例，`conditional_excess` 为超出部分除以
+`s_h` 后的条件均值，无超限成员时记 NA。这些指标描述满簇时的压力，不能直接预测 F 的开簇数。
+
+- `gate_report.txt` 分两对列出各指标随 d 的变化，末列检查 AA、BB 在 d=0 相对本身前缀中位数的变化。
+- `crossed.csv` 按文档对、层和 d 汇总，`crossed_lane.csv` 保留每组原始四值、两个方向及交叉效应。
+  路由和旧成员误差比较 AB 对 AA、BA 对 BB，新成员误差按相同后缀比较 AB 对 BB、BA 对 AA。
+  正距离及每 token SSE 取两个比值的几何平均再报相对变化（%），非正值不做对数比较。比例用百分点（pp），
+  超额距离用归一化差（delta）。先在组内算交叉效应，再取中位数，n/total 为有效组数与总数。组间相关，只作描述。
+- `ladder_by_source.csv` 记录 0、8、16、24、32 层每次归档后的累计快照。按实际摘要成员拆分前后缀质量、
+  post-RoPE K 与 V 的实际重建 SSE 和每 token SSE，副本池不重复计入。混合摘要另报数量、覆盖质量和
+  `mix_k/v`，即按切点拆成两组真实均值可减少的理想 SSE，逐摘要计算
+  `n1 n2 / (n1+n2) × ||μ1−μ2||²` 再求和。`mix_*_share` 为其占理想 SSE 的比例。该量未计额外槽位成本。
+
+观察路由压力恢复后旧成员的误差是否仍升高，同时查看新成员误差和混合代价，再决定是否做容量回收实验。
+第 0 层作为词汇差异参考。两对文档用于初筛，无法确定泛化收益。
+
+#### 通用 Stage 1 分析
+
 [`analyze_boundary_gate.py`](analyze_boundary_gate.py) 读取 [Stage 1 记录](litgpt/log_kv_routing_diag.py)和一份文档边界元数据，
-判断簇位已满时文档边界是否产生可测的路由压力：若没有，预留簇位也无从捕捉，可以先不跑预留相关的实验组。
+判断簇位已满时文档边界是否产生可测的路由压力。该入口会汇总不同序列，交叉实验应使用上面的专用报告。
 只用记录和边界文件，不导入 `litgpt` 或 torch，同一分析可复用于不同路由策略和序列长度。[回归测试](tests/test_boundary_gate.py)用合成记录覆盖分类、两个基准和拒绝条件。
 
 ```bash
@@ -714,8 +755,8 @@ python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <bound
 缺少这两个字段的旧记录照常分析，只按 `(K_max, seed_stop)` 认定。
 
 **限制**　最近邻字段每 `LOGKV_ROUTING_DIAG_NN_STRIDE` 个 flush 写一次（默认 4），文档只有几个 flush 时该步长
-可能整体错开基准窗口，`nn_p50_n` 无法配对，门控采集时把步长设为 1。32K、2048 的 flush 粒度共 16 个 flush，
-8K 文档各 4 个，默认 `horizon=2` 时稳态只有 `d ∈ {2, 3}`。`--require-saturated` 在存在未满簇位的 warm flush 时直接失败。
+可能整体错开基准窗口，`nn_p50_n` 无法配对，门控采集时把步长设为 1。32K、2048 recent 和 2048 的 flush 粒度共归档
+15 批，四篇 8K 文档分别为 4/4/4/3 批。`--require-saturated` 在存在未满簇位的 warm flush 时直接失败。
 
 ### 下一步与 P2 启动条件
 

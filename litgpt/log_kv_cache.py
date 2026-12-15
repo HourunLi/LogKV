@@ -3174,7 +3174,7 @@ class LogStructuredKVCache(nn.Module):
             n_winner = lanes(self.n_total).gather(-1, winner).float()
             direct = direct & ((n_winner + 1.0) <= cap)
         if trace is not None:
-            trace.update(cost=cost, winner=winner, s_winner=s_winner, direct=direct)
+            trace.update(cost=cost, winner=winner, s_winner=s_winner, direct=direct, semantic=semantic)
         return winner, s_winner, direct
 
     def _semantic_join_or_segment(

@@ -3,8 +3,8 @@
 
 Reads Stage 1 routing records (``litgpt/log_kv_routing_diag.py``, one JSONL per rank) plus a
 document-boundary metadata file, and asks one question: **under a fully occupied cluster budget,
-does a document boundary produce measurable routing pressure?** If it does not, reserved capacity
-has nothing to capture and the reservation arms need not be run.
+does a document boundary produce measurable routing pressure?** For paired 32K runs including
+source-attributed ladder error, use logkv_boundary_gate.py report instead.
 
 No model, GPU or ``litgpt`` import: the records and the boundary file are the whole input, so the
 same analysis serves any routing policy (``seed_stop`` on or off, any ``K_max``) and any length.
@@ -374,8 +374,7 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("boundary_gate"), help="output directory")
     ap.add_argument("--horizon", type=int, default=2,
                     help="flushes after a boundary still called post<d>; d >= horizon is steady state (default 2). "
-                         "A 32K input at 2048-token flushes gives 16 flushes, so 8K documents are 4 flushes each "
-                         "and only d in {2, 3} is steady state at the default")
+                         "32K with 2048 recent and 2048-token flushes archives 15 flushes (4/4/4/3 for 8K documents)")
     ap.add_argument("--ref-window", type=int, default=2,
                     help="steady-state flushes before a boundary used as the local anchor (default 2)")
     ap.add_argument("--sustained", type=float, default=1.10, help="median ratio above which pressure counts as raised (default 1.10)")
@@ -466,7 +465,7 @@ def main() -> None:
         say()
         say(f"Paired within-lane ratio to {note}.")
         say("d=-1 mixed flush, d=0 first whole flush of the new document. ratio p10/50/90, frac_up, sign p.")
-        say("The sign test reads direction only -- weigh it against delta50.")
+        say("The sign test describes direction across correlated lanes. Read it alongside delta50.")
         for metric in METRICS:
             rows = [r for r in agg if r["anchor"] == anchor and r["scope"] == "all" and r["metric"] == metric]
             if not rows:
@@ -483,8 +482,7 @@ def main() -> None:
     for metric in PRESSURE:
         call, why = verdict(agg, metric, opt.sustained, "pre")
         say(f"  {metric:<16} {call:<24} {why}")
-    say("A 'no spike' on orphan_frac and sw_p50_n means a boundary creates no routing pressure the")
-    say("existing centres cannot absorb: reserved capacity would have nothing to capture here.")
+    say("Routing recovery alone cannot establish preservation of historical K/V. Check ladder error separately.")
 
     say()
     say("Per-layer orphan_frac ratio to the pre anchor, by distance from the boundary:")

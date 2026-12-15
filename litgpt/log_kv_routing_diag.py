@@ -42,7 +42,9 @@ Aggregate a run with::
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 
 import torch
@@ -69,6 +71,33 @@ def _rows_to_list(t: torch.Tensor) -> list:
     return t.detach().to("cpu", torch.float32).tolist()
 
 
+def _gate_metrics(semantic, alive, winner, direct, r2, eta):
+    """Warm B lanes only. Reuse Torch attach's actual FP32 expansion and live mask."""
+    near, index = semantic.masked_fill(~alive[:, None, :], float("inf")).min(-1)
+    radius = r2[:, None]  # B fixes lambda_attach=1, so this is also s_h.
+    eligible = near <= radius
+    changed = index != winner
+    novel = near > 1.75 * radius
+    excess = ((near - 1.75 * radius).clamp_min(0) / radius).mean(-1)
+    q = torch.quantile(near, near.new_tensor([.5, .9, .99]), dim=1)
+    flags = {
+        "semantic_admission": eligible,
+        "threshold_band": eligible & (near > radius - eta),
+        "winner_unchanged": ~changed,
+        "changed_direct": changed & direct,
+        "lost_admission": eligible & ~direct,
+        "changed_orphan": changed & ~eligible,
+        "novel_frac": novel,
+    }
+    values = {k: v.float().mean(-1) for k, v in flags.items()}
+    values.update(semantic_min_p50=q[0], semantic_min_p90=q[1], semantic_min_p99=q[2],
+                  semantic_max_n=near.amax(-1) / r2, mean_excess=excess)
+    rows = [dict(zip(values, row)) for row in _rows_to_list(torch.stack(list(values.values()), -1))]
+    for row in rows:
+        row["conditional_excess"] = row["mean_excess"] / row["novel_frac"] if row["novel_frac"] else None
+    return rows
+
+
 class RoutingDiag:
     def __init__(self, out_dir: str):
         os.makedirs(out_dir, exist_ok=True)
@@ -77,6 +106,7 @@ class RoutingDiag:
         self._fh = open(self._path, "a", buffering=1)
         self._nn_stride = max(1, int(os.environ.get("LOGKV_ROUTING_DIAG_NN_STRIDE", "4")))
         self._seed = int(os.environ.get("LOGKV_ROUTING_DIAG_SEED", "0"))
+        self._boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0"))
         self._layer_ids: dict[int, int] = {}
         self._seq: dict[int, int] = {}          # layer -> current sequence id
         self._flush_in_seq: dict[int, int] = {}  # layer -> flush index within sequence
@@ -91,10 +121,12 @@ class RoutingDiag:
 
     @torch.no_grad()
     def observe_flush(self, cache, k_raw, positions, positions_host) -> None:
-        """Summarise one flush batch before it is routed. Never raises into eval."""
+        """Ordinary eval logs collector errors. Standalone gate runs fail immediately."""
         try:
             self._observe(cache, k_raw, positions)
         except Exception as exc:  # a diagnostic must not break evaluation
+            if self._boundary:
+                raise
             if not self._errored:
                 self._errored = True
                 self._fh.write(json.dumps({"error": repr(exc)}) + "\n")
@@ -120,7 +152,11 @@ class RoutingDiag:
         do_nn = (flush_in_seq % self._nn_stride) == 0
 
         # --- ground-truth routing decision, computed by the cache itself ---
-        winner, s_winner, direct = cache._semantic_existing_assignments(k_raw, positions)
+        trace = {} if self._boundary and flush_in_seq else None
+        if trace is None:
+            winner, s_winner, direct = cache._semantic_existing_assignments(k_raw, positions)
+        else:
+            winner, s_winner, direct = cache._semantic_existing_assignments(k_raw, positions, trace=trace)
         x = k_raw.float()  # [B,G,T,d] pre-RoPE routing keys
         L = B * G
         xl = x.reshape(L, T, d)
@@ -160,11 +196,22 @@ class RoutingDiag:
             "sw_q": _rows_to_list(sw_q), "gap_q": _rows_to_list(gap_q),
         }
 
+        extra = None
+        if trace is not None:
+            extra = _gate_metrics(trace["semantic"].reshape(L, T, K_max), alive, w_l, dr_l, r2, cache.seg_eta)
+            if minp == self._boundary:
+                state = hashlib.sha256()
+                for tensor in (cache.centroid, cache.n_total, cache.p_hi_c, cache.alive):
+                    state.update(tensor.contiguous().view(torch.uint8).cpu().numpy().tobytes())
+                for row in extra:
+                    row["routing_state_sha256"] = state.hexdigest()
+
         # --- nearest-neighbour calibration (sampled queries x full reference) ---
         nn_host = None
         if do_nn and T >= 2:
             gen = torch.Generator(device=dev)
-            gen.manual_seed(self._seed * 1_000_003 + layer * 9973 + seq_id * 97 + flush_in_seq)
+            # Compare the same sampled query offsets across all four continuations.
+            gen.manual_seed(self._seed * 1_000_003 + layer * 9973 + (0 if self._boundary else seq_id * 97) + flush_in_seq)
             ref_n = min(T, _NN_REF_CAP)
             ref_idx = torch.randperm(T, generator=gen, device=dev)[:ref_n]
             n_q = min(_NN_QUERIES, ref_n)
@@ -240,6 +287,12 @@ class RoutingDiag:
                     "nn_nonzero_p10": nn_host["nz_q"][0][lane], "nn_nonzero_p50": nn_host["nz_q"][1][lane],
                     "nn4_med": nn_host["nn4_med"][lane],
                 })
+            if extra is not None:
+                rec.update(extra[lane])
+            if self._boundary and nn_host is not None:
+                for field in ("nn_nonzero_p10", "nn_nonzero_p50"):
+                    if math.isnan(rec[field]):
+                        rec[field] = None
             self._fh.write(json.dumps(rec) + "\n")
 
     def _seed_coverage(self, xl, sw_l, dr_l, active_before, K_max, prior=None) -> list[dict]:
