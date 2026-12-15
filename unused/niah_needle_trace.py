@@ -37,6 +37,7 @@ Without --ab-input, novelty_tok runs both arms on fresh seeded prompts. Use
 --held-out-from D5.jsonl to pin the checkpoint and reject repeated prompts.
 --d7-from D6.jsonl runs fresh cache/novelty_tok pairs on UUIDs and Multikey at
 32K and numbers at 64K and 128K. --samples is per task and length.
+Add --resume-d7 to validate completed groups in --out and append the remaining groups.
 --replay-d3 D3.jsonl runs only native prefill, comparing predictive, token novelty and
 P3 decisions from the same incoming pool at evidence admission and eviction flushes.
 Both runs use the same Alpha budget and start with an empty cache. Use --ab-input AB.jsonl
@@ -1723,7 +1724,7 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
         yield record
 
 
-def run_trace(args, rank, world_size):
+def run_trace(args, rank, world_size, *, load_model=None):
     original = samples = timeline = None
     expected_gains = None
     expected_pairs = None
@@ -1823,7 +1824,7 @@ def run_trace(args, rank, world_size):
         if not args.replay_cache_gains:
             args.admission_ab = True  # Reuse the original A/B selection and prefill path.
 
-    ev, lm = build_lm(args)
+    ev, lm = (load_model or build_lm)(args)
     if (oracle_replay or args.replay_d3 or (fresh and archive_path)) and rank == 0:
         if {(r["cluster_k_max"], r["recent_size"]) for r in original} != {
             (lm.log_kv_cluster_k_max, lm.log_kv_recent_size)
@@ -1961,22 +1962,93 @@ def run_trace(args, rank, world_size):
         summarize(saved)
 
 
+def resize_d7_window(lm, length):
+    """Keep the weights and recreate only length-dependent state, as in a fresh GPT."""
+    overrides = overrides_for(length, length / ORIGINAL, {})
+    model = lm.model
+    model.clear_kv_cache()
+    lm._eval_cache_ready = False
+    lm.cache_budget.clear()
+    model.config.block_size = overrides["block_size"]
+    model.config.rope_adjustments = overrides.get("rope_adjustments")
+    # Use GPT's initial CPU RoPE construction, then match the loaded weights' device and dtype.
+    del model.cos, model.sin
+    model.max_seq_length = model.config.block_size
+    weight = next(model.parameters())
+    model.cos, model.sin = model.cos.to(weight), model.sin.to(weight)
+
+
+def d7_max_new(task, max_new):
+    return max(max_new, 64) if task == "niah_single_3" else max_new
+
+
+def completed_d7_groups(args):
+    """Accept only a complete prefix of the original per-group JSONL, before opening it for append."""
+    rows = read_jsonl(args.out)
+    count, partial = divmod(len(rows), args.samples)
+    if not count or partial or count > len(D7_GROUPS):
+        raise ValueError(f"--resume-d7 expected complete groups of {args.samples} rows, got {len(rows)}")
+    source = read_jsonl(args.d7_from)
+    checkpoints = {r["checkpoint"] for r in source}
+    if len(checkpoints) != 1:
+        raise ValueError("D6 must contain exactly one checkpoint")
+    allowed = {p.resolve() for p in _mount_candidates(checkpoints.pop())}
+    archived_ab_samples(rows, second_arm="novelty_tok")
+    if {r["prompt_hash"] for r in rows}.intersection(r["prompt_hash"] for r in source):
+        raise ValueError("D7 results overlap the D6 prompts")
+    groups = []
+    for i, (task, length) in enumerate(D7_GROUPS[:count]):
+        group = rows[i * args.samples:(i + 1) * args.samples]
+        expected = (task, length, args.seed, d7_max_new(task, args.max_new), 24, 1024, 2048)
+        for index, row in enumerate(group):
+            settings = tuple(row[k] for k in ("task", "length", "seed", "max_new", "cluster_k_max",
+                                              "alpha_exact_tokens", "recent_size"))
+            if (settings != expected or row["index"] != index or Path(row["checkpoint"]).resolve() not in allowed
+                    or "oracle" in row):
+                raise ValueError(f"D7 resume mismatch in {task} {length} sample {index}")
+            a, b = row["cache"], row["novelty_tok"]
+            change = int(b["correct"]) - int(a["correct"])
+            if (row["answer_change"] != {-1: "regressed", 0: "unchanged", 1: "rescued"}[change]
+                    or not math.isclose(row["answer_nll_delta"], b["answer_nll"] - a["answer_nll"])):
+                raise ValueError(f"inconsistent D7 pair in {task} {length} sample {index}")
+        groups.append(group)
+    return groups
+
+
 def run_d7(args, rank, world_size):
-    """Finish and persist one group before allocating the next length's model window."""
-    import gc
+    """Load the checkpoint once per rank and append only missing groups."""
+    saved = completed_d7_groups(args) if args.resume_d7 and rank == 0 else []
+    completed = [len(saved)]
+    if args.resume_d7 and world_size > 1:
+        dist.broadcast_object_list(completed, src=0)
+    loaded = current_length = None
+
+    def load_group(group):
+        nonlocal loaded, current_length
+        if loaded is None:
+            loaded = build_lm(group)
+        elif current_length != group.length:
+            resize_d7_window(loaded[1], group.length)
+        current_length = group.length
+        return loaded
 
     table = []
     for i, (task, length) in enumerate(D7_GROUPS):
         group = argparse.Namespace(**vars(args))
         group.task, group.length = task, length
-        # A UUID may take more than 32 tokens including separators.
-        if task == "niah_single_3":
-            group.max_new = max(args.max_new, 64)
-        rows = run_trace(group, rank, world_size)
+        group.max_new = d7_max_new(task, args.max_new)
+        if i < completed[0]:
+            if rank != 0:
+                continue
+            rows = saved[i]
+            print(f"D7 resume: verified {task} {length} ({len(rows)} pairs), skipping generation", flush=True)
+        else:
+            rows = run_trace(group, rank, world_size, load_model=load_group)
+            if rank == 0:
+                with open(args.out, "w" if i == 0 else "a", encoding="utf-8") as out:
+                    for row in rows:
+                        out.write(json.dumps(row) + "\n")
         if rank == 0:
-            with open(args.out, "w" if i == 0 else "a", encoding="utf-8") as out:
-                for row in rows:
-                    out.write(json.dumps(row) + "\n")
             label = f"{task} {length // 1024}K"
             summarize_admission_ab(rows, study=f"D7 {label}")
             a, b = "cache", "novelty_tok"
@@ -1986,11 +2058,7 @@ def run_d7(args, rank, world_size):
             table.append(f"{label:<22} {len(rows):3} {correct[0]:3} {correct[1]:3} "
                          f"{changes['rescued']:3} {changes['regressed']:3} {correct[1] - correct[0]:+4} "
                          f"{nll[0]:.6f} {nll[1]:.6f} {nll[1] - nll[0]:+.6f}")
-        # trace_sample restores a bound forward method, which can keep the old model in a cycle.
         _ACTIVE[0] = None
-        gc.collect()
-        if torch.device(args.device).type == "cuda":
-            torch.cuda.empty_cache()
     if rank == 0:
         print("D7 A=cache B=novelty_tok")
         print("task length              N   A   B  0→1 1→0 net  NLL_A    NLL_B    delta(B-A)")
@@ -2010,6 +2078,7 @@ def main():
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--d7-from", metavar="D6.jsonl", help="four fresh paired groups using the D6 checkpoint")
+    p.add_argument("--resume-d7", action="store_true", help="verify complete D7 groups in --out and append remaining groups")
     mode.add_argument("--admission-ab", action="store_true", help="compare cache with the selected second arm")
     mode.add_argument("--replay-d3", help="D4 native prefill and same-state selection diagnostics from D3 JSONL")
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
@@ -2038,6 +2107,8 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    if args.resume_d7 and not args.d7_from:
+        p.error("--resume-d7 requires --d7-from")
     if args.d7_from:
         if args.ab_input or args.held_out_from or args.admission_score not in ("cache", "novelty_tok"):
             p.error("--d7-from uses only the D6 archive and compares cache with novelty_tok")

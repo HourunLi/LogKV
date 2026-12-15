@@ -270,8 +270,16 @@ def test_fresh_novelty_runs_both_arms_without_oracle(monkeypatch, tmp_path, caps
     monkeypatch.setattr(sys, "argv", ["trace", "--config", "test", "--device", "cpu", "--seed", "123",
                         "--samples", "2", *flags, str(archive), "--out", str(output)])
 
+    loads = []
+    resizes = []
+
+    def resize(lm, length):
+        resizes.append(length)
+        lm.model.max_seq_length = length + 1024
+
     def build(args):
         assert args.checkpoint == "original"
+        loads.append(args.length)
         tok = SimpleNamespace(vocab_size=128, alpha_span_boundary_ids=[], alpha_line_end_ids=[],
                               encode=lambda text: torch.tensor(list(text.encode())), decode=None)
         return None, SimpleNamespace(model=SimpleNamespace(max_seq_length=args.length + 1024),
@@ -303,11 +311,14 @@ def test_fresh_novelty_runs_both_arms_without_oracle(monkeypatch, tmp_path, caps
     monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=SimpleNamespace(
         from_pretrained=lambda _: tokenizer)))
     monkeypatch.setattr(trace, "build_lm", build)
+    monkeypatch.setattr(trace, "resize_d7_window", resize)
     monkeypatch.setitem(sys.modules, "lm_eval.tasks.ruler.niah_utils", SimpleNamespace(TEMPLATE="test"))
     monkeypatch.setitem(sys.modules, "lm_eval.tasks.ruler.prepare_niah",
                         SimpleNamespace(generate_samples=draw, get_haystack=lambda **kw: "essay"))
     monkeypatch.setattr(trace, "trace_sample", run)
     trace.main()
+    assert loads == [32768]
+    assert resizes == ([65536, 131072] if d7 else [])
     assert draws == ([(32768, "uuids", 1), (32768, "numbers", 4), (65536, "numbers", 1),
                       (131072, "numbers", 1)] if d7 else [(32768, "numbers", 1)])
     assert calls == [(f"group{i + 1} new{j}", arm) for i in range(len(draws)) for j in range(2)
@@ -323,3 +334,53 @@ def test_fresh_novelty_runs_both_arms_without_oracle(monkeypatch, tmp_path, caps
         assert "niah_single_2 128K" in report
     assert "cache wrong: rescued=1/1" in report and "cache correct: regressed=1/1" in report
     assert "improved=1 tied=0 worse=1" in report and "Oracle" not in report
+    if not d7:
+        return
+
+    # Simulate the old run failing while loading the second group.
+    complete = output.read_bytes()
+    first = b"".join(complete.splitlines(keepends=True)[:2])
+    output.write_bytes(first)
+    sys.argv.append("--resume-d7")
+    del draws[1:]
+    loads.clear()
+    resizes.clear()
+    calls.clear()
+    trace.main()
+    assert loads == [32768] and resizes == [65536, 131072]
+    assert len(calls) == 12 and all("group1" not in p for p, _ in calls)
+    assert output.read_bytes() == complete
+    loads.clear()
+    trace.main()
+    assert not loads and output.read_bytes() == complete
+
+    for bad in (first.splitlines(keepends=True)[0], first.replace(b"group1", b"broken"),
+                first.replace(b'"seed": 123', b'"seed": 999')):
+        output.write_bytes(bad)
+        with pytest.raises(ValueError):
+            trace.main()
+        assert not loads and output.read_bytes() == bad
+
+
+def test_d7_resize_preserves_weights_and_matches_fresh_yarn():
+    from litgpt.config import Config
+    from litgpt.model import GPT
+
+    def tiny(length):
+        return GPT(Config(n_layer=1, n_embd=32, n_head=4, vocab_size=128, rotary_percentage=1.0,
+                          **trace.overrides_for(length, length / 32768, {}))).bfloat16()
+
+    model = tiny(32768)
+    weight = next(model.parameters())
+    lm = SimpleNamespace(model=model, cache_budget={"old": 1}, _eval_cache_ready=True)
+    for length in (65536, 131072):
+        model.transformer.h[0].attn.kv_cache = torch.nn.Identity()
+        trace.resize_d7_window(lm, length)
+        fresh = tiny(length)
+        assert model.max_seq_length == length + 1024
+        assert model.config.rope_adjustments == fresh.config.rope_adjustments
+        assert model.cos.dtype == model.sin.dtype == weight.dtype
+        assert torch.equal(model.cos, fresh.cos) and torch.equal(model.sin, fresh.sin)
+        assert next(model.parameters()) is weight
+        assert model.transformer.h[0].attn.kv_cache is None
+        assert not lm._eval_cache_ready and not lm.cache_budget
