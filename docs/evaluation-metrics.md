@@ -53,6 +53,19 @@
 原生发生后续淘汰的更新。`displaced_old_tokens` 按更新统计原生能保住、对照挤出的旧池 token。
 对照结果不传入下一次更新，不能据此推断整段 prefill 的最终留存、答题救回或 NLL 变化。
 
+### D5 纯 token 新颖度入池
+
+`--admission-ab --admission-score novelty_tok --ab-input <D1/D2.jsonl> --samples 64`
+逐条校验并复用原 prompt、checkpoint 和归档的 cache、Oracle 结果，只运行 `novelty_tok`。
+每层每次更新均用 D4 的 token 新颖度给新旧片段打分。按 KV 组取段内新颖度最高的四分之一
+token 的均值（至少一个），再取分数最高的两个有效组求平均。无有效聚类中心时所有候选同为零分，
+沿用原生同分顺序，次数记入 `cold_flushes`。分段、必留片段、旧段加成和整段置换均沿用原规则。
+
+按 `prompt_hash` 合并三组结果。分别在 cache 原错题和原正确题上统计救回率和退化率。
+`answer_nll_delta` 为 novelty_tok 减 cache，`answer_nll_delta_vs_oracle` 为 novelty_tok 减 Oracle。
+原错题中，若 Oracle 平均 NLL 低于 cache，报告
+`(mean_cache - mean_novelty_tok) / (mean_cache - mean_oracle)`，衡量恢复的 NLL 降幅比例。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

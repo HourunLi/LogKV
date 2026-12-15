@@ -180,3 +180,50 @@ def test_d4_novelty_skips_cold_start_and_ignores_empty_groups():
     assert trace._novelty_tok_scores(keys, [2], centers, valid) is None
     valid[0, 1, 0] = True
     assert trace._novelty_tok_scores(keys, [2], centers, valid).tolist() == [1.]
+
+
+def test_d5_uses_pure_novelty_for_new_and_old_spans(monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("D5 must not use native or predictive scoring")
+
+    monkeypatch.setattr(trace.al, "score_spans", unexpected)
+    monkeypatch.setattr(trace, "_predict_key_span_scores", unexpected)
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.admission_score = "novelty_tok"
+    tracer.evidence_positions = {0}
+    k = torch.tensor([1., 1., -1., 1.]).view(1, 1, 4, 1)
+    centers = torch.ones(1, 1, 1, 1)
+    valid = torch.zeros(1, 1, 1, dtype=torch.bool)
+    args = (k, k, [[]], [[]], [[0, 1, 2, 3]], [[False, True, False, True]], 0, 2, 2)
+    cold = tracer.select(*args, centroids=centers, centroid_valid=valid)
+    assert cold.positions == [[0, 1]] and tracer.cold_flushes == 1
+    valid.fill_(True)
+    first = tracer.select(*args, centroids=centers, centroid_valid=valid)
+    assert first.positions == [[2, 3]]  # the outlier wins as a whole span, despite the gold label
+    next_k = torch.tensor([-1., 1., -1., -1.]).view(1, 1, 4, 1)
+    second = tracer.select(next_k, next_k, first.spans, first.positions, [[4, 5]], [[False, True]],
+                           2, 2, 2, centroids=centers, centroid_valid=valid)
+    assert second.positions == [[2, 3]]  # same novelty, native incumbent bonus
+    assert tracer.cold_flushes == 1
+
+
+def test_d5_reuses_both_archived_arms_and_splits_by_cache_correctness(capsys):
+    def arm(correct, nll):
+        return dict(correct=correct, answer_nll=nll, value_full_layers=[], value_exact_per_layer=[0],
+                    evidence_per_layer=[dict(full=False, pool_tokens=0, extra_tokens=0)])
+
+    rows = [dict(index=i, prompt=str(i), prompt_hash=sha256(str(i).encode()).hexdigest(), target=["7"],
+                 second_arm="oracle", oracle_scope="key_value_spans", cache=arm(i == 6, 2),
+                 oracle=arm(True, 0)) for i in (6, 3, 1)]
+    samples = trace.oracle_archive_samples(rows)
+    assert [s["index"] for s in samples] == [6, 3, 1]
+    trace.summarize_admission_ab([
+        dict(r, second_arm="novelty_tok", novelty_tok=arm(r["index"] == 3, 3 if r["cache"]["correct"] else 1))
+        for r in rows
+    ])
+    out = capsys.readouterr().out
+    assert "answers rescued=1 [3] regressed=1 [6] net=+0" in out
+    assert "cache wrong: rescued=1/2 (50.00%) [3]" in out
+    assert "cache correct: regressed=1/1 (100.00%) [6]" in out
+    assert "Oracle NLL gain recovered=50.00%" in out
+    assert "Answer NLL (novelty_tok - cache) mean=+1.000000" in out
