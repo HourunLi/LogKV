@@ -298,6 +298,7 @@ emit("LOG_KV_GROUP_BUDGETS_PATH", cfg.get("log_kv_group_budgets_path") or "")
 emit("LOG_KV_SINK_TOKENS", int(value_or("log_kv_sink_tokens", 0)))
 emit("LOG_KV_STORAGE_BITS", int(value_or("log_kv_storage_bits", 0)))
 emit("LOG_KV_B_PRIME", int(value_or("log_kv_B_prime", 0)))
+emit("LOG_KV_PASS_WIDTHS", json.dumps(cfg.get("log_kv_B_prime_by_length") or {}))
 emit("LOG_KV_BUDGET_MODE", str(value_or("log_kv_budget_mode", "classic")))
 # Gamma cues default on (64 opening tokens); YAML 0 keeps the K/V-only span scores.
 emit("LOG_KV_GAMMA_CUE_TOKENS", int(value_or("log_kv_gamma_cue_tokens", 64)))
@@ -320,6 +321,13 @@ emit("LOG_KV_SEG_G0", value_or("log_kv_seg_g0", 2048.0))
 emit("LOG_KV_SEG_GAP_MAX", cfg.get("log_kv_seg_gap_max"))
 emit("LOG_KV_SEG_BLOCK_LEVEL", value_or("log_kv_seg_block_level", 0))
 emit("LOG_KV_SEG_FORGET", value_or("log_kv_seg_forget", 0.5))
+emit("LOG_KV_SEMANTIC_LAMBDA_ATTACH", cfg.get("log_kv_semantic_lambda_attach"))
+emit("LOG_KV_SEMANTIC_LAMBDA_SEED", cfg.get("log_kv_semantic_lambda_seed"))
+emit("LOG_KV_SEMANTIC_LAMBDA_SEED_WARM", cfg.get("log_kv_semantic_lambda_seed_warm"))
+emit("LOG_KV_SEMANTIC_SEED_MODE", cfg.get("log_kv_semantic_seed_mode"))
+emit("LOG_KV_SEMANTIC_NOVELTY_DISPATCH", str(cfg["log_kv_semantic_novelty_dispatch"]).lower() if cfg.get("log_kv_semantic_novelty_dispatch") is not None else None)
+emit("LOG_KV_SEMANTIC_NOVELTY_EPS_ABS", cfg.get("log_kv_semantic_novelty_eps_abs"))
+emit("LOG_KV_SEMANTIC_NOVELTY_EPS_REL", cfg.get("log_kv_semantic_novelty_eps_rel"))
 emit("LOG_KV_SEMANTIC_S_H_PATH", cfg.get("log_kv_semantic_s_h_path"))
 emit("LOG_KV_SEMANTIC_FLUSH_GRANULARITY", value_or("log_kv_semantic_flush_granularity", 2))
 emit("MAX_STEPS", max_steps)
@@ -518,7 +526,6 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_private_cap "${LOG_KV_PRIVATE_CAP}"
         --log_kv_sink_tokens "${LOG_KV_SINK_TOKENS}"
         --log_kv_storage_bits "${LOG_KV_STORAGE_BITS}"
-        --log_kv_B_prime "${LOG_KV_B_PRIME}"
         --log_kv_budget_mode "${LOG_KV_BUDGET_MODE}"
         --log_kv_gamma_cue_tokens "${LOG_KV_GAMMA_CUE_TOKENS}"
         --log_kv_gamma_literals "${LOG_KV_GAMMA_LITERALS}"
@@ -531,12 +538,35 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ]; then
         --log_kv_seg_block_level "${LOG_KV_SEG_BLOCK_LEVEL}"
         --log_kv_seg_forget "${LOG_KV_SEG_FORGET}"
         --log_kv_semantic_flush_granularity "${LOG_KV_SEMANTIC_FLUSH_GRANULARITY}"
+        --log_kv_B_prime "${LOG_KV_B_PRIME}"
     )
+    LOG_KV_WIDTH_INDEX=$(( ${#LOG_KV_ARG_LIST[@]} - 1 ))
     if [ -n "${LOG_KV_GROUP_BUDGETS_PATH}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_group_budgets_path "${LOG_KV_GROUP_BUDGETS_PATH}")
     fi
     if [ -n "${LOG_KV_SEG_GAP_MAX}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_seg_gap_max "${LOG_KV_SEG_GAP_MAX}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_LAMBDA_ATTACH}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_attach "${LOG_KV_SEMANTIC_LAMBDA_ATTACH}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_LAMBDA_SEED}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_seed "${LOG_KV_SEMANTIC_LAMBDA_SEED}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_LAMBDA_SEED_WARM}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_lambda_seed_warm "${LOG_KV_SEMANTIC_LAMBDA_SEED_WARM}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_SEED_MODE}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_seed_mode "${LOG_KV_SEMANTIC_SEED_MODE}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_NOVELTY_DISPATCH}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_novelty_dispatch "${LOG_KV_SEMANTIC_NOVELTY_DISPATCH}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_NOVELTY_EPS_ABS}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_novelty_eps_abs "${LOG_KV_SEMANTIC_NOVELTY_EPS_ABS}")
+    fi
+    if [ -n "${LOG_KV_SEMANTIC_NOVELTY_EPS_REL}" ]; then
+        LOG_KV_ARG_LIST+=(--log_kv_semantic_novelty_eps_rel "${LOG_KV_SEMANTIC_NOVELTY_EPS_REL}")
     fi
     if [ -n "${LOG_KV_SEMANTIC_S_H_PATH}" ]; then
         LOG_KV_ARG_LIST+=(--log_kv_semantic_s_h_path "${LOG_KV_SEMANTIC_S_H_PATH}")
@@ -727,7 +757,7 @@ if [ -n "${EVAL_LENGTHS}" ]; then
         LONG_EVAL_SKIP=$("${PYTHON_BIN}" long_eval_plan.py measured "${BENCHMARKS}" "${NIAH_BENCHMARKS}" "${EVAL_MAX_SEQ_LENGTHS}") || exit 1
     fi
     LONG_EVAL_PLAN=$("${PYTHON_BIN}" long_eval_plan.py "${EVAL_LENGTHS}" "${EVAL_SUITES:-}" "${YARN_MODE:-per_length}" \
-        "${NIAH_ONLY:-0}" "${CONFIG_OVERRIDES}" "${EVAL_OUTPUT_DIR}" "${LONG_EVAL_SKIP}") || exit 1
+        "${NIAH_ONLY:-0}" "${CONFIG_OVERRIDES}" "${EVAL_OUTPUT_DIR}" "${LONG_EVAL_SKIP}" "${LOG_KV_PASS_WIDTHS}") || exit 1
     mapfile -t LONG_EVAL_PASSES <<< "${LONG_EVAL_PLAN}"
     echo "Long-context passes (YARN_MODE=${YARN_MODE:-per_length}, EVAL_SUITES=${EVAL_SUITES:-all}, main line first: ${EVAL_MAIN:-0}):"
     printf '  %s\n' "${LONG_EVAL_PASSES[@]}"
@@ -818,7 +848,10 @@ if [ -z "${EVAL_LENGTHS}" ] || [ "${EVAL_MAIN}" = "1" ]; then
 fi
 for PASS in "${LONG_EVAL_PASSES[@]}"; do
     [ -n "${PASS}" ] || continue
-    IFS='|' read -r EVAL_OUTPUT_DIR PASS_OVERRIDES EVAL_MAX_SEQ_LENGTHS BENCHMARKS NIAH_BENCHMARKS PASS_OPTIONAL <<< "${PASS}"
+    IFS='|' read -r EVAL_OUTPUT_DIR PASS_OVERRIDES EVAL_MAX_SEQ_LENGTHS BENCHMARKS NIAH_BENCHMARKS PASS_OPTIONAL PASS_WIDTH <<< "${PASS}"
+    if [ -n "${PASS_WIDTH}" ]; then
+        LOG_KV_ARG_LIST[${LOG_KV_WIDTH_INDEX:?per-length widths require semantic LogKV}]=${PASS_WIDTH}
+    fi
     export EVAL_OPTIONAL_TASKS=${PASS_OPTIONAL}
     PASS_ARGS=(--config_overrides "${PASS_OVERRIDES}")
     if [ -n "${LONG_EVAL_LIMIT}" ]; then

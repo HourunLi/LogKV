@@ -1,10 +1,8 @@
 """R2_ladder: design + interfaces for realized hierarchical-ladder distortion.
 
-STATUS: design + typed interfaces only. The shadow-ladder *driver* is deferred
-until the equivalence probe (``log_kv_route_equiv``) confirms the shared routing
-kernel reproduces production; R2_ladder's interpretation depends on that, so we
-do not build the decisive measurement on an unverified kernel. The stubs below
-raise NotImplementedError and cite the exact production seams to wire.
+STATUS: PROD-assignment audit implemented for the Ulysses smoke run.
+S1/S3 ladder experiments remain gated on exact real-model reproduction.
+The driver measures SSE from the retained members and actual stored vectors.
 
 ------------------------------------------------------------------------------
 Why R2_ladder (vs the Stage 2A cluster-SSE R2_cluster)
@@ -34,7 +32,7 @@ retains exact copies by first-merge distortion. Two merge levels:
     ``_semantic_join`` (:2706), ``_semantic_commit_joins`` (:4744) and the
     adaptive-Beta cut logic around :2149-2299.
   * SHARED TIER -- when the shared top level saturates, the lightest adjacent
-    summaries merge by incremental Ward. Entry points:
+    same-owner summaries merge by minimum combined mass. Ward measures the resulting SSE change.
     ``_semantic_ward_merge`` (:3032) / ``_semantic_ward_merge_batch`` (:2954),
     and the batched Lance-Williams reducer ``_UnifiedReduceTorch._merge`` (:588)
     / ``_sweeps`` (:561). Its ``shift = alpha*beta*dab`` is NOT the Ward residual:
@@ -138,12 +136,12 @@ R2_ladder from summed E_ladder.
 Development order (review pt 8): this lands as step 3, after single-step +
 stateful equivalence (step 2) are green on a small smoke test.
 
-Validation sequence when the driver is built (review pt 5), to separate
+Validation sequence for the PROD driver (review pt 5), to separate
 ladder-reproduction errors from counterfactual-routing errors:
   A. Drive a PROD shadow ladder with production's ACTUAL committed assignments
      (not the kernel's) and verify it reproduces production: summary counts,
-     summary masses, private vs shared occupancy, the merge decisions, and the
-     raw K/V Ward increments. Capture both ladders as a ``LadderStateSummary``
+     summary masses, private vs shared occupancy, membership and dequantized
+     K/V vectors. Capture both ladders as a ``LadderStateSummary``
      (below) and diff them with ``compare_ladder_states``; a match establishes
      the injection harness. Start on a SMALL subset of layers/KV groups, and
      include the small-capacity synthetic fixture (``synthetic_fixture_spec``)
@@ -663,7 +661,7 @@ def capture_ladder_state(cache, retained, assign=None, b: int = 0, g: int = 0,
         plo = int(cache.level_p_lo[b, g, x, lev, s])
         phi = int(cache.level_p_hi[b, g, x, lev, s])
         swp = int(cache.level_sum_wp[b, g, x, lev, s])
-        inside = inj[(inj >= plo) & (inj <= phi)]
+        inside = inj[inj.searchsorted(plo):inj.searchsorted(phi, side="right")]
         if owner_of is not None:
             inside = inside[[owner_of[int(p)] == owner for p in inside]]
         if len(inside) != int(round(w)) or int(inside.sum()) != swp:
@@ -766,16 +764,92 @@ def synthetic_fixture_spec(seed: int = 0) -> dict:
             "workload": workload, "forces": forces}
 
 
-def _shadow_run(*args, **kwargs):
-    raise NotImplementedError(
-        "The real-MODEL R2_ladder shadow driver is deferred until the equivalence "
-        "smoke test passes. The injection seam and capture are already implemented "
-        "and CPU-tested here (inject_assignment / capture_ladder_state / "
-        "count_merges, validated by synthetic_fixture_spec); what remains is to run "
-        "them across real model layers/groups with PROD assignments (step A), gate "
-        "on compare_ladder_states, then drive S1/S3 assignments and accumulate "
-        "LadderDistortionReport. See this module's docstring for the plan."
-    )
+def _cpu_state(cache):
+    """Batch the transfers. The membership oracle does no per-slot CUDA reads."""
+    from types import SimpleNamespace
+
+    fields = ("level_w level_count level_p_lo level_p_hi level_sum_wp level_k level_v "
+              "level_k_scale level_v_scale alive n_total pool_offsets alpha_valid tier_cluster")
+    return SimpleNamespace(shared_tier=True, **{n: getattr(cache, n).detach().cpu() for n in fields.split()})
+
+
+def _distortion(state, positions, blocks):
+    """Direct member SSE, including singletons. The copy pool is checked separately."""
+    import numpy as np
+
+    members = [i for row in state.summaries for i in row.members]
+    idx = np.fromiter((positions[i] for i in members), dtype=np.int64)
+    weights = np.asarray(state.masses, dtype=np.int64)
+    starts = np.cumsum(weights) - weights
+    result = {}
+    for key, col in (("k", 0), ("v", 1)):
+        x = np.concatenate([pair[col] for pair in blocks])[idx].astype(np.float64)
+        mu = np.add.reduceat(x, starts, axis=0) / weights[:, None]
+        stored = np.asarray([getattr(row, "vec_" + key) for row in state.summaries], dtype=np.float64)
+        ideal = float(np.square(x - np.repeat(mu, weights, axis=0)).sum())
+        realized = float(np.square(x - np.repeat(stored, weights, axis=0)).sum())
+        surplus = float((weights[:, None] * np.square(mu - stored)).sum())
+        if not np.isclose(ideal + surplus, realized, rtol=1e-9, atol=1e-8):
+            raise ValueError("ladder SSE decomposition failed")
+        result.update({key + "_ideal": ideal, key + "_realized": realized, key + "_surplus": surplus})
+    return result
+
+
+def _shadow_run(prod, assign, order, counts, k, v, pos, host):
+    """Opt-in, B=1 real-model diagnostic. Keep only the current sequence's oracle on CPU."""
+    import torch
+    from litgpt.log_kv_copy_pool import commit_candidates
+    from litgpt.log_kv_p1 import emit
+
+    if (prod.batch_size != 1 or len(counts) != 1 or counts[0] != k.size(2)
+            or not prod.real_int8 or not prod.shared_tier or prod.semantic_anchor_mode != "post_rope_mean"
+            or prod.copy_pool_policy != "per_token" or prod._copy_recenter is not None):
+        raise ValueError("PROD audit requires dense single-sequence post_rope_mean, shared direct INT8 + per_token pool")
+    # A new sequence starts at an explicit reset, even if its first position differs.
+    if not hasattr(prod, "_p1_audit") or prod._p1_audit is None:
+        shadow = type(prod)(**prod._p1_shadow_args)
+        shadow._is_prod_shadow = True
+        shadow._p1_shadow_args = None
+        shadow._p1_stats = False
+        seq = getattr(prod, "_p1_seq", -1) + 1
+        prod._p1_seq = seq
+        prod._p1_audit = (shadow, [{} for _ in range(prod.n_groups)],
+                          [[] for _ in range(prod.n_groups)], {})
+    shadow, owners, raw, index = prod._p1_audit
+    shadow._copy_candidates = {}
+    try:
+        with torch.no_grad(), shadow._semantic_deferred_scalars():
+            shadow._semantic_attach_commit(assign, order, counts, k, v, pos, host, record=False)
+        commit_candidates(shadow)
+    finally:
+        shadow._copy_candidates = None
+
+    for field in ("alpha_valid", "pool_offsets", "tier_cluster", "level_count", "n_total", "alive"):
+        if not torch.equal(getattr(prod, field), getattr(shadow, field)):
+            raise ValueError(f"PROD shadow mismatch: {field}")
+    valid = prod.alpha_valid
+    for field in ("alpha_pos", "copy_pool_scores", "alpha_k_raw", "alpha_v", "alpha_k_raw_scale", "alpha_v_scale"):
+        if not torch.equal(getattr(prod, field)[valid], getattr(shadow, field)[valid]):
+            raise ValueError(f"PROD copy pool mismatch: {field}")
+
+    for p in host[0]:
+        if int(p) in index:
+            raise ValueError("duplicate archive position")
+        index[int(p)] = len(index)
+    cpu, replica = _cpu_state(prod), _cpu_state(shadow)
+    for g in range(prod.n_groups):
+        for j, offset in enumerate(order[0]):
+            owners[g][int(host[0][offset])] = int(assign[0, g, j])
+        kt = prod._ladder_token_keys(k[0, g].detach().float(), pos[0].long())
+        raw[g].append((kt.float().cpu().numpy().copy(), v[0, g].detach().float().cpu().numpy().copy()))
+        a, b = [capture_ladder_state(cache, index.keys(), owners[g], g=g) for cache in (cpu, replica)]
+        check = compare_ladder_states(a, b, vec_atol=0., vec_rtol=0., mass_atol=0., mass_rtol=0.)
+        if not check["match"]:
+            raise ValueError(f"PROD layer {prod._p1_layer} group {g}: {check['diffs']}")
+        emit("shadow", dict(layer=prod._p1_layer, g=g, seq=prod._p1_seq, flush=len(raw[g])-1,
+                            match=True, mass=sum(a.masses), private=a.private_ladder_occupancy,
+                            shared=a.shared_tier_occupancy, copies=a.copy_pool_occupancy,
+                            **_distortion(a, index, raw[g])))
 
 
 def to_json(reports: list[LadderDistortionReport], path: str) -> None:

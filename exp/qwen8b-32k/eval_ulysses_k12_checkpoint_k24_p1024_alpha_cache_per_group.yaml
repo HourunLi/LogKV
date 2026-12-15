@@ -1,0 +1,6 @@
+config: eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml
+eval_tag: ulysses_k12_checkpoint_k24_p1024_alpha_cache_per_group
+# Each KV group selects its own positions. One ladder slot per cluster and level
+# pays for group-local positions, validity flags and offsets.
+log_kv_group_budgets_path: exp/qwen8b-32k/alpha_group_budgets_p1024.json
+log_kv_B_prime: 363

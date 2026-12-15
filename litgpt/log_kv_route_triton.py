@@ -840,7 +840,8 @@ class UnifiedReduce:
 
 @triton.jit(do_not_specialize=["G", "T", "K", "SXB", "SXG", "SXT", "SPB"])
 def _attach_assign(X, POS, ORDER, COUNTS, MU, ALIVE, PHI, SH, OUT, G, T, K, SXB, SXG, SXT, SPB, ETA, G0, LAMBDA,
-                   D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, BD: tl.constexpr):
+                   SEED, EPS_ABS, EPS_REL, MARK: tl.constexpr, D: tl.constexpr, BT: tl.constexpr, BK: tl.constexpr, BD: tl.constexpr,
+                   DETAILS, TRACE: tl.constexpr):
     """Attach decisions for BT tokens of one lane, in position order.
 
     Frozen joins use the cost of `_semantic_existing_assignments` (expanded
@@ -888,7 +889,25 @@ def _attach_assign(X, POS, ORDER, COUNTS, MU, ALIVE, PHI, SH, OUT, G, T, K, SXB,
     direct = (tl.sum(alive.to(tl.int32), axis=0) > 0) & (s_winner <= LAMBDA * tl.load(SH + lane))
     nearest = tl.argmin(tl.where(alive[None, :], exact, float("inf")), axis=1, tie_break_left=True)
     assign = tl.where(direct, winner, nearest)
+    if MARK:
+        r2 = SEED * tl.load(SH + lane)
+        margin = tl.maximum(EPS_ABS, EPS_REL * r2)
+        nearest_sq = tl.min(tl.where(alive[None, :], exact, float("inf")), axis=1)
+        has_free = tl.sum(alive.to(tl.int32), axis=0) < K
+        assign = tl.where(valid & has_free & (nearest_sq > r2 - margin), -2, assign)
     tl.store(OUT + lane * T + slots, assign.to(tl.int8), valid)
+    if TRACE:
+        # Separate replay only. The normal specialization has no diagnostic stores.
+        ptr = DETAILS + (lane * T + slots) * 8
+        live_sq = tl.where(alive[None, :], exact, float("inf"))
+        tl.store(ptr, winner, valid)
+        tl.store(ptr + 1, direct.to(tl.int32), valid)
+        tl.store(ptr + 2, nearest, valid)
+        tl.store(ptr + 3, s_winner, valid)
+        tl.store(ptr + 4, tl.min(cost, axis=1), valid)
+        tl.store(ptr + 5, tl.min(tl.where(picked, float("inf"), cost), axis=1), valid)
+        tl.store(ptr + 6, tl.min(live_sq, axis=1), valid)
+        tl.store(ptr + 7, tl.min(tl.where(ks[None, :] == nearest[:, None], float("inf"), live_sq), axis=1), valid)
 
 
 # Set only in the smoke runner's eval subprocess. One output readback per run.
@@ -911,7 +930,8 @@ def _record_attach_output(path, out, k):
     return True
 
 
-def attach_assign(k_raw, positions, order, counts, centroid, alive, p_hi, s_h, eta, g0, lam):
+def attach_assign(k_raw, positions, order, counts, centroid, alive, p_hi, s_h, eta, g0, lam, *,
+                  seed_lam=None, eps_abs=0., eps_rel=0., details=None):
     """Final attach cluster per token (int8 [B, G, T], position order) without new clusters.
 
     `order` [B, T] lists each row's token offsets by position and `counts` [B]
@@ -925,16 +945,22 @@ def attach_assign(k_raw, positions, order, counts, centroid, alive, p_hi, s_h, e
     if positions.stride(-1) != 1:
         positions = positions.contiguous()
     out = torch.full((n_batch, n_groups, tokens), -1, dtype=torch.int8, device=k_raw.device)
+    if details is not None:
+        if (details.shape != (*out.shape, 8) or details.device != out.device
+                or details.dtype != torch.float32 or not details.is_contiguous()):
+            raise ValueError("expected contiguous FP32 attach details [B, G, T, 8] on the input device")
     block_t = 64
     _attach_assign[(triton.cdiv(tokens, block_t), n_batch * n_groups)](
         k_raw, positions, order.contiguous(), counts.contiguous(),
         centroid.float().contiguous(), alive.contiguous(), p_hi.contiguous(), s_h.float().contiguous(), out,
         n_groups, tokens, k, k_raw.stride(0), k_raw.stride(1), k_raw.stride(2), positions.stride(0),
         float(eta), float(g0), float(lam),
+        float(seed_lam or 0.), float(eps_abs), float(eps_rel), seed_lam is not None,
         dim, block_t, triton.next_power_of_2(k), min(32, triton.next_power_of_2(dim)),
+        details if details is not None else out, details is not None,
         num_warps=4, enable_fp_fusion=False,
     )
     global _ATTACH_PROOF
-    if _ATTACH_PROOF and _record_attach_output(_ATTACH_PROOF, out, k):
+    if seed_lam is None and _ATTACH_PROOF and _record_attach_output(_ATTACH_PROOF, out, k):
         _ATTACH_PROOF = None
     return out

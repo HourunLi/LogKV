@@ -106,8 +106,17 @@ def _energy(sum_v, sumsq, cnt):
     return e.clamp_min(0.0) * (cnt > 0)
 
 
+def _reference_seed_r2(cache, b, g, alive):
+    # Each simulated arm (or mirror) has its own pre-flush state.
+    warm = getattr(cache, "semantic_lambda_seed_warm", None)
+    factor = getattr(cache, "semantic_lambda_seed", cache.cluster_lambda_rel)
+    if warm is not None and bool(alive.any()):
+        factor = warm
+    return factor * float(cache.s_h[b, g])
+
+
 def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal,
-                   seed_stop=False, return_diag=False):
+                   seed_stop=False, return_diag=False, historical=False, seed_r2=None):
     """Pure one-transfer attach decision for a single (batch, group) lane.
 
     Mirrors production's ``_semantic_attach_plan_torch`` / ``_semantic_existing_assignments``
@@ -156,18 +165,22 @@ def _decide_assign(xr, mu0, alive0, p_hi0, pos, *, r2, seg_eta, seg_g0, temporal
     if n_open >= 1:
         xo = xr[orph]
         nov = s_winner[orph] if live.numel() > 0 else xo.square().sum(-1)
-        picks = [int(nov.argmax())]
+        prior = sem[orph].amin(-1) if historical and live.numel() else None
+        picks = [int((prior if prior is not None else nov).argmax())]
         cover = [float("inf")]                           # first seed always opens
         dist = (xo - xo[picks[0]]).square().sum(-1)
+        if prior is not None:
+            cover[0] = float(prior[picks[0]])
+            dist = torch.minimum(dist, prior)
         for _ in range(n_open - 1):
             dist[picks[-1]] = -float("inf")
             nxt = int(dist.argmax())
             cover.append(float(dist[nxt]))
             picks.append(nxt)
             dist = torch.minimum(dist, (xo - xo[nxt]).square().sum(-1))
-        if seed_stop:
+        if seed_stop or historical:
             # coverage is non-increasing -> this keeps a prefix (production parity)
-            kept = [(p, cv) for p, cv in zip(picks, cover) if cv > r2]
+            kept = [(p, cv) for p, cv in zip(picks, cover) if cv > (r2 if seed_r2 is None else seed_r2)]
             picks = [p for p, _ in kept]
             cover = [cv for _, cv in kept]
         open_slots = free[:len(picks)].tolist()
@@ -304,13 +317,15 @@ class DualRouteSim:
                         st = self._state[key] = _ArmState(K, dk, dv, dev)
                     rec = self._route_update(
                         st, arm, kp, xt, vv, pos, r2=r2, seg_eta=seg_eta, seg_g0=seg_g0,
-                        K=K, seed_stop=seed_stop)
+                        K=K, seed_stop=seed_stop, historical=getattr(cache, "_historical", False),
+                        seed_r2=_reference_seed_r2(cache, b, g, st.alive))
                     rec.update(rank=self._rank, layer=layer, b=b, g=g, arm=arm, seq=seq_id,
                                flush=flush_in_seq, n_tokens=int(T), max_pos=maxp, r2=r2,
                                cache_active=(cache_active if arm == "PROD" else -1))
                     self._fh.write(json.dumps(rec) + "\n")
 
-    def _route_update(self, st, arm, kp, xt, vv, pos, *, r2, seg_eta, seg_g0, K, seed_stop=False) -> dict:
+    def _route_update(self, st, arm, kp, xt, vv, pos, *, r2, seg_eta, seg_g0, K, seed_stop=False,
+                      historical=False, seed_r2=None) -> dict:
         pre = _PRE_SPACE[arm]
         temporal = _TEMPORAL[arm]
         xr = kp if pre else xt                      # routing keys for this arm
@@ -323,7 +338,8 @@ class DualRouteSim:
         # production's current centroids), then scatter the accumulator update.
         assign, opened = _decide_assign(
             xr, st.mu_route(pre), st.alive, st.p_hi, pos,
-            r2=r2, seg_eta=seg_eta, seg_g0=seg_g0, temporal=temporal, seed_stop=seed_stop)
+            r2=r2, seg_eta=seg_eta, seg_g0=seg_g0, temporal=temporal, seed_stop=seed_stop,
+            historical=historical, seed_r2=seed_r2)
         for c in opened:
             st.alive[c] = True
         _apply_update(st, assign, kp, xt, vv, pos)

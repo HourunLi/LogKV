@@ -1,0 +1,6 @@
+config: eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml
+eval_tag: ulysses_k12_checkpoint_k24_p2048_alpha_cache
+log_kv_alpha_exact_tokens: 2048
+# Largest integer widths within the P1024 B'=364 resident byte budget at each length.
+log_kv_B_prime: 350
+log_kv_B_prime_by_length: {32k: 350, 64k: 354, 128k: 356, 256k: 357, 512k: 358, 1m: 358}

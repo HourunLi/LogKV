@@ -141,7 +141,7 @@ class RoutingDiag:
 
         # Batched per-lane quantiles (few syncs regardless of lane count).
         qs = torch.tensor([0.10, 0.50, 0.90], device=dev)
-        sw_q = torch.quantile(sw_l, qs, dim=1)                   # [3, L]
+        sw_q = torch.quantile(sw_l, torch.tensor([.10, .50, .90, .25, .75], device=dev), dim=1)                   # [3, L]
         phi = cache.p_hi_c.reshape(L, K_max).float()            # [L, K_max]
         gap_l = (positions.unsqueeze(1).expand(B, G, T).reshape(L, T).float()
                  - torch.gather(phi, 1, w_l))                    # [L, T]
@@ -191,7 +191,13 @@ class RoutingDiag:
             }
 
         # --- full farthest-point seed-coverage trajectory per lane ---
-        seed_cover = self._seed_coverage(xl, sw_l, dr_l, active_before, K_max)
+        prior = cache._history_coverage(k_raw).reshape(L, T) if getattr(cache, "_historical", False) else None
+        seed_cover = self._seed_coverage(xl, sw_l, dr_l, host["active_before"], K_max, prior)
+        seed_r2 = getattr(cache, "semantic_lambda_seed", lam) * s_h
+        warm = getattr(cache, "semantic_lambda_seed_warm", None)
+        if warm is not None:
+            seed_r2 = torch.where(active_before > 0, warm * s_h, seed_r2)
+        radii = _rows_to_list(seed_r2)
         seed_stop = bool(getattr(cache, "semantic_seed_stop", False))
 
         # --- emit one record per (layer, b, g) flush ---
@@ -205,7 +211,8 @@ class RoutingDiag:
             # Clusters production actually opens this flush: all free seeds, or,
             # under seed-stop, the first seed plus those beyond the radius.
             if n_opened >= 1:
-                kept = 1 + sum(1 for c in cover if c > r2_lane)
+                first = int(not (prior is not None and ab))  # implicit infinite coverage
+                kept = first + sum(c > radii[lane] for c in cover)
                 opened = kept if seed_stop else n_opened
             else:
                 opened = 0
@@ -215,6 +222,8 @@ class RoutingDiag:
                 "n_tokens": int(T), "min_pos": minp, "max_pos": maxp,
                 "n_orphan": int(host["n_orphan"][lane]), "cold_start": ab == 0,
                 "admission_rate": host["adm"][lane], "r2": r2_lane,
+                "s_winner_p25": host["sw_q"][3][lane], "s_winner_p75": host["sw_q"][4][lane],
+                "seed_r2": radii[lane], "historical": prior is not None,
                 "s_winner_p10": host["sw_q"][0][lane], "s_winner_p50": host["sw_q"][1][lane],
                 "s_winner_p90": host["sw_q"][2][lane],
                 "key_norm2": host["key_n2"][lane], "centroid_norm2": host["cent_n2"][lane],
@@ -233,7 +242,7 @@ class RoutingDiag:
                 })
             self._fh.write(json.dumps(rec) + "\n")
 
-    def _seed_coverage(self, xl, sw_l, dr_l, active_before, K_max) -> list[dict]:
+    def _seed_coverage(self, xl, sw_l, dr_l, active_before, K_max, prior=None) -> list[dict]:
         """Mirror _semantic_route_orphans_fast FPS to get the full coverage trace.
 
         cover[j] (j>=1) is the squared distance of seed j to the nearest earlier
@@ -251,10 +260,14 @@ class RoutingDiag:
             if n_opened >= 1:
                 xo = xl[lane].index_select(0, orph)       # [O, d]
                 swo = sw_l[lane].index_select(0, orph)    # novelty == s_winner
-                first = swo.argmax()
+                history = prior[lane, orph] if prior is not None and int(active_before[lane]) else None
+                first = (history if history is not None else swo).argmax()
                 picks = [first]
                 dist = (xo - xo.index_select(0, first.view(1))).square().sum(-1)
                 cover_t = [xo.new_tensor(float("inf"))]
+                if history is not None:
+                    dist = torch.minimum(history, dist)
+                    cover_t.append(history[first])
                 for _ in range(n_opened - 1):
                     dist = dist.index_fill(0, picks[-1].view(1), float("-inf"))
                     nxt = dist.argmax()
@@ -358,15 +371,15 @@ def _aggregate(out_dir: str) -> None:
     table(lambda r: (r["layer"], r["g"]), "(layer, group)")
 
     # Opened-cluster count vs. seed-stop radius, reconstructed from the trajectories.
-    print("\n== opened clusters vs seed-stop radius (all layers/groups/flushes) ==")
-    covers = [r.get("seed_cover", []) for r in rows if r.get("seed_cover")]
+    print("\n== opened clusters vs seed-stop radius (cold starts only) ==")
+    covers = [r["seed_cover"] for r in rows if r["cold_start"] and r.get("seed_cover")]
     r2_typ = wmean(rows, "r2")
     for radius in sorted({round(r2_typ, 4), 1.0, 4.0, 16.0, 64.0}):
         opened = [1 + sum(1 for c in cov if c > radius) for cov in covers if cov]
         if opened:
             mean_open = sum(opened) / len(opened)
             print(f"  radius={radius:>8.4g}: mean opened/flush = {mean_open:.3f} "
-                  f"(production opens all free slots; seed-stop would keep this many)")
+                  f"(seed-stop would keep this many)")
     print("\nStage 1 is a geometry probe; the routing-space test is R2 = "
           "E_post(C_post)/E_post(C_pre), measured by Stage 2A.")
 
