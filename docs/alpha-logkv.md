@@ -19,7 +19,7 @@ Alpha 在 SemanticLogKV 的 recent window 与压缩层之间增加可替换的�
 | Alpha Hybrid | 同一时点，`predict_key` 只改变新候选的尝试顺序 | 与 `cache` 相同，仍由原分数选择换出对象并给双方估值 |
 | `copy_pool/per_token`、`copy_pool/span` | singleton 首次实际合并成多 token 摘要时提名，按 KV 组在 flush 结束时选取 | 梯子已包含该 token 的质量，保留额外副本，副本淘汰时不再归档 |
 
-正式长评默认 `log_kv_alpha_score: cache`。设为 `novelty_tok` 时，使用 PyTorch 对每组的 RoPE 前 Key 计算 `min_c ||k − c||² / ||k||²`，仅考虑有效中心，Key 均方能量下限为 1e-12。每组取段内分数最高的 `max(1, floor(段长 / 4))` 个 token 求平均，再取最高两个有效组求平均。仅一组有效时使用该组，无有效组时记零。该分数直接替换原生失真和 Beta 新颖度，保留旧闭合段加成。预取与即时计算共用同一评分函数。运行配置见 [D/E/F 长评](../README.md#alpha-def-正式长评)。
+正式长评默认 `log_kv_alpha_score: cache`。设为 `novelty_tok` 时，使用 PyTorch 对每组的 RoPE 前 Key 计算 `min_c ||k − c||² / ||k||²`，仅考虑有效中心，Key 均方能量下限为 1e-12。每组取段内分数最高的 `max(1, floor(段长 / 4))` 个 token 求平均，再取最高两个有效组求平均。仅一组有效时使用该组，无有效组时记零。该分数直接替换原生失真和 Beta 新颖度，保留旧闭合段加成。预取与即时计算共用同一评分函数。运行配置见 [D/E/F/G 长评](../README.md#alpha-defg-正式长评)。
 
 以上 Alpha 评测在本层决策，不读取最终层 logits。`predict_key` 以当次候选中位置更早的 Key 估计当前 Key，语言模型 surprisal 则依赖前文对真实 token 的预测概率。两者的误差空间不同。段内失真与新颖度分别来自早期 Alpha 和 Beta，`cache` 是后来配对诊断中对原生评分的称呼。
 
