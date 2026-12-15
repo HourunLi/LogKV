@@ -530,6 +530,34 @@ CUDA 事件计时只在 `log_kv_profile_steps` 指定的步启用。合并上传
 
 A–F 是实验编号，和上文的播种方案 Option A/B 分开。A–D 可沿用现有开关与标定加载入口，E/F 需要改动路由代码。若标定提高了直连率但首批仍开满 K24，优先检查 FPS 距离尾部与孤立候选，再测试跨片段支持度。
 
+### 文档边界路由压力门控
+
+[`analyze_boundary_gate.py`](analyze_boundary_gate.py) 读取 [Stage 1 记录](litgpt/log_kv_routing_diag.py)和一份文档边界元数据，
+判断簇位已满时文档边界是否产生可测的路由压力：若没有，预留簇位也无从捕捉，可以先不跑预留相关的实验组。
+只用记录和边界文件，不导入 `litgpt` 或 torch，同一分析可复用于不同路由策略和序列长度。[回归测试](tests/test_boundary_gate.py)用合成记录覆盖分类、两个基准和拒绝条件。
+
+```bash
+python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <boundaries.json> --out <输出目录>
+```
+
+边界文件由构造 prompt 的一方在分词和截断之后写出，`boundaries` 为各新文档首 token 的位置，严格递增：
+
+```json
+{"flush_tokens": 2048,
+ "sequences": [{"seq": 0, "label": "contiguous", "boundaries": [8192, 16384, 24576]}]}
+```
+
+按各 flush 自身的位置区间分类：`cold`（`active_before == 0`，全部 orphan，排除）、`pre`（首个文档）、
+`mixed`（边界落在区间内部，一批 FPS 同时看到两个文档）、`post<d>`（整批位于边界之后，`d` 为相距的 flush 数）、
+`within`（`d >= horizon`，文档内稳态）。各层各组距离尺度相差数量级，只有同一 lane 内的比值可以汇总，
+因此每条 lane 对两个基准配对：`pre` 取该 lane 首个文档的中位数，不被任何边界污染，判定以它为准；
+`local` 取边界前若干个稳态 flush，更贴近局部，但文档只有几个 flush 时持续性漂移会渗入并抵消掉要测的效应，只能当下界读。
+`s_winner` 分位数按该 lane 的 `r2 = λ_attach × s_h` 归一化；符号检验只看方向，需与 `delta_p50` 一并读。
+
+**限制**　最近邻字段每 `LOGKV_ROUTING_DIAG_NN_STRIDE` 个 flush 写一次（默认 4），文档只有几个 flush 时该步长
+可能整体错开基准窗口，`nn_p50_n` 无法配对，门控采集时把步长设为 1。32K、2048 的 flush 粒度共 16 个 flush，
+8K 文档各 4 个，默认 `horizon=2` 时稳态只有 `d ∈ {2, 3}`。`--require-saturated` 在存在未满簇位的 warm flush 时直接失败。
+
 ### 冷启动与跨片段验证
 
 第一层相同 token ID 的 pre-RoPE K 和 V 不随上下文变化，深层表示才包含前序层传来的上下文。等待可以增加可观察的证据，已经算出的第一层 key 保持不变。允许不同层自然形成不同的簇。**片段提供开簇证据，token 决定归属，簇内相邻条目决定如何压缩。**
