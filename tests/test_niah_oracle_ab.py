@@ -242,24 +242,40 @@ def test_d6_rejects_repeated_prompts_and_indices():
             trace.fresh_prompt_pairs([sample, other], set())
 
 
-def test_d6_runs_both_arms_on_new_prompts_without_oracle(monkeypatch, tmp_path, capsys):
-    archive = tmp_path / "d5.jsonl"
-    output = tmp_path / "d6.jsonl"
+def test_d7_locates_the_queried_binding_not_the_first_key():
+    prompt = ("One of the special magic numbers for first is: 1234567. "
+              "One of the special magic numbers for quiet-contact lens is: 7654321. "
+              "What is the special magic number for quiet-contact lens?")
+    offsets = [(i, i + 1) for i in range(len(prompt))]
+    _, key, value, answer, depth = trace.locate(prompt, offsets, ["7654321"])
+    assert "".join(prompt[i] for i in key) == "quiet-contact lens"
+    assert "".join(prompt[i] for i in value) == answer == "7654321"
+    assert depth == prompt.index("One of", 1) / len(prompt)
+    with pytest.raises(RuntimeError, match="found 2"):
+        trace.locate(prompt.replace("1234567", "7654321"), offsets, ["7654321"])
+
+
+@pytest.mark.parametrize("d7", [False, True], ids=["D6", "D7"])
+def test_fresh_novelty_runs_both_arms_without_oracle(monkeypatch, tmp_path, capsys, d7):
+    archive = tmp_path / "previous.jsonl"
+    output = tmp_path / "fresh.jsonl"
     archive.write_text(json.dumps(dict(
         index=0, prompt="old", prompt_hash=sha256(b"old").hexdigest(), target=["1"],
         task="niah_single_2", length=32768, checkpoint="original", alpha_exact_tokens=1024,
-        cluster_k_max=24, recent_size=2048, second_arm="novelty_tok", cache={}, novelty_tok={}, oracle={},
+        cluster_k_max=24, recent_size=2048, second_arm="novelty_tok", cache={}, novelty_tok={},
+        **({} if d7 else {"oracle": {}}),
     )))
     monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setattr(sys, "argv", ["trace", "--config", "test", "--admission-ab",
-                        "--admission-score", "novelty_tok", "--seed", "123", "--samples", "2",
-                        "--held-out-from", str(archive), "--out", str(output)])
+    flags = ["--d7-from"] if d7 else ["--admission-ab", "--admission-score", "novelty_tok", "--held-out-from"]
+    monkeypatch.setattr(sys, "argv", ["trace", "--config", "test", "--device", "cpu", "--seed", "123",
+                        "--samples", "2", *flags, str(archive), "--out", str(output)])
 
     def build(args):
         assert args.checkpoint == "original"
         tok = SimpleNamespace(vocab_size=128, alpha_span_boundary_ids=[], alpha_line_end_ids=[],
                               encode=lambda text: torch.tensor(list(text.encode())), decode=None)
-        return None, SimpleNamespace(model=None, tokenizer=tok, tokenizer_dir="", _reset_eval_cache=None,
+        return None, SimpleNamespace(model=SimpleNamespace(max_seq_length=args.length + 1024),
+                                     tokenizer=tok, tokenizer_dir="", _reset_eval_cache=None,
                                      config=SimpleNamespace(padded_vocab_size=128), checkpoint_dir=args.checkpoint,
                                      log_kv_alpha_exact_tokens=1024, log_kv_cluster_k_max=24, log_kv_recent_size=2048,
                                      log_kv_dense_mode=False, log_kv_group_budgets_path=None,
@@ -268,17 +284,19 @@ def test_d6_runs_both_arms_on_new_prompts_without_oracle(monkeypatch, tmp_path, 
     def tokenizer(text, **kwargs):
         return dict(input_ids=list(text.encode()), offset_mapping=[(i, i + 1) for i in range(len(text))])
 
+    draws = []
+
     def draw(haystack, *, num_samples, random_seed=42, **kwargs):
         assert (random_seed, num_samples) == (123, 2)
-        assert kwargs["max_seq_length"] == 32768 and kwargs["type_needle_v"] == "numbers"
-        return [dict(index=i, prompt=f"new{i}", outputs=["7"]) for i in range(num_samples)]
+        draws.append((kwargs["max_seq_length"], kwargs["type_needle_v"], kwargs.get("num_needle_k", 1)))
+        return [dict(index=i, prompt=f"group{len(draws)} new{i}", outputs=["7"]) for i in range(num_samples)]
 
     calls = []
 
     def run(model, tracer, ids, offsets, prompt, *args, gold_suffix):
         assert gold_suffix == ([32, 55], 1)
         calls.append((prompt, tracer.admission_score))
-        correct = (prompt == "new0") == (tracer.admission_score == "novelty_tok")
+        correct = prompt.endswith("new0") == (tracer.admission_score == "novelty_tok")
         return dict(correct=correct, answer_nll=0.5 if correct else 2, value_full_layers=[], value_exact_per_layer=[0],
                     evidence_per_layer=[dict(full=False, pool_tokens=0, extra_tokens=0)])
 
@@ -290,11 +308,18 @@ def test_d6_runs_both_arms_on_new_prompts_without_oracle(monkeypatch, tmp_path, 
                         SimpleNamespace(generate_samples=draw, get_haystack=lambda **kw: "essay"))
     monkeypatch.setattr(trace, "trace_sample", run)
     trace.main()
-    assert calls == [(p, arm) for p in ("new0", "new1") for arm in ("cache", "novelty_tok")]
+    assert draws == ([(32768, "uuids", 1), (32768, "numbers", 4), (65536, "numbers", 1),
+                      (131072, "numbers", 1)] if d7 else [(32768, "numbers", 1)])
+    assert calls == [(f"group{i + 1} new{j}", arm) for i in range(len(draws)) for j in range(2)
+                     for arm in ("cache", "novelty_tok")]
     rows = trace.read_jsonl(output)
-    assert [r["answer_nll_delta"] for r in rows] == [-1.5, 1.5]
+    assert [r["answer_nll_delta"] for r in rows] == [-1.5, 1.5] * len(draws)
     assert all(r["seed"] == 123 and "oracle" not in r and "oracle_scope" not in r for r in rows)
     report = capsys.readouterr().out
-    assert "answers rescued=1 [0] regressed=1 [1] net=+0" in report
+    assert report.count("answers rescued=1 [0] regressed=1 [1] net=+0") == len(draws)
+    if d7:
+        assert [(r["task"], r["length"]) for r in rows] == [g for g in trace.D7_GROUPS for _ in range(2)]
+        assert [r["max_new"] for r in rows] == [64, 64] + [32] * 6
+        assert "niah_single_2 128K" in report
     assert "cache wrong: rescued=1/1" in report and "cache correct: regressed=1/1" in report
     assert "improved=1 tied=0 worse=1" in report and "Oracle" not in report

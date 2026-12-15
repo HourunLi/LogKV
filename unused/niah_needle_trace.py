@@ -35,6 +35,8 @@ With --admission-score novelty_tok --ab-input ORACLE.jsonl, run only token novel
 on all archived prompts and compare generation and Answer NLL by baseline correctness.
 Without --ab-input, novelty_tok runs both arms on fresh seeded prompts. Use
 --held-out-from D5.jsonl to pin the checkpoint and reject repeated prompts.
+--d7-from D6.jsonl runs fresh cache/novelty_tok pairs on UUIDs and Multikey at
+32K and numbers at 64K and 128K. --samples is per task and length.
 --replay-d3 D3.jsonl runs only native prefill, comparing predictive, token novelty and
 P3 decisions from the same incoming pool at evidence admission and eviction flushes.
 Both runs use the same Alpha budget and start with an empty cache. Use --ab-input AB.jsonl
@@ -88,6 +90,10 @@ import torch.distributed as dist
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import litgpt.alpha_log_kv as al  # noqa: E402
 from litgpt.log_kv_cache import LogStructuredKVCache  # noqa: E402
+from long_eval_plan import ORIGINAL, overrides_for  # noqa: E402
+
+D7_GROUPS = (("niah_single_3", 32768), ("niah_multikey_1", 32768),
+             ("niah_single_2", 65536), ("niah_single_2", 131072))
 
 NEEDLE_RE = re.compile(r"One of the special magic (?:numbers|uuids) for ([^.\r\n]+?) is: (\S+)\.")
 INSTRUCTION_END = "\n"  # The RULER instruction is the first line of the prompt.
@@ -736,11 +742,12 @@ def needle_fate(cache, needle_positions, value_positions):
     }
 
 
-def locate(prompt, offsets):
-    """Locate the needle and the key/value inside it, excluding the query at the end."""
-    match = NEEDLE_RE.search(prompt)
-    if match is None:
-        raise RuntimeError("needle sentence not found in prompt")
+def locate(prompt, offsets, answers=None):
+    """Locate the queried binding, including when distractor keys precede it."""
+    matches = [m for m in NEEDLE_RE.finditer(prompt) if answers is None or m.group(2) in answers]
+    if len(matches) != 1:
+        raise RuntimeError(f"expected one matching needle sentence for {answers!r}, found {len(matches)}")
+    match = matches[0]
     s, e = match.span()
     ks, ke = match.span(1)
     vs, ve = match.span(2)
@@ -818,7 +825,7 @@ def span_retention(target, flushes, generation_steps):
 def trace_sample(model, tracer, ids, offsets, prompt, answers, decode, generate, reset, max_new, kinds,
                  *, lost_layers=None, first_admission=None, cache_gain_layers=None, cache_gain_targets=None,
                  generation_spans=(), trace_flushes=False, gold_suffix=None):
-    needle, key_tokens, value_tokens, value, depth = locate(prompt, offsets)
+    needle, key_tokens, value_tokens, value, depth = locate(prompt, offsets, answers)
     tracer.selection_flushes = 0
     tracer.first_admissions = 0
     tracer.cold_flushes = 0
@@ -990,7 +997,7 @@ def summarize_nll(records, before, after):
           f"tied={deltas.count(0)} worse={sum(d > 0 for d in deltas)}")
 
 
-def summarize_admission_ab(records, archived=None):
+def summarize_admission_ab(records, archived=None, *, study="D6"):
     second_arm = records[0]["second_arm"] if records else "predict_key"
     d3 = second_arm == "admission_only"
     novelty = second_arm == "novelty_tok"
@@ -1011,7 +1018,7 @@ def summarize_admission_ab(records, archived=None):
         heading = "D5 by prompt_hash (archived cache and Oracle, live novelty_tok)"
         arms["oracle"] = [r["oracle"] for r in records]
     elif novelty:
-        heading = "D6 paired generation (cache vs novelty_tok)"
+        heading = f"{study} paired generation (cache vs novelty_tok)"
     if d3:
         heading = "D3 by prompt_hash (archived cache mistakes only)"
         arms["oracle"] = [r["oracle"] for r in records]
@@ -1105,7 +1112,7 @@ def _probe_model_paths(ev, cfg, checkpoint):
 
 def admission_archive(args):
     # Other diagnostics also call build_lm without the admission flags.
-    for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from"):
+    for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from", "d7_from"):
         if path := getattr(args, name, None):
             return path
     return None
@@ -1136,7 +1143,10 @@ def build_lm(args):
         p.resolve() for p in _mount_candidates(args.checkpoint)
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
-    lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=cfg.get("config_overrides"),
+    overrides = cfg.get("config_overrides")
+    if getattr(args, "d7_from", None):
+        overrides = overrides_for(args.length, args.length / ORIGINAL, overrides or {})
+    lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=overrides,
                     tokenizer_dir=tokenizer_dir, **kwargs)
     return ev, lm
 
@@ -1144,20 +1154,22 @@ def build_lm(args):
 def ruler_samples(args, hf_tokenizer):
     from lm_eval.tasks.ruler.niah_utils import TEMPLATE
     from lm_eval.tasks.ruler.prepare_niah import generate_samples, get_haystack
-    seed_args = {}
+    options = {}
     if args.seed is not None:
         random.seed(args.seed)
         np.random.seed(args.seed)
         # Some RULER versions also use a private RNG for needle generation.
         params = inspect.signature(generate_samples).parameters
         if "random_seed" in params:
-            seed_args["random_seed"] = args.seed
+            options["random_seed"] = args.seed
         elif "seed" in params:
-            seed_args["seed"] = args.seed
-    value_type = {"niah_single_2": "numbers", "niah_single_3": "uuids"}[args.task]
+            options["seed"] = args.seed
+    value_type = {"niah_single_2": "numbers", "niah_single_3": "uuids", "niah_multikey_1": "numbers"}[args.task]
+    if args.task == "niah_multikey_1":
+        options["num_needle_k"] = 4
     return generate_samples(get_haystack(type_haystack="essay"), max_seq_length=args.length, template=TEMPLATE,
                             type_haystack="essay", type_needle_k="words", type_needle_v=value_type,
-                            num_samples=args.samples, TOKENIZER=hf_tokenizer, **seed_args)
+                            num_samples=args.samples, TOKENIZER=hf_tokenizer, **options)
 
 
 def render_prompt(sample):
@@ -1171,10 +1183,10 @@ def fresh_prompt_pairs(samples, excluded_hashes):
     pairs = [(s["index"], hashlib.sha256(render_prompt(s).encode()).hexdigest()) for s in samples]
     hashes = {digest for _, digest in pairs}
     if len(hashes) != len(samples) or len({index for index, _ in pairs}) != len(samples):
-        raise ValueError("D6 requires distinct sample indices and prompt hashes")
+        raise ValueError("fresh prompts require distinct sample indices and prompt hashes")
     overlap = hashes.intersection(excluded_hashes)
     if overlap:
-        raise ValueError(f"D6 overlaps the previous archive by {len(overlap)} prompt hashes")
+        raise ValueError(f"fresh sample set overlaps the previous archive by {len(overlap)} prompt hashes")
     return set(pairs)
 
 
@@ -1644,6 +1656,8 @@ def trace_records(args, ev, lm, hf_tokenizer, samples):
                          if generation_ab or flush_replay else {})
             if args.admission_score in ("oracle", "novelty_tok"):
                 suffix = answer_suffix(hf_tokenizer, prompt, sample["outputs"][0])
+                if args.d7_from and len(ids) + max(args.max_new, len(suffix[0])) > lm.model.max_seq_length:
+                    raise ValueError(f"{args.task} sample {sample['index']} exceeds the model window with generation")
                 span_args["gold_suffix"] = suffix
             record = trace_sample(*sample_args, **span_args)
             if args.ab_input or generation_ab:
@@ -1714,7 +1728,8 @@ def run_trace(args, rank, world_size):
     expected_gains = None
     expected_pairs = None
     d5 = args.admission_score == "novelty_tok" and bool(args.ab_input)
-    d6 = args.admission_score == "novelty_tok" and not args.ab_input
+    fresh = args.admission_score == "novelty_tok" and not args.ab_input
+    study = "D7" if args.d7_from else "D6"
     excluded_hashes = set()
     oracle_replay = args.admission_score == "admission_only" or d5
     archive_path = admission_archive(args)
@@ -1723,7 +1738,7 @@ def run_trace(args, rank, world_size):
         if rank == 0:
             original = read_jsonl(archive_path)
             required_arm = "oracle" if oracle_replay or args.replay_d3 else "predict_key"
-            if args.held_out_from:
+            if fresh:
                 required_arm = "novelty_tok"
             if not original or not {"cache", required_arm, "prompt_hash"} <= original[0].keys():
                 raise ValueError("A/B input must be a nonempty --admission-ab JSONL")
@@ -1731,12 +1746,17 @@ def run_trace(args, rank, world_size):
             if len(settings) != 1:
                 raise ValueError("A/B input requires one checkpoint, budget, task and length")
             metadata[0] = (*settings.pop(), len(original))
-            if args.held_out_from:
-                if metadata[0][2:4] != (args.task, args.length):
+            if fresh:
+                if args.d7_from:
+                    if metadata[0][1:4] != (1024, "niah_single_2", 32768) or any(
+                        (r["cluster_k_max"], r["recent_size"]) != (24, 2048) or "oracle" in r for r in original
+                    ):
+                        raise ValueError("D7 needs the D6 niah_single_2 32K K24 P1024 Recent 2K archive")
+                elif metadata[0][2:4] != (args.task, args.length):
                     raise ValueError("D6 task and length must match the D5 archive")
                 archived_ab_samples(original, second_arm="novelty_tok")  # Verify the archived text and hashes.
                 excluded_hashes = {row["prompt_hash"] for row in original}
-                metadata[0] = (*metadata[0][:4], args.samples)
+                metadata[0] = (*metadata[0][:2], args.task, args.length, args.samples)
             elif args.replay_d3:
                 samples = archived_ab_samples(original, second_arm="admission_only")
                 if (len(samples) != args.samples or len({s["index"] for s in samples}) != args.samples
@@ -1804,7 +1824,7 @@ def run_trace(args, rank, world_size):
             args.admission_ab = True  # Reuse the original A/B selection and prefill path.
 
     ev, lm = build_lm(args)
-    if (oracle_replay or args.replay_d3 or args.held_out_from) and rank == 0:
+    if (oracle_replay or args.replay_d3 or (fresh and archive_path)) and rank == 0:
         if {(r["cluster_k_max"], r["recent_size"]) for r in original} != {
             (lm.log_kv_cluster_k_max, lm.log_kv_recent_size)
         }:
@@ -1818,8 +1838,8 @@ def run_trace(args, rank, world_size):
         raise ValueError("A/B and cache gain replay require the standard Alpha span selector and a single prefill forward")
     if (args.replay_cache_gains or args.replay_d3) and lm.log_kv_alpha_hybrid:
         raise ValueError("cache replay requires native cache selection")
-    if (args.admission_score == "oracle" or d6) and rank == 0:
-        print(f"{'D6' if d6 else 'Oracle'} A/B checkpoint={lm.checkpoint_dir} K={lm.log_kv_cluster_k_max} "
+    if (args.admission_score == "oracle" or fresh) and rank == 0:
+        print(f"{study if fresh else 'Oracle'} A/B checkpoint={lm.checkpoint_dir} K={lm.log_kv_cluster_k_max} "
               f"P={lm.log_kv_alpha_exact_tokens} recent={lm.log_kv_recent_size} "
               f"task={args.task} length={args.length} samples={args.samples} seed={args.seed}", flush=True)
     from transformers import AutoTokenizer
@@ -1846,9 +1866,9 @@ def run_trace(args, rank, world_size):
                 print(f"Tracing {count} lost full-answer sample-layers", flush=True)
         elif args.admission_ab and len(samples) != args.samples:
             raise RuntimeError(f"expected {args.samples} paired samples, got {len(samples)}")
-        if d6:
+        if fresh:
             expected_pairs = fresh_prompt_pairs(samples, excluded_hashes)
-            print(f"D6: {len(expected_pairs)} unique prompts, excluded {len(excluded_hashes)} prior hashes. "
+            print(f"{study}: {len(expected_pairs)} unique prompts, excluded {len(excluded_hashes)} prior hashes. "
                   "Running cache and novelty_tok.", flush=True)
     if world_size > 1:
         shards = [samples[i::world_size] for i in range(world_size)] if rank == 0 else None
@@ -1865,7 +1885,7 @@ def run_trace(args, rank, world_size):
             return
         records = sorted((record for shard in gathered for record in shard),
                          key=lambda record: (record["index"], record.get("layer", -1)))
-    elif archive_path or d6:
+    elif archive_path or fresh:
         records = list(records)  # Validate every pair before writing the report.
 
     if expected_gains is not None:
@@ -1879,6 +1899,8 @@ def run_trace(args, rank, world_size):
         keys = {(r["index"], r["prompt_hash"]) for r in records}
         if keys != expected_pairs or len(records) != len(expected_pairs):
             raise RuntimeError("generation A/B must cover each selected prompt exactly once")
+    if args.d7_from:
+        return records
     if oracle_replay:
         by_hash = {r["prompt_hash"]: r for r in original}
         for record in records:
@@ -1939,6 +1961,42 @@ def run_trace(args, rank, world_size):
         summarize(saved)
 
 
+def run_d7(args, rank, world_size):
+    """Finish and persist one group before allocating the next length's model window."""
+    import gc
+
+    table = []
+    for i, (task, length) in enumerate(D7_GROUPS):
+        group = argparse.Namespace(**vars(args))
+        group.task, group.length = task, length
+        # A UUID may take more than 32 tokens including separators.
+        if task == "niah_single_3":
+            group.max_new = max(args.max_new, 64)
+        rows = run_trace(group, rank, world_size)
+        if rank == 0:
+            with open(args.out, "w" if i == 0 else "a", encoding="utf-8") as out:
+                for row in rows:
+                    out.write(json.dumps(row) + "\n")
+            label = f"{task} {length // 1024}K"
+            summarize_admission_ab(rows, study=f"D7 {label}")
+            a, b = "cache", "novelty_tok"
+            correct = [sum(r[k]["correct"] for r in rows) for k in (a, b)]
+            changes = Counter(r["answer_change"] for r in rows)
+            nll = [statistics.mean(r[k]["answer_nll"] for r in rows) for k in (a, b)]
+            table.append(f"{label:<22} {len(rows):3} {correct[0]:3} {correct[1]:3} "
+                         f"{changes['rescued']:3} {changes['regressed']:3} {correct[1] - correct[0]:+4} "
+                         f"{nll[0]:.6f} {nll[1]:.6f} {nll[1] - nll[0]:+.6f}")
+        # trace_sample restores a bound forward method, which can keep the old model in a cycle.
+        _ACTIVE[0] = None
+        gc.collect()
+        if torch.device(args.device).type == "cuda":
+            torch.cuda.empty_cache()
+    if rank == 0:
+        print("D7 A=cache B=novelty_tok")
+        print("task length              N   A   B  0→1 1→0 net  NLL_A    NLL_B    delta(B-A)")
+        print("\n".join(table), flush=True)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", required=True, help="experiment YAML, as for eval.sh")
@@ -1951,6 +2009,7 @@ def main():
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d7-from", metavar="D6.jsonl", help="four fresh paired groups using the D6 checkpoint")
     mode.add_argument("--admission-ab", action="store_true", help="compare cache with the selected second arm")
     mode.add_argument("--replay-d3", help="D4 native prefill and same-state selection diagnostics from D3 JSONL")
     mode.add_argument("--replay-ab", help="match original A/B prompts by hash and trace layers where only cache kept the full answer")
@@ -1979,6 +2038,11 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    if args.d7_from:
+        if args.ab_input or args.held_out_from or args.admission_score not in ("cache", "novelty_tok"):
+            p.error("--d7-from uses only the D6 archive and compares cache with novelty_tok")
+        args.admission_ab = True
+        args.admission_score = "novelty_tok"
     if args.replay_d3 and (args.oracle != "none" or args.admission_score != "cache"):
         p.error("--replay-d3 requires native cache scoring without Oracle protection")
     if args.admission_score == "oracle" and (not args.admission_ab or args.samples < 1 or args.max_new < 1):
@@ -2006,7 +2070,7 @@ def main():
         if not args.admission_ab or args.samples < 1 or args.max_new < 1:
             p.error("novelty_tok requires --admission-ab, positive --samples and positive --max-new")
         if not args.ab_input and args.seed is None:
-            p.error("D6 requires --seed for fresh prompts")
+            p.error("D6 and D7 require --seed for fresh prompts")
     if args.held_out_from and (args.ab_input or args.admission_score != "novelty_tok"):
         p.error("--held-out-from requires novelty_tok without --ab-input")
     if args.ab_input and not (args.admission_ab and args.admission_score in ("hybrid", "admission_only", "novelty_tok")):
@@ -2024,10 +2088,11 @@ def main():
         p.error("--out must differ from the A/B, prompt and timeline inputs")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    run = run_d7 if args.d7_from else run_trace
     if world_size == 1:
         # Direct launches can inherit a parent job's rank without its process group.
         os.environ["RANK"] = "0"
-        run_trace(args, rank=0, world_size=1)
+        run(args, rank=0, world_size=1)
         return
     if torch.device(args.device).type == "cuda":
         local_rank = int(os.environ["LOCAL_RANK"])
@@ -2039,7 +2104,7 @@ def main():
         args.device = f"cuda:{local_rank}"
     dist.init_process_group("gloo", timeout=timedelta(hours=12))
     try:
-        run_trace(args, dist.get_rank(), dist.get_world_size())
+        run(args, dist.get_rank(), dist.get_world_size())
     finally:
         dist.destroy_process_group()
 

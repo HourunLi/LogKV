@@ -75,6 +75,24 @@ token 的均值（至少一个），再取分数最高的两个有效组求平�
 合并时逐条核对样本编号和哈希。输出两组答对数、救回和退化的样本编号、净增题数，
 并按 cache 原错、原对分组报告变化。`answer_nll_delta` 为 novelty_tok 减 cache，负值表示改善。
 
+### D7 跨任务和长度的配对验证
+
+`--d7-from <D6.jsonl> --seed 123 --samples 64` 从 D6 锁定 8B K12 checkpoint，核对 K24、
+P1024 和 Recent 2048。四组分别采样，每组 64 条，排除 D6 的 prompt 哈希。在同一张卡上对每条
+prompt 分别运行原生 cache 和纯 `novelty_tok`，沿用 D6 的分段、置换、贪心生成和 Answer NLL 口径。
+不运行 Oracle。窗口与 YaRN 按 [长评计划](../long_eval_plan.py) 的 `per_length` 模式设置。
+
+| 任务 | 长度 | 每组两种策略的生成上限 | 目标 |
+| --- | ---: | ---: | --- |
+| `niah_single_3` | 32K | 64 | UUID |
+| `niah_multikey_1` | 32K | 32 | 4 个键中被查询的 1 个数值 |
+| `niah_single_2` | 64K | 32 | 单个数值 |
+| `niah_single_2` | 128K | 32 | 单个数值 |
+
+每组完成并核对样本编号和哈希后写入同一个 JSONL。`index` 在各组内独立编号，用
+`(task, length, prompt_hash)` 区分样本。最终按任务和长度列出两组答对数、救回、退化、净增和
+平均 Answer NLL，差值为 `novelty_tok - cache`。跨任务比较应关注各组内部配对变化。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，
