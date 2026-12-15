@@ -18,6 +18,16 @@
   `answer_token_nll` 保存逐 token 值。每条 `answer_nll_delta` 为 Oracle 减 cache，负数表示改善。
   汇总时每条 prompt 等权。正确前缀与生成结果不符时，清空缓存后单独重放评分，不改变 D1 输出。
 
+### D3 首次入池
+
+`--admission-ab --admission-score admission_only --ab-input <D1/D2.jsonl> --samples 14`
+校验归档中全部 prompt 的 SHA-256，筛选 A 组答错的题。`--samples` 必须与错题数相同。
+只运行 B 组，每层中关联词或答案所在的原生片段首次闭合时强制保留一次。未闭合尾段沿用原生必留规则，
+后续更新恢复原生打分、旧段加成和整段置换。`first_admission_spans` 统计本次生成中获得提权的片段×层数。
+
+按 `prompt_hash` 复用 A（cache）及 C（持续 Oracle）的结果。D3 的 `answer_nll_delta` 为 B 减 A，
+汇总同时列出 C 减 A 和 C 减 B。仅在原错题上计算救回，不能据此推算全量净增或原答对题的退化。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

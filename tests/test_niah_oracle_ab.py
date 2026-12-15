@@ -1,10 +1,60 @@
 """CPU checks for the paired Oracle Admission and Answer NLL diagnostic."""
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from unused import niah_needle_trace as trace
+
+
+def test_admission_only_waits_for_closure_then_allows_native_eviction(monkeypatch):
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.admission_score = "admission_only"
+    tracer.evidence_positions = {1, 2}
+    scores = iter([[.5], [.5, .9], [.5, .53], [.5, .7]])
+    monkeypatch.setattr(trace.al, "score_spans", lambda *a, **kw: torch.tensor(next(scores)))
+
+    def update(pool, positions, ends):
+        old = pool.positions if pool else [[]]
+        width = len(old[0])
+        k = torch.ones(1, 1, width + len(positions), 2)
+        return tracer.select(k, k, pool.spans if pool else [[]], old, [positions], [ends], width, 2, 2)
+
+    pending = update(None, [1], [False])
+    assert pending.spans == [[(1, False)]] and tracer.first_admissions == 0
+    first = update(pending, [2, 3, 4], [True, False, True])
+    assert first.positions == [[1, 2]] and tracer.first_admissions == 1
+    kept = update(first, [5, 6], [False, True])
+    assert kept.positions == [[1, 2]]  # native 1.1 incumbent bonus
+    evicted = update(kept, [7, 8], [False, True])
+    assert evicted.positions == [[7, 8]] and evicted.archive_positions[0].tolist() == [1, 2]
+    assert tracer.first_admissions == 1
+
+
+def test_d3_selects_cache_errors_even_when_persistent_oracle_failed(capsys):
+    def arm(correct, nll):
+        return dict(correct=correct, answer_nll=nll, value_full_layers=[], value_exact_per_layer=[0],
+                    evidence_per_layer=[dict(full=False, pool_tokens=0, extra_tokens=0)])
+
+    def row(i, correct):
+        text = str(i)
+        return dict(index=i, prompt=text, prompt_hash=sha256(text.encode()).hexdigest(), target=["42"],
+                    second_arm="oracle", oracle_scope="key_value_spans", cache=arm(correct, 2), oracle=arm(False, 1))
+
+    rows = [row(9, True), row(4, False)]
+    sample, = trace.oracle_misses(rows, 1)
+    assert sample["index"] == 4
+    with pytest.raises(ValueError, match="cache mistakes"):
+        trace.oracle_misses(rows, 2)
+    with pytest.raises(ValueError, match="prompt_hash"):
+        trace.oracle_misses([dict(rows[0], prompt="changed"), rows[1]], 1)
+    trace.summarize_admission_ab([dict(rows[1], second_arm="admission_only", admission_only=arm(True, .5),
+                                       answer_nll_delta=-1.5)])
+    output = capsys.readouterr().out
+    assert "cache -> admission_only\nanswers rescued=1 [4]" in output
+    assert "Answer NLL (admission_only - cache) mean=-1.500000" in output
+    assert "admission_only -> oracle\nanswers rescued=0 [] regressed=1 [4]" in output
 
 
 def test_oracle_keeps_only_key_and_answer_spans_across_flushes():
