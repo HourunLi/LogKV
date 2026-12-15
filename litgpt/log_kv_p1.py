@@ -77,7 +77,7 @@ def compare_attach(plan, replay, actual, order, counts, positions, alive, scales
     return out
 
 
-def dispatch(cache, path, alive, assign, counts, positions, seconds, device, *, comparison=None):
+def dispatch(cache, path, alive, assign, counts, positions, seconds, device, *, comparison=None, loads=None):
     """Called after normal host readback. Duration includes route decision and readback, not commit."""
     valid = np.arange(assign.shape[2])[None, None, :] < counts[:, None, None]
     if np.any(valid & ((assign < 0) | (assign >= cache.K_max))) or np.any(~valid & (assign != -1)):
@@ -96,4 +96,6 @@ def dispatch(cache, path, alive, assign, counts, positions, seconds, device, *, 
                  assignment_sha256=hashlib.sha256(assign.tobytes()).hexdigest())
     if comparison is not None:
         event["comparison"] = comparison
+    if loads is not None:
+        event["loads"] = loads
     emit("dispatch", event)

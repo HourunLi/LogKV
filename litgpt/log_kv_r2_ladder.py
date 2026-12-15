@@ -774,7 +774,7 @@ def _cpu_state(cache):
     return SimpleNamespace(shared_tier=True, **{n: getattr(cache, n).detach().cpu() for n in fields.split()})
 
 
-def _distortion(state, positions, blocks, boundary=None):
+def _distortion(state, positions, blocks, boundary=None, clusters=None):
     """Direct member SSE, including singletons. The copy pool is checked separately."""
     import numpy as np
 
@@ -786,6 +786,8 @@ def _distortion(state, positions, blocks, boundary=None):
     if boundary is not None:
         # Use recovered members, not the slot range (different owners interleave).
         prefix = np.asarray(members) < boundary
+        if clusters is not None:
+            owners = np.repeat([row.cluster for row in state.summaries], weights)
         left = np.add.reduceat(prefix.astype(np.int64), starts)
         mixed = np.flatnonzero((left > 0) & (left < weights))
         result.update(prefix_mass=int(prefix.sum()), suffix_mass=int((~prefix).sum()),
@@ -799,6 +801,13 @@ def _distortion(state, positions, blocks, boundary=None):
         realized = float(residual.sum())
         if boundary is not None:
             per_token = residual.sum(axis=1)
+            if clusters is not None:
+                energy = np.square(x).sum(axis=1)
+                for part, mask in (("prefix", prefix), ("suffix", ~prefix)):
+                    name = part + "_" + key
+                    result[name + "_energy"] = float(energy[mask].sum())
+                    result[name + "_by_cluster"] = np.bincount(
+                        owners[mask], weights=per_token[mask], minlength=clusters).tolist()
             result["prefix_" + key] = float(per_token[prefix].sum())
             result["suffix_" + key] = float(per_token[~prefix].sum())
             # Sorted members within each summary. Ward uses raw means, not decoded INT8.
@@ -835,12 +844,22 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         prod._p1_audit = (shadow, [{} for _ in range(prod.n_groups)],
                           [[] for _ in range(prod.n_groups)], {})
     shadow, owners, raw, index = prod._p1_audit
+    boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None
+    if prod._phase2:
+        from litgpt.log_kv_phase2 import MergeCounts
+        shadow._phase2_merges = MergeCounts(shadow, boundary if min(host[0]) >= boundary else 0)
     shadow._copy_candidates = {}
     try:
         with torch.no_grad(), shadow._semantic_deferred_scalars():
             shadow._semantic_attach_commit(assign, order, counts, k, v, pos, host, record=False)
         commit_candidates(shadow)
+        if prod._phase2:
+            merges = shadow._phase2_merges.finish(shadow)
+            storages = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes()
+                        for name, x in prod.named_buffers() if name not in ("cos_cache", "sin_cache")}
+            cache_bytes = sum(storages.values())
     finally:
+        shadow._phase2_merges = None
         shadow._copy_candidates = None
 
     for field in ("alpha_valid", "pool_offsets", "tier_cluster", "level_count", "n_total", "alive"):
@@ -868,7 +887,8 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         emit("shadow", dict(layer=prod._p1_layer, g=g, seq=prod._p1_seq, flush=len(raw[g])-1,
                             match=True, mass=sum(a.masses), private=a.private_ladder_occupancy,
                             shared=a.shared_tier_occupancy, copies=a.copy_pool_occupancy,
-                            **_distortion(a, index, raw[g], int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None)))
+                            **(dict(merges=merges[g], cache_bytes=cache_bytes) if prod._phase2 else {}),
+                            **_distortion(a, index, raw[g], boundary, prod.K_max if prod._phase2 else None)))
 
 
 def to_json(reports: list[LadderDistortionReport], path: str) -> None:

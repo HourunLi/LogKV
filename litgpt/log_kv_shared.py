@@ -50,6 +50,8 @@ def _tier(cache, lane, rows, plans, replay, *, observe_merge=None):
         ages = cache.level_p_lo[b, g, :, top].flatten().tolist()
         steps = _tier_plan(tags, weights, ages, c, rows[2].tolist(), rows[8].tolist())
         plans.append(steps)
+        if getattr(cache, "_phase2_merges", None) is not None:
+            cache._phase2_merges.jobs.append(([lane], [len(steps)], rows[8], steps))
     else:
         steps = next(replay)
     if len(steps) != len(rows[0]):
@@ -176,6 +178,8 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
                     steps = torch.empty((len(compact[0]), 2), dtype=torch.int32, device=take.device)
                     decisions.append(steps)
                 job = (tier_lanes, lengths, compact, steps, replay is not None)
+                if getattr(cache, "_phase2_merges", None) is not None:
+                    cache._phase2_merges.jobs.append((tier_lanes, lengths, compact[8], steps))
                 if pending is None:
                     fused.shared_tier_batch(cache, [job])
                 else:
@@ -190,6 +194,8 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
                 stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats, layout=layout)
             else:
                 stage, cuts = fused.shared_beta(compact, cuts, limit, stats, layout=layout)
+        if getattr(cache, "_phase2_merges", None) is not None:
+            cache._phase2_merges.beta(compact, stage, layout, cuts, [lanes[i] for i in active], lengths)
         if row_counts is not None:
             row_counts["computed_rows"] += stage[0].size(0)
         if cache._copy_candidates is not None:

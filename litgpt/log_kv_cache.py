@@ -915,6 +915,7 @@ class LogStructuredKVCache(nn.Module):
             raise ValueError("invalid novelty margin")
         self._p1_layer = layer_idx
         self._p1_stats = bool(os.environ.get("LOGKV_P1_DIR")) and os.environ.get("LOGKV_P1_TIMING_ONLY") != "1"
+        self._phase2 = self._p1_stats and os.getenv("LOGKV_P1_PHASE2") == "1"
         compare_layers = os.getenv("LOGKV_P1_COMPARE_LAYERS", "")
         # Reproduce the old fused D on every layer only for the historical diagnostic.
         self._p1_legacy_fused = self._p1_stats and bool(compare_layers)
@@ -5436,13 +5437,14 @@ class LogStructuredKVCache(nn.Module):
                 return self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
                                                         n_free_t, seeds, group_start, device_result=True,
                                                         trace=trace, check_seed=check_seed)
+            trace = {} if self._phase2 and not self._replaying_updates else None
             assign = None
             if marker and fused is None:
                 # All groups, including full ones in a mixed batch, use C's exact winner.
                 path = "torch_no_fps"
                 assign = plan(seeds=0, check_seed=True)
             elif not marker and (n_seed or fused is None):
-                assign = plan()
+                assign = plan(trace=trace)
             full = np.asarray(self._semantic_alive, dtype=bool).all(axis=(0, 2)) if group_start is None else None
             if fused is not None and (marker or not n_seed or (full is not None and full.any())):
                 self._semantic_sync_device_scalars()
@@ -5483,7 +5485,15 @@ class LogStructuredKVCache(nn.Module):
                     return fused.attach_assign(*fast_args, **options, details=details)
                 comparison = compare_attach(plan, replay, host_assign, order, counts, host_pos, alive,
                                             lanes(self.s_h), self.cluster_lambda_rel, self.semantic_lambda_seed)
-            dispatch(self, path, alive, host_assign, counts, host_pos, elapsed, dev, comparison=comparison)
+            loads = None
+            if trace is not None:
+                from litgpt.log_kv_phase2 import observe_load
+                if path not in ("torch", "fused") or not (counts == tokens).all():
+                    raise ValueError("Phase 2 expects dense B/E attach")
+                loads = observe_load(host_assign, alive, order, lanes(self.s_h), trace,
+                                     fused.attach_assign if path == "fused" else None,
+                                     fast_args if path == "fused" else None)
+            dispatch(self, path, alive, host_assign, counts, host_pos, elapsed, dev, comparison=comparison, loads=loads)
         return host_assign, order, counts
 
     def _seed_radius_sq(self, scale, n_free):
@@ -5558,6 +5568,8 @@ class LogStructuredKVCache(nn.Module):
                 # of `used`; rejected seeds fall to the spare column (below) and
                 # route to their nearest kept seed / live cluster.
                 used = used & (torch.stack(pick_cover, -1) > seed_r2)
+            if trace is not None:
+                trace["picks"] = picked.masked_fill(~used, -1)
             target = torch.where(used, slots_t[..., :n_seed], self.K_max)
             mu.scatter_(2, target[..., None].expand(-1, -1, -1, dim),
                         x.gather(2, picked[..., None].expand(-1, -1, -1, dim)))

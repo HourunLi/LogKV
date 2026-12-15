@@ -113,6 +113,14 @@ def crossed_inputs(docs):
     return prompts, {"flush_tokens": FLUSH, "sources": sources, "sequences": sequences}
 
 
+def clear_diagnostics():
+    for key in list(os.environ):
+        if key.startswith(
+            ("LOGKV_P1_", "LOGKV_ROUTING_DIAG_", "LOGKV_CALIB_", "LOGKV_ROUTE_EQUIV_", "LOGKV_DUAL_ROUTE_")
+        ):
+            del os.environ[key]
+
+
 def collect(args):
     import torch
 
@@ -146,11 +154,7 @@ def collect(args):
         log_kv_semantic_seed_mode="legacy",
         log_kv_semantic_novelty_dispatch=False,
     )
-    for key in list(os.environ):
-        if key.startswith(
-            ("LOGKV_P1_", "LOGKV_ROUTING_DIAG_", "LOGKV_CALIB_", "LOGKV_ROUTE_EQUIV_", "LOGKV_DUAL_ROUTE_")
-        ):
-            del os.environ[key]
+    clear_diagnostics()
     root.mkdir(parents=True)
     p1.write(root / "winner.json", table)
     p1.write(
@@ -234,7 +238,10 @@ def prefill(root, jobs, model_args):
     )
     with torch.inference_mode():
         for seq, ids in jobs:
-            print(f"[{seq + 1}/8] pair{seq // 4 + 1}_{ORDERS[seq % 4]} -> {root}", flush=True)
+            label = f"pair{seq // 4 + 1}"
+            if os.getenv("LOGKV_P1_PHASE2") == "1":
+                label = "pair1_B" if seq < 4 else "pair1_E"
+            print(f"[{seq + 1}/8] {label}_{ORDERS[seq % 4]} -> {root}", flush=True)
             lm._set_eval_cache()
             tokens = torch.tensor(ids, device=lm.device, dtype=torch.long)
             record_prompt(tokens)
@@ -281,17 +288,18 @@ def storage(r):
     return result
 
 
-def load(root):
+def load(root, *, phase2=False):
     meta = p1.read(root / "boundaries.json")
+    require(phase2 == (meta.get("phase") == 2), "wrong report entry point")
     seqs = meta["sequences"]
-    require(len(seqs) == 8 and meta["flush_tokens"] == FLUSH, "expected two crossed pairs")
+    require(len(seqs) == 8 and meta["flush_tokens"] == FLUSH, "expected eight crossed sequences")
     require(
         p1.records(root, "prompts") == [{"tokens": LENGTH, "sha256": s["sha256"]} for s in seqs],
         "prompt hash or order mismatch",
     )
     for i, s in enumerate(seqs):
         require(
-            (s["seq"], s["pair"], s["order"], s["boundaries"]) == (i, 1 + i // 4, ORDERS[i % 4], [CUT]),
+            (s["seq"], s["pair"], s["order"], s["boundaries"]) == (i, 1 if phase2 else 1 + i // 4, ORDERS[i % 4], [CUT]),
             f"invalid boundary/order seq={i}",
         )
     scales = p1.read(root / "winner.json")["s_h"]
@@ -305,8 +313,10 @@ def load(root):
         require(len(events[layer]) == 8 * 15, f"incomplete dispatch L{layer}")
         for i, e in enumerate(events[layer]):
             seq, f = divmod(i, 15)
+            historical = phase2 and seq >= 4
             require(
-                e["start"] == f * FLUSH and e["valid"] == FLUSH * 8 and e["active_after"] == [[24] * 8],
+                e["start"] == f * FLUSH and e["valid"] == FLUSH * 8
+                and (historical or e["active_after"] == [[24] * 8]),
                 f"incomplete or unsaturated B dispatch L{layer} seq={seq} flush={f}",
             )
             if seq % 2 and f < 8:
@@ -323,11 +333,12 @@ def load(root):
                     and r["min_pos"] == f * FLUSH
                     and r["max_pos"] == (f + 1) * FLUSH - 1
                     and r["K_max"] == 24
-                    and not r["seed_stop"]
-                    and not r["historical"]
-                    and r["active_before"] == (24 if f else 0)
+                    and r["seed_stop"] == historical
+                    and r["historical"] == historical
+                    and r["active_before"] == (events[layer][i - 1]["active_after"][0][g] if f else 0)
+                    and (not historical or r["seed_r2"] == p1.fp32(3 * r["r2"]))
                     and r["r2"] == p1.fp32(scales[layer][g]),
-                    f"missing or invalid B record {k}",
+                    f"missing or invalid gate record {k}",
                 )
                 if not f:
                     continue
@@ -365,6 +376,9 @@ def load(root):
         )
         seen.add(k)
         values = storage(r)
+        if phase2:
+            values.update({n: r[n] for n in ("merges", "private", "shared", "copies", "cache_bytes",
+                                             "prefix_k_energy", "prefix_v_energy")})
         if f >= 8:
             table[k].update(values)
         else:
@@ -378,6 +392,8 @@ def load(root):
             d=f - 8,
         )
     require(len(seen) == len(p1.LAYERS) * 8 * 8 * 15, "incomplete shadow coverage")
+    if phase2:
+        return events, ladder
     gate.save(root, "ladder_by_source.csv", ladder)
     return table
 
