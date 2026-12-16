@@ -1,4 +1,4 @@
-"""Read-only Phase 2 observers. No tensor or assignment is returned to the planner."""
+"""Phase 2 observers and optional token destinations for the independent Phase 2.6 replica."""
 import numpy as np
 
 
@@ -10,7 +10,7 @@ def concentration(counts, active):
                 idle=int(active.sum() - len(used)))
 
 
-def load_shadow(assign, direct, seeds, alive, distance_sq, scale):
+def load_shadow(assign, direct, seeds, alive, distance_sq, scale, *, destinations=None):
     """One proposal per unpinned orphan. Only this flush's total load determines eligibility."""
     ids = assign.astype(np.int64)
     load = np.bincount(ids, minlength=len(alive))
@@ -34,6 +34,11 @@ def load_shadow(assign, direct, seeds, alive, distance_sq, scale):
     gap = cost[row, dest] - base
     possible = np.flatnonzero(np.isfinite(gap))
     shadow = load.copy()
+    if destinations is not None:
+        if np.shares_memory(assign, destinations):
+            raise ValueError("shadow destinations must be independent")
+        destinations[:] = assign
+        offsets = np.flatnonzero(movable)
     moved = 0
     extra = 0.
     for j in possible[np.argsort(gap[possible], kind="stable")]:
@@ -43,6 +48,10 @@ def load_shadow(assign, direct, seeds, alive, distance_sq, scale):
             shadow[b] += 1
             moved += 1
             extra += gap[j]
+            if destinations is not None:
+                destinations[offsets[j]] = b
+    if destinations is not None and not np.array_equal(np.bincount(destinations, minlength=len(alive)), shadow):
+        raise ValueError("shadow assignments disagree with load trace")
 
     def median(x):
         return float(np.median(x)) if len(x) else None
@@ -55,7 +64,7 @@ def load_shadow(assign, direct, seeds, alive, distance_sq, scale):
                 next_gap=median(second[np.isfinite(second)]), lower_gap=median(gap[possible]))
 
 
-def observe_load(actual, alive, order, scales, trace, fast, fast_args):
+def observe_load(actual, alive, order, scales, trace, fast, fast_args, *, destinations=None):
     """Read the Torch trace or verify an instrumented fused replay after production readback."""
     import torch
 
@@ -77,7 +86,8 @@ def observe_load(actual, alive, order, scales, trace, fast, fast_args):
     if "picks" in trace:
         seeds = [[i for i in lane if i >= 0] for lane in trace["picks"][0].tolist()]
     d2 = distances.square().cpu().numpy()
-    return [load_shadow(ids, direct[g], seeds[g], alive[0, g], d2[g], s)
+    return [load_shadow(ids, direct[g], seeds[g], alive[0, g], d2[g], s,
+                        destinations=None if destinations is None else destinations[0, g])
             for g, (ids, s) in enumerate(zip(actual[0], scales[0].tolist()))]
 
 

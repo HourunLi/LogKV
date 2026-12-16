@@ -823,44 +823,41 @@ def _distortion(state, positions, blocks, boundary=None, clusters=None):
     return result
 
 
-def _shadow_run(prod, assign, order, counts, k, v, pos, host):
-    """Opt-in, B=1 real-model diagnostic. Keep only the current sequence's oracle on CPU."""
+def _new_replica(prod):
+    replica = type(prod)(**prod._p1_shadow_args)
+    replica._is_prod_shadow = True
+    replica._p1_shadow_args = None
+    replica._p1_stats = replica._phase2 = False
+    return replica
+
+
+def _commit_replica(cache, assign, order, counts, k, v, pos, host, cut):
     import torch
     from litgpt.log_kv_copy_pool import commit_candidates
-    from litgpt.log_kv_p1 import emit
+    from litgpt.log_kv_phase2 import MergeCounts
 
-    if (prod.batch_size != 1 or len(counts) != 1 or counts[0] != k.size(2)
-            or not prod.real_int8 or not prod.shared_tier or prod.semantic_anchor_mode != "post_rope_mean"
-            or prod.copy_pool_policy != "per_token" or prod._copy_recenter is not None):
-        raise ValueError("PROD audit requires dense single-sequence post_rope_mean, shared direct INT8 + per_token pool")
-    # A new sequence starts at an explicit reset, even if its first position differs.
-    if not hasattr(prod, "_p1_audit") or prod._p1_audit is None:
-        shadow = type(prod)(**prod._p1_shadow_args)
-        shadow._is_prod_shadow = True
-        shadow._p1_shadow_args = None
-        shadow._p1_stats = False
-        seq = getattr(prod, "_p1_seq", -1) + 1
-        prod._p1_seq = seq
-        prod._p1_audit = (shadow, [{} for _ in range(prod.n_groups)],
-                          [[] for _ in range(prod.n_groups)], {})
-    shadow, owners, raw, index = prod._p1_audit
-    boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None
-    if prod._phase2:
-        from litgpt.log_kv_phase2 import MergeCounts
-        shadow._phase2_merges = MergeCounts(shadow, boundary if min(host[0]) >= boundary else 0)
-    shadow._copy_candidates = {}
+    if cut is not None:
+        cache._phase2_merges = MergeCounts(cache, cut)
+    cache._copy_candidates = {}
     try:
-        with torch.no_grad(), shadow._semantic_deferred_scalars():
-            shadow._semantic_attach_commit(assign, order, counts, k, v, pos, host, record=False)
-        commit_candidates(shadow)
-        if prod._phase2:
-            merges = shadow._phase2_merges.finish(shadow)
-            storages = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes()
-                        for name, x in prod.named_buffers() if name not in ("cos_cache", "sin_cache")}
-            cache_bytes = sum(storages.values())
+        with torch.no_grad(), cache._semantic_deferred_scalars():
+            cache._semantic_attach_commit(assign, order, counts, k, v, pos, host, record=False)
+        commit_candidates(cache)
+        if cut is not None:
+            return cache._phase2_merges.finish(cache)
     finally:
-        shadow._phase2_merges = None
-        shadow._copy_candidates = None
+        cache._phase2_merges = None
+        cache._copy_candidates = None
+
+
+def _cache_bytes(cache):
+    storages = {x.untyped_storage().data_ptr(): x.untyped_storage().nbytes()
+                for name, x in cache.named_buffers() if name not in ("cos_cache", "sin_cache")}
+    return sum(storages.values())
+
+
+def _check_replica(prod, shadow):
+    import torch
 
     for field in ("alpha_valid", "pool_offsets", "tier_cluster", "level_count", "n_total", "alive"):
         if not torch.equal(getattr(prod, field), getattr(shadow, field)):
@@ -870,6 +867,65 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         if not torch.equal(getattr(prod, field)[valid], getattr(shadow, field)[valid]):
             raise ValueError(f"PROD copy pool mismatch: {field}")
 
+
+def _shadow_run(prod, assign, order, counts, k, v, pos, host):
+    """Opt-in, B=1 real-model diagnostic. Keep only the current sequence's oracle on CPU."""
+    from hashlib import sha256
+
+    import numpy as np
+    import torch
+    from litgpt.log_kv_p1 import emit
+
+    if (prod.batch_size != 1 or len(counts) != 1 or counts[0] != k.size(2)
+            or not prod.real_int8 or not prod.shared_tier or prod.semantic_anchor_mode != "post_rope_mean"
+            or prod.copy_pool_policy != "per_token" or prod._copy_recenter is not None):
+        raise ValueError("PROD audit requires dense single-sequence post_rope_mean, shared direct INT8 + per_token pool")
+    boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None
+    # A new sequence starts at an explicit reset, even if its first position differs.
+    if getattr(prod, "_p1_audit", None) is None:
+        lb = None
+        if os.getenv("LOGKV_P1_PHASE26") == "1":
+            if not prod._phase2 or not boundary or prod._historical:
+                raise ValueError("Phase 2.6 requires B with Phase 2 diagnostics and a boundary")
+            lb = _new_replica(prod)
+        prod._p1_seq = getattr(prod, "_p1_seq", -1) + 1
+        # Keep replicas out of the model's registered modules and byte totals.
+        prod._p1_audit = (_new_replica(prod), [{} for _ in range(prod.n_groups)],
+                          [[] for _ in range(prod.n_groups)], {}, lb,
+                          [{} for _ in range(prod.n_groups)] if lb is not None else None)
+    shadow, owners, raw, index, lb, lb_owners = prod._p1_audit
+    cut = (boundary if min(host[0]) >= boundary else 0) if prod._phase2 else None
+    args = order, counts, k, v, pos, host
+    merges = _commit_replica(shadow, assign, *args, cut)
+    if prod._phase2:
+        cache_bytes = _cache_bytes(prod)
+    if lb is not None:
+        if min(host[0]) < boundary <= max(host[0]):
+            raise ValueError("Phase 2.6 requires an aligned boundary")
+        lb_assign = assign
+        if cut:
+            # Independent decisions on B's raw inputs. Never write the proposal to B.
+            plan = {}
+            provisional, perm, sizes = lb._semantic_attach_decide(k, pos, host, counts, lb_plan=plan)
+            if not np.array_equal(perm, order) or not np.array_equal(sizes, counts):
+                raise ValueError("LB token order mismatch")
+            if len(index) == boundary and not np.array_equal(provisional, assign):
+                raise ValueError("LB initial decisions differ from B")
+            lb_assign = plan["assign"]
+            hashes = dict(provisional_sha256=sha256(provisional.tobytes()).hexdigest(),
+                          assignment_sha256=sha256(lb_assign.tobytes()).hexdigest())
+        lb_merges = _commit_replica(lb, lb_assign, *args, cut)
+        lb_bytes = _cache_bytes(lb)
+        if lb_bytes != cache_bytes:
+            raise ValueError("LB cache budget mismatch")
+        if not cut:
+            _check_replica(prod, lb)
+            for field in ("centroid", "n_eff", "p_hi_c", "s_h"):
+                if not torch.equal(getattr(prod, field), getattr(lb, field)):
+                    raise ValueError(f"LB prefix mismatch: {field}")
+        lb_cpu = _cpu_state(lb)
+
+    _check_replica(prod, shadow)
     for p in host[0]:
         if int(p) in index:
             raise ValueError("duplicate archive position")
@@ -877,18 +933,34 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
     cpu, replica = _cpu_state(prod), _cpu_state(shadow)
     for g in range(prod.n_groups):
         for j, offset in enumerate(order[0]):
-            owners[g][int(host[0][offset])] = int(assign[0, g, j])
+            p = int(host[0][offset])
+            owners[g][p] = int(assign[0, g, j])
+            if lb is not None:
+                lb_owners[g][p] = int(lb_assign[0, g, j])
         kt = prod._ladder_token_keys(k[0, g].detach().float(), pos[0].long())
         raw[g].append((kt.float().cpu().numpy().copy(), v[0, g].detach().float().cpu().numpy().copy()))
         a, b = [capture_ladder_state(cache, index.keys(), owners[g], g=g) for cache in (cpu, replica)]
-        check = compare_ladder_states(a, b, vec_atol=0., vec_rtol=0., mass_atol=0., mass_rtol=0.)
-        if not check["match"]:
-            raise ValueError(f"PROD layer {prod._p1_layer} group {g}: {check['diffs']}")
-        emit("shadow", dict(layer=prod._p1_layer, g=g, seq=prod._p1_seq, flush=len(raw[g])-1,
-                            match=True, mass=sum(a.masses), private=a.private_ladder_occupancy,
-                            shared=a.shared_tier_occupancy, copies=a.copy_pool_occupancy,
-                            **(dict(merges=merges[g], cache_bytes=cache_bytes) if prod._phase2 else {}),
-                            **_distortion(a, index, raw[g], boundary, prod.K_max if prod._phase2 else None)))
+        if lb is not None:
+            alt = capture_ladder_state(lb_cpu, index.keys(), lb_owners[g], g=g)
+        for other in ([b, alt] if lb is not None and not cut else [b]):
+            check = compare_ladder_states(a, other, vec_atol=0., vec_rtol=0., mass_atol=0., mass_rtol=0.)
+            if not check["match"]:
+                raise ValueError(f"PROD layer {prod._p1_layer} group {g}: {check['diffs']}")
+
+        def row(state, tensors):
+            result = dict(layer=prod._p1_layer, g=g, seq=prod._p1_seq, flush=len(raw[g])-1,
+                          mass=sum(state.masses), private=state.private_ladder_occupancy,
+                          shared=state.shared_tier_occupancy, copies=state.copy_pool_occupancy,
+                          **_distortion(state, index, raw[g], boundary, prod.K_max if prod._phase2 else None))
+            if lb is not None:
+                result.update(levels=tensors.level_count[0, g, :, :-1].sum(0).tolist(), width=prod.B)
+            return result
+
+        emit("shadow", dict(match=True, **row(a, cpu),
+                            **(dict(merges=merges[g], cache_bytes=cache_bytes) if prod._phase2 else {})))
+        if lb is not None and cut:
+            emit("lb", dict(**row(alt, lb_cpu), merges=lb_merges[g], cache_bytes=lb_bytes,
+                            load=plan["loads"][g], changed=int((lb_assign[0, g] != assign[0, g]).sum()), **hashes))
 
 
 def to_json(reports: list[LadderDistortionReport], path: str) -> None:

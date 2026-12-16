@@ -5406,7 +5406,7 @@ class LogStructuredKVCache(nn.Module):
                 tensor.record_stream(main)
         self._semantic_attach_commit(assign, order, counts, k_raw, v, positions, positions_host, record=record)
 
-    def _semantic_attach_decide(self, k_raw, positions, positions_host, token_counts, group_start=0):
+    def _semantic_attach_decide(self, k_raw, positions, positions_host, token_counts, group_start=0, *, lb_plan=None):
         """Final cluster per token in position order (host int8), the order and the counts."""
         if self._p1_stats:
             from time import perf_counter
@@ -5447,7 +5447,7 @@ class LogStructuredKVCache(nn.Module):
                 return self._semantic_attach_plan_torch(k_raw, positions, order_t, counts_t, slots_t,
                                                         n_free_t, seeds, group_start, device_result=True,
                                                         trace=trace, check_seed=check_seed)
-            trace = {} if self._phase2 and not self._replaying_updates else None
+            trace = {} if (self._phase2 or lb_plan is not None) and not self._replaying_updates else None
             assign = None
             if marker and fused is None:
                 # All groups, including full ones in a mixed batch, use C's exact winner.
@@ -5486,8 +5486,24 @@ class LogStructuredKVCache(nn.Module):
             with logkv_timed("route_readback"):
                 host_assign = assign.cpu().numpy()
         if self._p1_stats and not self._replaying_updates:
-            from litgpt.log_kv_p1 import dispatch
             elapsed = perf_counter() - start_time
+        loads = None
+        if trace is not None:
+            from litgpt.log_kv_phase2 import observe_load
+            if path not in ("torch", "fused") or not (counts == tokens).all():
+                raise ValueError("Phase 2 expects dense B/E attach")
+            destinations = None
+            if lb_plan is not None:
+                if not getattr(self, "_is_prod_shadow", False) or n_seed:
+                    raise ValueError("Phase 2.6 requires a saturated independent replica")
+                destinations = np.empty_like(host_assign)
+            loads = observe_load(host_assign, alive, order, lanes(self.s_h), trace,
+                                 fused.attach_assign if path == "fused" else None,
+                                 fast_args if path == "fused" else None, destinations=destinations)
+            if lb_plan is not None:
+                lb_plan.update(assign=destinations, loads=loads)
+        if self._p1_stats and not self._replaying_updates:
+            from litgpt.log_kv_p1 import dispatch
             comparison = None
             if self._p1_compare and path == "novelty_fused":
                 from litgpt.log_kv_p1 import compare_attach
@@ -5495,14 +5511,6 @@ class LogStructuredKVCache(nn.Module):
                     return fused.attach_assign(*fast_args, **options, details=details)
                 comparison = compare_attach(plan, replay, host_assign, order, counts, host_pos, alive,
                                             lanes(self.s_h), self.cluster_lambda_rel, self.semantic_lambda_seed)
-            loads = None
-            if trace is not None:
-                from litgpt.log_kv_phase2 import observe_load
-                if path not in ("torch", "fused") or not (counts == tokens).all():
-                    raise ValueError("Phase 2 expects dense B/E attach")
-                loads = observe_load(host_assign, alive, order, lanes(self.s_h), trace,
-                                     fused.attach_assign if path == "fused" else None,
-                                     fast_args if path == "fused" else None)
             dispatch(self, path, alive, host_assign, counts, host_pos, elapsed, dev, comparison=comparison, loads=loads)
         return host_assign, order, counts
 

@@ -188,22 +188,25 @@ def worker(seq, root, prompts, model_args):
     prefill(folder, [(seq, prompts[seq])], model_args)
 
 
-def merge_workers(root):
+def merge_workers(root, *, phase26=False):
     """Concatenate in prompt order. Each private collector saw only local sequence zero."""
     (root / "stage1").mkdir()
-    for name, count in (
+    files = [
         ("prompts", 1),
         ("dispatch", 36 * 15),
         ("shadow", len(p1.LAYERS) * 8 * 15),
         ("stage1/routing_diag_rank0", 36 * 8 * 15),
-    ):
+    ]
+    if phase26:
+        files.append(("lb", len(p1.LAYERS) * 8 * 7))
+    for name, count in files:
         with (root / f"{name}.jsonl").open("x") as out:
-            for seq in range(8):
+            for seq in range(4 if phase26 else 8):
                 folder = root / f"gpu{seq}"
                 rows = p1.records(folder, name)
                 require(len(rows) == count, f"incomplete {name} in {folder}")
                 for row in rows:
-                    if name in ("shadow", "stage1/routing_diag_rank0"):
+                    if name in ("shadow", "lb", "stage1/routing_diag_rank0"):
                         require(row["seq"] == 0, f"unexpected local sequence in {folder}")
                         row["seq"] = seq
                     print(json.dumps(row, allow_nan=False), file=out)
@@ -241,7 +244,8 @@ def prefill(root, jobs, model_args):
             label = f"pair{seq // 4 + 1}"
             if os.getenv("LOGKV_P1_PHASE2") == "1":
                 label = "pair1_B" if seq < 4 else "pair1_E"
-            print(f"[{seq + 1}/8] {label}_{ORDERS[seq % 4]} -> {root}", flush=True)
+            total = 4 if os.getenv("LOGKV_P1_PHASE26") == "1" else 8
+            print(f"[{seq + 1}/{total}] {label}_{ORDERS[seq % 4]} -> {root}", flush=True)
             lm._set_eval_cache()
             tokens = torch.tensor(ids, device=lm.device, dtype=torch.long)
             record_prompt(tokens)
@@ -288,11 +292,13 @@ def storage(r):
     return result
 
 
-def load(root, *, phase2=False):
+def load(root, *, phase2=False, phase26=False):
     meta = p1.read(root / "boundaries.json")
-    require(phase2 == (meta.get("phase") == 2), "wrong report entry point")
+    nseq = 4 if phase26 else 8
+    require(meta.get("phase") == (2.6 if phase26 else 2 if phase2 else None), "wrong report entry point")
+    phase2 = phase2 or phase26
     seqs = meta["sequences"]
-    require(len(seqs) == 8 and meta["flush_tokens"] == FLUSH, "expected eight crossed sequences")
+    require(len(seqs) == nseq and meta["flush_tokens"] == FLUSH, "invalid crossed sequences")
     require(
         p1.records(root, "prompts") == [{"tokens": LENGTH, "sha256": s["sha256"]} for s in seqs],
         "prompt hash or order mismatch",
@@ -310,7 +316,7 @@ def load(root, *, phase2=False):
     rows = p1.smoke.table(root / "stage1", "routing_diag")
     table, states = {}, {}
     for layer in range(36):
-        require(len(events[layer]) == 8 * 15, f"incomplete dispatch L{layer}")
+        require(len(events[layer]) == nseq * 15, f"incomplete dispatch L{layer}")
         for i, e in enumerate(events[layer]):
             seq, f = divmod(i, 15)
             historical = phase2 and seq >= 4
@@ -366,7 +372,7 @@ def load(root, *, phase2=False):
             k not in seen
             and layer in p1.LAYERS
             and g in range(8)
-            and s in range(8)
+            and s in range(nseq)
             and f in range(15)
             and r["match"]
             and r["mass"] == mass
@@ -391,7 +397,7 @@ def load(root, *, phase2=False):
             suffix=seqs[s]["documents"][1]["id"],
             d=f - 8,
         )
-    require(len(seen) == len(p1.LAYERS) * 8 * 8 * 15, "incomplete shadow coverage")
+    require(len(seen) == len(p1.LAYERS) * 8 * nseq * 15, "incomplete shadow coverage")
     if phase2:
         return events, ladder
     gate.save(root, "ladder_by_source.csv", ladder)
