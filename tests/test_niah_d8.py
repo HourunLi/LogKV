@@ -226,6 +226,8 @@ def test_p3_same_swap_with_or_without_evidence_logging(study, arm, budget, key, 
     assert trace.al.select_spans(*args, alpha_score="novelty_tok", **kw).positions == [list(range(12))]
     tracer.d4 = [[]]
     active = tracer.select(*args, **kw)
+    production = trace.al.select_spans(*args, alpha_score="novelty_tok", swap_policy=arm, **kw)
+    assert production.positions == active.positions and production.archive == active.archive
     assert active.positions == [list(range(12, 18) if kept else range(12))]
     assert sorted(active.keep[0] + active.archive[0]) == list(range(18))
     target = tracer.d4[0][0]["targets"][0]
@@ -245,8 +247,8 @@ def test_d11_discount_requires_strictly_beating_strongest_victim(length, density
     cut = trace.al.cut_spans([[(4, True), (8, True)]], [list(range(12))], [new],
                              [[False] * (length - 1) + [True]], 12, 32)
     scores = [.1, 1., density]
-    assert trace.al.choose_spans(cut, scores, 14, diagnostics=[], replay_partial_cost=True).positions == [new]
-    guarded = trace.al.choose_spans(cut, scores, 14, diagnostics=[], replay_partial_cost=True, density_guard=True)
+    assert trace.al.choose_spans(cut, scores, 14, swap_policy="p3").positions == [new]
+    guarded = trace.al.choose_spans(cut, scores, 14, swap_policy="p3_guard")
     assert guarded.positions == [new if accepted else list(range(12))]
 
 
@@ -255,7 +257,6 @@ def test_d11_stops_a_discounted_same_flush_eviction():
     # four-token candidate replace them by paying for just two tokens.
     ends = [[False] * 7 + [True] + [False] * 3 + [True]]
     cut = trace.al.cut_spans([[]], [[]], [list(range(12))], ends, 0, 32)
-    for guard, expected in ((False, range(8, 12)), (True, range(8))):
-        selected = trace.al.choose_spans(cut, [1., .9], 10, diagnostics=[], replay_partial_cost=True,
-                                         density_guard=guard)
+    for policy, expected in (("p3", range(8, 12)), ("p3_guard", range(8))):
+        selected = trace.al.choose_spans(cut, [1., .9], 10, swap_policy=policy)
         assert selected.positions == [list(expected)]

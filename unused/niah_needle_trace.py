@@ -376,7 +376,7 @@ def d4_flush(tracer, cut, k, v, host, budget, sink_tokens, centroids, valid, end
     partial = f_only and tracer.admission_score in ("p3", "p3_guard")
     guarded = partial and tracer.admission_score == "p3_guard"
     native = al.choose_spans(cut, host, budget, sink_tokens, diagnostics=trace,
-                             replay_partial_cost=partial, density_guard=guarded)
+                             swap_policy=tracer.admission_score if partial else "full")
     if end is None:
         return native  # Same live decision on unobserved flushes, including gold-prefix scoring.
     kept = set(native.positions[0])
@@ -419,7 +419,8 @@ def d4_flush(tracer, cut, k, v, host, budget, sink_tokens, centroids, valid, end
     effects = {}
     for name, scores in policies.items():
         diag = []
-        alt = al.choose_spans(cut, scores, budget, sink_tokens, diagnostics=diag, replay_partial_cost=name == "p3")
+        alt = al.choose_spans(cut, scores, budget, sink_tokens, diagnostics=diag,
+                              swap_policy="p3" if name == "p3" else "full")
         selected = set(alt.positions[0])
         for row in rows:
             row[name] = d4_decision(row["span"], spans, old, selected, diag[0], partial=name == "p3")
@@ -519,8 +520,11 @@ class Tracer:
             finally:
                 tracer.current = None
 
-        def traced_select(k, v, old_spans, old_positions, new_positions, *args, hybrid=False, alpha_score="cache", **kwargs):
+        def traced_select(k, v, old_spans, old_positions, new_positions, *args, hybrid=False, alpha_score="cache",
+                          swap_policy="full", **kwargs):
             tracer = _ACTIVE[0]
+            if swap_policy != "full":
+                raise ValueError("Admission diagnostics require the full-price baseline YAML")
             if tracer.f_study:
                 if alpha_score != "novelty_tok" or hybrid:
                     raise ValueError("Alpha F diagnostics require novelty_tok without Hybrid")

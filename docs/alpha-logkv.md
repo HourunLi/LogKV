@@ -57,9 +57,25 @@ token 越多、越稀有，价值越高（证据低于下限时为 0），所有
 开启 Gamma 字面量（默认关闭）时再加片段的字面量价值：片段含随机数字串或编码在流中的首次出现时，
 按其编码长度加分（第 5 节）。
 
-先为强制尾段腾出空间，再按密度从高到低尝试新片段。空间不足时，按密度从低到高
-收集已选闭合片段，直到足够；仅当新片段总分 `density×l` **严格大于被淘汰整段总分之和**
-才替换。保留与淘汰都以整段为单位，预算按实际 token 数计算。这是有界贪心，不是最优背包。
+先为强制尾段腾出空间，再按密度从高到低尝试新片段。空位足够时直接接纳。空间不足时，按密度从低到高
+收集已选闭合片段，直到足够。仅当新片段总分 `density×l` 严格大于置换成本时才替换。保留与淘汰都以整段为单位，预算按实际 token 数计算。
+
+### Alpha F 的置换成本对照
+
+| `log_kv_alpha_swap_policy` | 计价方式 |
+|---|---|
+| `full`（默认，F） | 所有拟换出片段的总分之和 |
+| `p3`（P3） | 从完整成本中扣除最后一个换出段多腾出的槽数乘以该段密度 |
+| `p3_guard`（D11） | 保留所有完整计价能通过的置换。仅当新段密度严格高于所有拟换出段时，才允许使用 P3 折价 |
+
+两种新策略均使用 `novelty_tok`，旧闭合段仍有 1.1 倍加成。与 [F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 共用 K12 权重、K24 路由、P2048、span32 和各档 B′。正式评测直接运行各策略，不依赖诊断归档或证据位置。
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_d11.yaml
+```
+
+两组分别写入各自的 `evaluate/<eval_tag>/long<长度>/`。沿用 F 的 32K、64K、128K、256K、512K、1M 正式长评，包含两类 PPL、BABILong、NIAH Turns、LongBench2、RULER 和 InfiniteBench。InfiniteBench 截至 256K，RULER SQuAD 截至 128K。
 
 ## 归档与注意力
 

@@ -200,8 +200,16 @@ def test_novelty_tok_rejects_nonstandard_selection(conflict):
         cache_for(alpha_score="novelty_tok", **conflict)
 
 
+def test_alpha_swap_policy_requires_novelty_and_a_known_policy():
+    with pytest.raises(ValueError, match="novelty_tok"):
+        cache_for(alpha_swap_policy="p3")
+    with pytest.raises(ValueError, match="unknown alpha_swap_policy"):
+        cache_for(alpha_score="novelty_tok", alpha_swap_policy="invalid")
+
+
+@pytest.mark.parametrize("policy,study", [("full", None), ("p3", "D9"), ("p3_guard", "D11")])
 @torch.inference_mode()
-def test_novelty_tok_prefill_and_generation_match_d7(monkeypatch):
+def test_novelty_tok_prefill_and_generation_match_diagnostic(monkeypatch, policy, study):
     from unused import niah_needle_trace as trace
 
     torch.manual_seed(127)
@@ -211,13 +219,14 @@ def test_novelty_tok_prefill_and_generation_match_d7(monkeypatch):
     model.set_alpha_span_boundary_ids([0, 3, 7], line_end_ids=[7])
     prompt = torch.randint(41, (1, 62))
 
-    def run(score, tracer=None):
+    def run(score, tracer=None, swap_policy="full"):
         model.set_log_kv_cache(batch_size=1, B=128, recent_size=8, prefill_block=8, second_order_scale=0.,
                                semantic_clusters=True, cluster_k_max=4, semantic_flush_granularity=8,
                                semantic_anchor_mode="post_rope_mean", alpha_exact_tokens=8, alpha_span_max_tokens=4,
                                budget_mode="direct_int8", storage_bits=8, shared_tier=True, B_prime=4,
                                gamma_level_slack=0, gamma_level0_reinsert=True, gamma_top_merge="lightest",
-                               beta_novelty=True, beta_adaptive_merge=True, alpha_score=score)
+                               beta_novelty=True, beta_adaptive_merge=True, alpha_score=score,
+                               alpha_swap_policy=swap_policy)
         if tracer is not None:
             tracer.install(model)
         x = prompt
@@ -232,7 +241,8 @@ def test_novelty_tok_prefill_and_generation_match_d7(monkeypatch):
         return generated, pools
 
     tracer = trace.Tracer("none", admission_ab=True)
-    tracer.admission_score = "novelty_tok"
+    tracer.f_study = study
+    tracer.admission_score = policy if study else "novelty_tok"
     # Isolate the diagnostic's class-wide hooks from the production runs.
     with monkeypatch.context() as mp:
         mp.setattr(trace, "_ACTIVE", [None])
@@ -240,13 +250,14 @@ def test_novelty_tok_prefill_and_generation_match_d7(monkeypatch):
         mp.setattr(LogStructuredKVCache, "_niah_trace_installed", False, raising=False)
         for name in ("_alpha_route_flush", "_alpha_prefetch_scores"):
             mp.setattr(LogStructuredKVCache, name, getattr(LogStructuredKVCache, name))
-        reference = run("cache", tracer)
+        reference = run("novelty_tok" if study else "cache", tracer)
     # P equals the flush size, so the first block fits without creating centers.
-    assert tracer.cold_flushes == 2 * cfg.n_layer
-    assert run("cache")[1] != reference[1]
-    assert run("novelty_tok") == reference
+    if not study:
+        assert tracer.cold_flushes == 2 * cfg.n_layer
+        assert run("cache")[1] != reference[1]
+    assert run("novelty_tok", swap_policy=policy) == reference
     with patch.object(LogStructuredKVCache, "_alpha_prefetch_on_cpu", True):
-        assert run("novelty_tok") == reference
+        assert run("novelty_tok", swap_policy=policy) == reference
 
 
 def test_hybrid_order_scores_match_the_diagnostic_across_ema_blocks():

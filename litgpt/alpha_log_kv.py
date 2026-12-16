@@ -871,7 +871,7 @@ def novelty_tok_scores(k, cut, centroids, centroid_valid):
 
 def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width, budget, max_span,
                  *, sink_tokens=0, beta_novelty=False, centroids=None, centroid_valid=None, cues=None, retention=None,
-                 hybrid=False, alpha_score="cache"):
+                 hybrid=False, alpha_score="cache", swap_policy="full"):
     """Indices refer to [padded old pool | current flush], shared across KV groups.
 
     A final unfinished span is mandatory until a boundary or the length cap.
@@ -894,7 +894,7 @@ def select_spans(k, v, old_spans, old_positions, new_positions, ends, old_width,
         scores = add_cue_values(cut, scores, *cues)
         if order_scores is not None:
             order_scores = add_cue_values(cut, order_scores, *cues)
-    return choose_spans(cut, scores, budget, sink_tokens, order_scores=order_scores)
+    return choose_spans(cut, scores, budget, sink_tokens, order_scores=order_scores, swap_policy=swap_policy)
 
 
 def cut_spans(old_spans, old_positions, new_positions, ends, old_width, max_span, sink_tokens=0):
@@ -1019,21 +1019,21 @@ def score_spans(k, v, cut, *, beta_novelty=False, centroids=None, centroid_valid
 
 
 def consumed_swap_cost(loss, available, length, victims, density):
-    """P3 diagnostic price. Only the last whole victim can supply surplus slots."""
+    """P3 price. Only the last whole victim can supply surplus slots."""
     surplus = max(0, available - length)
     return loss - surplus * density[victims[-1]] if victims else loss
 
 
-def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, diagnostics=None, swap_cost_factors=None,
-                 replay_partial_cost=False, density_guard=False):
+def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, swap_policy="full",
+                 diagnostics=None, swap_cost_factors=None):
     """Bounded whole-span greedy. host_scores value both sides of every swap; order_scores,
     when given, only set the order candidates are tried (otherwise the value order is used).
     Optional diagnostics record the actual per-row swap attempts. In a counterfactual replay,
     swap_cost_factors scales only the incoming candidate's acceptance threshold."""
-    if replay_partial_cost and (diagnostics is None or swap_cost_factors is not None):
-        raise ValueError("partial cost is for diagnostic replay only, without swap discounts")
-    if density_guard and not replay_partial_cost:
-        raise ValueError("density guard requires diagnostic partial cost")
+    if swap_policy not in ("full", "p3", "p3_guard"):
+        raise ValueError(f"unknown swap_policy: {swap_policy}")
+    if swap_policy != "full" and swap_cost_factors is not None:
+        raise ValueError("P3 pricing cannot be combined with swap discounts")
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
     for positions, tokens, lengths, old_spans, closed_spans in zip(
@@ -1058,7 +1058,7 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
             chosen.remove(i)
             room += size[i]
         # ponytail: bounded whole-span swaps, not an exact knapsack solver.
-        # A short new span must pay for EVERY token in the whole spans evicted.
+        # All policies evict whole spans. Only the admission threshold changes.
         ranked = sorted((i for i in range(n) if i not in chosen), key=lambda i: (-order[i], i))
         if diagnostics is not None:
             attempts = {}
@@ -1081,7 +1081,7 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
             threshold = loss if swap_cost_factors is None else loss * swap_cost_factors[offset + i]
             # Victims are ordered weakest first. D11 only discounts a swap that
             # beats the strongest victim, leaving every full-price swap eligible.
-            if replay_partial_cost and (not density_guard or not remove or density[i] > density[remove[-1]]):
+            if remove and (swap_policy == "p3" or (swap_policy == "p3_guard" and density[i] > density[remove[-1]])):
                 threshold = consumed_swap_cost(loss, available, length, remove, density)
             accepted = available >= length and (not remove or density[i] * length > threshold)
             if diagnostics is not None:

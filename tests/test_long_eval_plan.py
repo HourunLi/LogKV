@@ -120,6 +120,8 @@ def test_k24_seed_stop_matches_the_p1024_baseline_launch(tmp_path):
     ("p2048_alpha_novelty_tok_span32", 6),
     ("p2048_alpha_novelty_tok_span16", 6),
     ("p1024_alpha_cache_span16", 6),
+    ("p2048_alpha_novelty_tok_span32_p3", 6),
+    ("p2048_alpha_novelty_tok_span32_d11", 6),
 ])
 def test_k24_checkpoint_mount_priority(tmp_path, suffix, pass_count):
     tag = f"ulysses_k12_checkpoint_k24_{suffix}"
@@ -247,6 +249,36 @@ def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
 
     subset = launch("p2048_alpha_cache", {"EVAL_LENGTHS": "64k,1m"})
     assert [flags(row)["--log_kv_B_prime"] for row in subset] == ["354", "358"]
+
+
+def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
+    base = "ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32"
+
+    def launch(tag):
+        done, rows = _launcher(tmp_path, ROOT / "exp/qwen8b-32k" / f"eval_{tag}.yaml")
+        assert done.returncode == 0, done.stderr
+        assert [Path(row[0]).name for row in rows] == [
+            "long32k", "long64k", "long128k", "long256k", "long512k", "long1m",
+        ]
+        assert all(Path(row[0]).parent.name == tag for row in rows)
+        return rows
+
+    reference = launch(base)
+    for suffix, policy in (("p3", "p3"), ("d11", "p3_guard")):
+        for ref, row in zip(reference, launch(f"{base}_{suffix}")):
+            assert Path(row[0]).parents[1] == Path(ref[0]).parents[1]
+            assert row[1:-1] == ref[1:-1]
+            assert row[1].endswith("--limit 100")
+            name = Path(row[0]).name[4:]
+            assert row[2].split(",") == [
+                f"babilong_{name}", f"long_ppl_{name}", f"long_ppl_books_{name}", f"niah_turns_{name}",
+                f"longbench2_{name}",
+            ] + ([] if name in ("512k", "1m") else [f"infinitebench_{name}"])
+            assert row[3].split(",") == plan_module.ruler_tasks(json.loads(row[4])[0])
+            assert not row[5]  # Explicit suites are required, including both PPL datasets.
+            assert "--log_kv_alpha_swap_policy" not in ref[-1]
+            assert row[-1].replace(f" --log_kv_alpha_swap_policy {policy}", "") == ref[-1]
+            assert f"--log_kv_alpha_swap_policy {policy}" in row[-1]
 
 
 def test_the_launcher_runs_one_pass_per_length(tmp_path):

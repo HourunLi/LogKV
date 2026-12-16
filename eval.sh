@@ -283,6 +283,7 @@ emit("LOG_KV_SEMANTIC_REPLAY_UPDATES", str(bool(cfg.get("log_kv_semantic_replay_
 emit("LOG_KV_ALPHA_EXACT_TOKENS", int(value_or("log_kv_alpha_exact_tokens", 256)))
 emit("LOG_KV_ALPHA_SPAN_MAX_TOKENS", int(value_or("log_kv_alpha_span_max_tokens", 64)))
 emit("LOG_KV_ALPHA_SCORE", value_or("log_kv_alpha_score", "cache"))
+emit("LOG_KV_ALPHA_SWAP_POLICY", value_or("log_kv_alpha_swap_policy", "full"))
 emit("LOG_KV_ALPHA_HYBRID", str(bool(value_or("log_kv_alpha_hybrid", False))).lower())
 emit("LOG_KV_BETA_NOVELTY", str(bool(value_or("log_kv_beta_novelty", True))).lower())
 emit("LOG_KV_BETA_ADAPTIVE_MERGE", str(bool(value_or("log_kv_beta_adaptive_merge", True))).lower())
@@ -492,6 +493,9 @@ LOG_KV_ARG_LIST=(--log_kv_dense_mode "${LOG_KV_DENSE_MODE}" --log_kv_B "${LOG_KV
 LOG_KV_ARG_LIST+=(--ulysses_size "${ULYSSES_SIZE}")
 if [ "${LOG_KV_ALPHA_SCORE}" != "cache" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_alpha_score "${LOG_KV_ALPHA_SCORE}")
+fi
+if [ "${LOG_KV_ALPHA_SWAP_POLICY}" != "full" ]; then
+    LOG_KV_ARG_LIST+=(--log_kv_alpha_swap_policy "${LOG_KV_ALPHA_SWAP_POLICY}")
 fi
 if [ "${LOG_KV_ALPHA_HYBRID}" = "true" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_alpha_hybrid true)

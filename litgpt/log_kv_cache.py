@@ -761,6 +761,7 @@ class LogStructuredKVCache(nn.Module):
         semantic_novelty_eps_rel: float = 1e-4,
         semantic_lambda_seed_warm: float | None = None,
         alpha_score: str = "cache",
+        alpha_swap_policy: str = "full",
     ) -> None:
         super().__init__()
         self._p1_shadow_args = None
@@ -790,6 +791,11 @@ class LogStructuredKVCache(nn.Module):
             or gamma_query_pool_tokens or gamma_query_cue or gamma_cue_tokens or gamma_literals or retention_head
         ):
             raise ValueError("novelty_tok requires the shared Alpha span pool without hybrid, cues or retention")
+        if alpha_swap_policy not in ("full", "p3", "p3_guard"):
+            raise ValueError(f"unknown alpha_swap_policy: {alpha_swap_policy}")
+        if alpha_swap_policy != "full" and alpha_score != "novelty_tok":
+            raise ValueError("P3 swap policies require alpha_score=novelty_tok")
+        self.alpha_swap_policy = alpha_swap_policy
         self.alpha_score = alpha_score
         self.alpha_hybrid = alpha_hybrid
         if alpha_hybrid and (not semantic_clusters or not alpha_exact_tokens or group_budgets_path
@@ -4746,14 +4752,15 @@ class LogStructuredKVCache(nn.Module):
                     cut, scores = prefetched
                     if cues is not None:
                         scores = add_cue_values(cut, scores, *cues)
-                    selected = choose_spans(cut, scores, self.alpha_exact_tokens, self.sink_tokens)
+                    selected = choose_spans(cut, scores, self.alpha_exact_tokens, self.sink_tokens,
+                                            swap_policy=self.alpha_swap_policy)
                 else:
                     selected = select_spans(keys, values, self._alpha_spans, self._alpha_positions,
                                             positions_host, span_ends, old_width, self.alpha_exact_tokens,
                                             self.alpha_span_max_tokens, sink_tokens=self.sink_tokens, beta_novelty=self.beta_novelty,
                                             centroids=self.centroid, centroid_valid=self.alive, cues=cues,
                                             retention=self._retention_for_selection(), hybrid=self.alpha_hybrid,
-                                            alpha_score=self.alpha_score)
+                                            alpha_score=self.alpha_score, swap_policy=self.alpha_swap_policy)
 
         counts = list(map(len, selected.archive))
         width = max(counts, default=0)

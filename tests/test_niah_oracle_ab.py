@@ -162,8 +162,8 @@ def test_d4_keeps_native_selection_and_prices_only_consumed_slots():
     assert target["beta_novelty"] == pytest.approx(.5)
     assert "predict_key" in target and "novelty_tok" in target
     assert trace.al.consumed_swap_cost(8., 7, 5, [0, 1], [1., 2.]) == 4.
-    with pytest.raises(ValueError, match="diagnostic replay"):
-        trace.al.choose_spans(cut, [.5, .6, .9], 48, replay_partial_cost=True)
+    with pytest.raises(ValueError, match="swap discounts"):
+        trace.al.choose_spans(cut, [.5, .6, .9], 48, swap_policy="p3", swap_cost_factors=[1., 1., .9])
 
 
 def test_d4_separates_weak_scores_capacity_and_eviction_timing():
