@@ -28,6 +28,8 @@ Score prefetching is disabled while tracing so that every selection runs inside 
 with Alpha F. Only the first 16 F errors get paired gold NLL and continuous Oracle generation.
 --d9-from D8.jsonl --d7-prompts D7.jsonl reuses those F errors and screens for F successes.
 P3 changes the acceptance price on every live swap, including during gold-prefix scoring.
+--d11-from D9.jsonl reuses both D9 arms and runs only p3_guard. A discounted swap
+must beat every victim's density. Full-price swaps remain eligible.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -324,7 +326,7 @@ def d4_decision(i, spans, old, kept, diagnostics, partial=False):
         detail["capacity_ok"] = a["available"] >= size
         price = al.consumed_swap_cost(a["cost"], a["available"], size, a["victims"], density)
         detail.update(consumed_cost=price, consumed_margin=detail["total_score"] - price,
-                      effective_threshold=price if partial else a["cost"])
+                      effective_threshold=a["threshold"])
         detail["effective_margin"] = detail["total_score"] - detail["effective_threshold"]
     if not detail["kept"]:
         for j, a in attempts.items():
@@ -332,14 +334,14 @@ def d4_decision(i, spans, old, kept, diagnostics, partial=False):
                 detail["evicted_by"] = dict(span=j, positions=spans[j], density=density[j],
                                             **swap_attempt_details(j, a, spans, old, density))
                 if partial:
-                    price = al.consumed_swap_cost(a["cost"], a["available"], len(spans[j]), a["victims"], density)
+                    price = a["threshold"]
                     detail["evicted_by"].update(effective_threshold=price,
                                                 effective_margin=density[j] * len(spans[j]) - price)
                 break
     return detail
 
 
-def d4_reason(native, incumbent):
+def d4_reason(native, incumbent, guarded=False):
     if native["kept"]:
         return "kept"
     if incumbent:
@@ -349,7 +351,9 @@ def d4_reason(native, incumbent):
     if not native["capacity_ok"]:
         return "capacity"
     # Hold this exact attempt's victims fixed. Earlier P3 swaps may change them in a full replay.
-    return "whole_span_threshold" if native["consumed_margin"] > 0 else "score_insufficient"
+    if native["consumed_margin"] <= 0:
+        return "score_insufficient"
+    return "density_guard" if guarded else "whole_span_threshold"
 
 
 def d4_components(keys, values, centroids, valid):
@@ -369,8 +373,12 @@ def d4_components(keys, values, centroids, valid):
 
 def d4_flush(tracer, cut, k, v, host, budget, sink_tokens, centroids, valid, end, old_positions, *, f_only=False):
     trace = []
-    partial = f_only and tracer.admission_score == "p3"
-    native = al.choose_spans(cut, host, budget, sink_tokens, diagnostics=trace, replay_partial_cost=partial)
+    partial = f_only and tracer.admission_score in ("p3", "p3_guard")
+    guarded = partial and tracer.admission_score == "p3_guard"
+    native = al.choose_spans(cut, host, budget, sink_tokens, diagnostics=trace,
+                             replay_partial_cost=partial, density_guard=guarded)
+    if end is None:
+        return native  # Same live decision on unobserved flushes, including gold-prefix scoring.
     kept = set(native.positions[0])
     tokens, old = cut.token_rows[0], cut.old_rows[0]
     lengths = cut.length_rows[0].tolist()
@@ -390,9 +398,9 @@ def d4_flush(tracer, cut, k, v, host, budget, sink_tokens, centroids, valid, end
         rows.append(dict(span=i, positions=spans[i], length=lengths[i], incumbent=bool(old[i]),
                          key_positions=sorted(evidence_keys.intersection(spans[i])),
                          answer_positions=sorted(tracer.answer_positions.intersection(spans[i])),
-                         reason=d4_reason(detail, old[i]), **{tracer.admission_score if f_only else "cache": detail}))
+                         reason=d4_reason(detail, old[i], guarded), **{tracer.admission_score if f_only else "cache": detail}))
     if f_only:
-        # D8/D9 record only the live policy, including any later loss of admitted evidence.
+        # Record only the live policy, including any later loss of admitted evidence.
         tracer.d4[layer].append(dict(flush_end=end, candidates=len(spans), cold=not bool(valid.any()), targets=rows))
         return native
     x = k[0][:, torch.as_tensor(tokens, device=k.device)].float()
@@ -515,7 +523,7 @@ class Tracer:
             tracer = _ACTIVE[0]
             if tracer.f_study:
                 if alpha_score != "novelty_tok" or hybrid:
-                    raise ValueError("D8/D9 require Alpha F novelty_tok without Hybrid")
+                    raise ValueError("Alpha F diagnostics require novelty_tok without Hybrid")
             elif alpha_score != "cache":
                 raise ValueError("Admission diagnostics require the native cache baseline YAML")
             args = (k, v, old_spans, old_positions, new_positions, *args)
@@ -529,7 +537,7 @@ class Tracer:
                 observe = watch and not (tracer.evidence_positions.isdisjoint(new_positions[0])
                                          and tracer.evidence_positions.isdisjoint(old_positions[0]))
                 if tracer.f_study:
-                    if tracer.admission_score == "p3":
+                    if tracer.admission_score in ("p3", "p3_guard"):
                         # Evidence controls logging only. P3 updates the real pool on every flush.
                         return tracer.select(*args, observe=observe, **kwargs)
                     if not observe:
@@ -603,13 +611,11 @@ class Tracer:
             order_scores = predict  # cache values the swaps; predict_key only orders attempts
         if cues is not None:
             host = al.add_cue_values(cut, host, *cues)
-        if self.admission_score == "p3" and not observe:
-            return al.choose_spans(cut, host, budget, sink_tokens, diagnostics=[], replay_partial_cost=True)
-        if self.d4 is not None:
+        if self.d4 is not None or self.admission_score in ("p3", "p3_guard"):
             if not beta_novelty or cues is not None or retention is not None:
                 raise ValueError("D4 requires native Beta scoring without cues or a retention head")
             return d4_flush(self, cut, k, v, host, budget, sink_tokens, centroids, centroid_valid,
-                            int(max(new_positions[0])), old_positions[0], f_only=bool(self.f_study))
+                            int(max(new_positions[0])) if observe else None, old_positions[0], f_only=bool(self.f_study))
         if oracle:
             positions = cut.positions[0][tokens]
             spans = np.split(positions, np.cumsum(cut.length_rows[0])[:-1])
@@ -1157,7 +1163,8 @@ def _probe_model_paths(ev, cfg, checkpoint):
 
 def admission_archive(args):
     # Other diagnostics also call build_lm without the admission flags.
-    for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from", "d7_from", "d8_from", "d9_from"):
+    for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
+                 "d7_from", "d8_from", "d9_from", "d11_from"):
         if path := getattr(args, name, None):
             return path
     return None
@@ -1189,7 +1196,8 @@ def build_lm(args):
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     overrides = cfg.get("config_overrides")
-    if getattr(args, "d8_from", None) or getattr(args, "d9_from", None):
+    alpha_f = any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from"))
+    if alpha_f:
         kwargs["log_kv_B_prime"] = cfg.get("log_kv_B_prime_by_length", {}).get("128k")
         expected = dict(log_kv_alpha_score="novelty_tok", log_kv_alpha_exact_tokens=2048,
                         log_kv_alpha_span_max_tokens=32, log_kv_B_prime=356, log_kv_cluster_k_max=24,
@@ -1197,8 +1205,8 @@ def build_lm(args):
                         log_kv_shared_tier=True, log_kv_budget_mode="direct_int8")
         for key, value in expected.items():
             if kwargs.get(key) != value:
-                raise ValueError(f"D8/D9 require Alpha F {key}={value}, got {kwargs.get(key)}")
-    if getattr(args, "d7_from", None) or getattr(args, "d8_from", None) or getattr(args, "d9_from", None):
+                raise ValueError(f"Expected Alpha F {key}={value}, got {kwargs.get(key)}")
+    if getattr(args, "d7_from", None) or alpha_f:
         overrides = overrides_for(args.length, args.length / ORIGINAL, overrides or {})
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=overrides,
                     tokenizer_dir=tokenizer_dir, **kwargs)
@@ -2200,6 +2208,27 @@ def admission_counts(layers):
                 later_eviction_rate=later / kept if kept else None)
 
 
+def d11_inputs(path, expected):
+    rows = read_jsonl(path)
+    if len(rows) != expected or len({r["index"] for r in rows}) != expected:
+        raise ValueError(f"D11 expected {expected} distinct D9 pairs, got {len(rows)} rows")
+    samples = archived_ab_samples(rows, second_arm="p3")
+    if len({(r["checkpoint"], r["max_new"]) for r in rows}) != 1:
+        raise ValueError("D11 requires one archived checkpoint and decode limit")
+    for r in rows:
+        if ((r["task"], r["length"], r["cluster_k_max"], r["recent_size"]) != ("niah_single_2", 131072, 24, 2048)
+                or (r["alpha_exact_tokens"], r["span_max_tokens"], r["B_prime"]) != (2048, 32, 356)
+                or r["cohort"] != ("f_correct" if r["novelty_tok"]["correct"] else "f_wrong")
+                or len(r["target"]) != 1):
+            raise ValueError(f"D11 sample {r['index']} is not an Alpha F 128K pair")
+        for arm in ("novelty_tok", "p3"):
+            result = r[arm]
+            if (result["depth"] != r["depth"] or not math.isfinite(result["answer_nll"])
+                    or result["admission"] != admission_counts(result["layers"])):
+                raise ValueError(f"D11 sample {r['index']} has inconsistent {arm} results")
+    return samples
+
+
 def alpha_f_record(lm, tracer, sample, sample_args, suffix, max_new):
     original = sample["original"]
     ids, offsets, prompt = sample_args[2:5]
@@ -2207,17 +2236,18 @@ def alpha_f_record(lm, tracer, sample, sample_args, suffix, max_new):
     if (not key or not answer or sorted(set(key + answer)) != original["evidence_positions"]
             or suffix != (original["answer_suffix_ids"], original["answer_start"])
             or round(depth, 4) != original["novelty_tok"]["depth"]):
-        raise ValueError(f"sample {sample['index']}: D7 evidence, depth or gold tokens changed")
+        raise ValueError(f"sample {sample['index']}: archived evidence, depth or gold tokens changed")
     if len(ids) + max(max_new, len(suffix[0])) > lm.model.max_seq_length:
         raise ValueError(f"sample {sample['index']} exceeds the 128K generation window")
     tracer.admission_score = "novelty_tok"
-    if "screen" not in sample:
+    d11 = tracer.f_study == "D11"
+    if not d11 and "screen" not in sample:
         events = tracer.d4 = [[] for _ in lm.model.transformer.h]
         baseline = trace_sample(*sample_args, gold_suffix=suffix)
         return dict(index=sample["index"], prompt_hash=original["prompt_hash"], depth=baseline["depth"],
                     novelty_tok=baseline, layers=[dict(layer=i, flushes=f) for i, f in enumerate(events)])
 
-    row = sample["screen"]
+    row = original if d11 else sample["screen"]
     if row["prompt_hash"] != original["prompt_hash"]:
         raise ValueError("Alpha F screen and prompt hashes differ")
     record = dict(index=row["index"], prompt_hash=row["prompt_hash"], depth=row["depth"],
@@ -2227,20 +2257,27 @@ def alpha_f_record(lm, tracer, sample, sample_args, suffix, max_new):
                   alpha_exact_tokens=lm.log_kv_alpha_exact_tokens, span_max_tokens=lm.log_kv_alpha_span_max_tokens,
                   B_prime=lm.log_kv_B_prime, key_positions=key, answer_positions=answer,
                   evidence_positions=original["evidence_positions"], answer_suffix_ids=suffix[0], answer_start=suffix[1])
-    if tracer.f_study == "D9":
-        if len(row["layers"]) != len(lm.model.transformer.h):
-            raise ValueError("D9 model and F trace layer counts differ")
-        baseline = dict(row["novelty_tok"], layers=row["layers"], admission=admission_counts(row["layers"]))
-        tracer.admission_score = "p3"
+    if d11 or tracer.f_study == "D9":
+        if d11:
+            if (key, answer) != (row["key_positions"], row["answer_positions"]):
+                raise ValueError(f"D11 sample {row['index']}: key or answer positions changed")
+            record["p3"] = row["p3"]
+            baseline = row["novelty_tok"]
+        else:
+            baseline = dict(row["novelty_tok"], layers=row["layers"], admission=admission_counts(row["layers"]))
+        n_layers = len(lm.model.transformer.h)
+        if len(baseline["layers"]) != n_layers or (d11 and len(row["p3"]["layers"]) != n_layers):
+            raise ValueError("Model and archived trace layer counts differ")
+        arm = tracer.admission_score = "p3_guard" if d11 else "p3"
         events = tracer.d4 = [[] for _ in lm.model.transformer.h]
-        p3 = trace_sample(*sample_args, gold_suffix=suffix)
-        p3["layers"] = [dict(layer=i, flushes=f) for i, f in enumerate(events)]
-        p3["admission"] = admission_counts(p3["layers"])
-        change = int(p3["correct"]) - int(baseline["correct"])
+        result = trace_sample(*sample_args, gold_suffix=suffix)
+        result["layers"] = [dict(layer=i, flushes=f) for i, f in enumerate(events)]
+        result["admission"] = admission_counts(result["layers"])
+        change = int(result["correct"]) - int(baseline["correct"])
         return dict(**record, cohort="f_correct" if baseline["correct"] else "f_wrong",
-                    novelty_tok=baseline, second_arm="p3", p3=p3,
+                    novelty_tok=baseline, second_arm=arm, **{arm: result},
                     answer_change={-1: "regressed", 0: "unchanged", 1: "rescued"}[change],
-                    answer_nll_delta=p3["answer_nll"] - baseline["answer_nll"])
+                    answer_nll_delta=result["answer_nll"] - baseline["answer_nll"])
     if row["novelty_tok"]["correct"]:
         raise ValueError("D8 Oracle requires a hash-matched Alpha F mistake")
     # The greedy F answer is already recorded. Replay only the gold continuation
@@ -2279,41 +2316,85 @@ def summarize_d8(rows):
         print(f"{reason}: {losses[reason]}/{total} ({pct})")
 
 
-def summarize_d9(rows):
+def summarize_f_swaps(rows):
     def ratio(n, d):
         return f"{n}/{d} ({n/d:.2%})" if d else "0/0 (n/a)"
 
-    rescued = [r["index"] for r in rows if r["answer_change"] == "rescued"]
-    regressed = [r["index"] for r in rows if r["answer_change"] == "regressed"]
+    arm = rows[0]["second_arm"]
+    controls = ("novelty_tok", "p3") if arm == "p3_guard" else ("novelty_tok",)
     wrong = [r for r in rows if not r["novelty_tok"]["correct"]]
     correct = [r for r in rows if r["novelty_tok"]["correct"]]
-    print(f"D9 selected pairs: rescued={ratio(len(rescued), len(wrong))} {rescued} "
-          f"regressed={ratio(len(regressed), len(correct))} {regressed} net={len(rescued)-len(regressed):+d}")
+    for before in controls:
+        rescued = sorted(r["index"] for r in rows if not r[before]["correct"] and r[arm]["correct"])
+        regressed = sorted(r["index"] for r in rows if r[before]["correct"] and not r[arm]["correct"])
+        n_ok = sum(r[before]["correct"] for r in rows)
+        print(f"{before} -> {arm}: rescued={ratio(len(rescued), len(rows)-n_ok)} {rescued} "
+              f"regressed={ratio(len(regressed), n_ok)} {regressed} net={len(rescued)-len(regressed):+d}")
     for label, group in (("all", rows), ("F wrong", wrong), ("F correct", correct)):
         if not group:
             continue
         print(f"[{label}] n={len(group)}")
-        for arm in ("novelty_tok", "p3"):
-            counts = [r[arm]["admission"] for r in group]
+        for name in (*controls, arm):
+            counts = [r[name]["admission"] for r in group]
             first = sum(c["first_spans"] for c in counts)
             kept = sum(c["first_kept"] for c in counts)
             later = sum(c["later_evicted"] for c in counts)
-            print(f"{arm}: correct={sum(r[arm]['correct'] for r in group)}/{len(group)} "
-                  f"mean NLL={statistics.mean(r[arm]['answer_nll'] for r in group):.6f} "
-                  f"first kept={ratio(kept, first)} later evicted={ratio(later, kept)}")
-        summarize_nll(group, "novelty_tok", "p3")
+            reasons = Counter(t["reason"] for r in group for layer in r[name]["layers"]
+                              for f in layer["flushes"] for t in f["targets"])
+            print(f"{name}: correct={sum(r[name]['correct'] for r in group)}/{len(group)} "
+                  f"mean NLL={statistics.mean(r[name]['answer_nll'] for r in group):.6f} "
+                  f"first kept={ratio(kept, first)} same-flush evicted={reasons['same_flush_eviction']} "
+                  f"later evicted={ratio(later, kept)} final={ratio(kept-later, first)} "
+                  f"guard rejected={reasons['density_guard']}")
+        for before in controls:
+            summarize_nll(group, before, arm)
+
+
+def screen_f_samples(args, samples, total, batch, rank, world_size, ev):
+    d9 = args.f_study == "D9"
+    target = "successes" if d9 else "mistakes"
+    selected = []
+    screen_path = Path(args.out).with_suffix(".screen.jsonl")
+    if rank == 0:
+        print(f"screen={screen_path} target={args.samples} F {target}", flush=True)
+        screen_path.write_text("", encoding="utf-8")
+    for start in range(0, total, world_size):
+        items = samples[start:start + world_size] if rank == 0 else None
+        screened = batch(items)
+        if rank == 0:
+            with screen_path.open("a", encoding="utf-8") as out:
+                for sample, row in zip(items, screened, strict=True):
+                    if (row["index"], row["prompt_hash"]) != (sample["index"], sample["original"]["prompt_hash"]):
+                        raise RuntimeError("Alpha F screening order or hash mismatch")
+                    take = row["novelty_tok"]["correct"] == d9 and len(selected) < args.samples
+                    if take:
+                        selected.append(dict(sample, screen=row))
+                    out.write(json.dumps(dict(index=row["index"], prompt_hash=row["prompt_hash"], depth=row["depth"],
+                                              selected=take, correct=row["novelty_tok"]["correct"],
+                                              generated=row["novelty_tok"]["generated"])) + "\n")
+            print(f"{args.f_study} screened={start + len(items)}/{total} "
+                  f"F {target} selected={len(selected)}/{args.samples}", flush=True)
+        if ev._broadcast_obj(len(selected) >= args.samples):
+            break
+
+    if rank == 0 and len(selected) < args.samples:
+        print(f"{args.f_study}: archive exhausted, only {len(selected)} F {target} available", flush=True)
+    return selected
 
 
 def run_f_study(args, rank, world_size):
     from transformers import AutoTokenizer
-    d9 = bool(args.d9_from)
-    args.f_study = "D9" if d9 else "D8"
-    target = "successes" if d9 else "mistakes"
+    d9, d11 = bool(args.d9_from), bool(args.d11_from)
+    args.f_study = "D11" if d11 else "D9" if d9 else "D8"
     errors = []
     samples = None
     meta = [None]
     if rank == 0:
-        samples = d8_prompts(args.d7_prompts if d9 else args.d8_from)
+        if d11:
+            samples = d11_inputs(args.d11_from, args.samples)
+            print(f"D11 verified {len(samples)} D9 pairs. Reusing F and P3, running p3_guard only.", flush=True)
+        else:
+            samples = d8_prompts(args.d7_prompts if d9 else args.d8_from)
         source = samples[0]["original"]
         if d9:
             errors, samples = d9_inputs(samples, args.d9_from, args.samples)
@@ -2337,34 +2418,12 @@ def run_f_study(args, rank, world_size):
         if rank == 0:
             return [row for shard in gathered for row in shard]
 
-    selected = []
-    screen_path = Path(args.out).with_suffix(".screen.jsonl")
     if rank == 0:
-        print(f"{args.f_study} Alpha F 128K K24 P2048 span32 B'=356 checkpoint={lm.checkpoint_dir} "
-              f"screen={screen_path} target={args.samples} F {target}", flush=True)
-        screen_path.write_text("", encoding="utf-8")
-    for start in range(0, total, world_size):
-        items = samples[start:start + world_size] if rank == 0 else None
-        screened = batch(items)
-        if rank == 0:
-            with screen_path.open("a", encoding="utf-8") as out:
-                for sample, row in zip(items, screened, strict=True):
-                    if (row["index"], row["prompt_hash"]) != (sample["index"], sample["original"]["prompt_hash"]):
-                        raise RuntimeError("Alpha F screening order or hash mismatch")
-                    take = row["novelty_tok"]["correct"] == d9 and len(selected) < args.samples
-                    if take:
-                        selected.append(dict(sample, screen=row))
-                    out.write(json.dumps(dict(index=row["index"], prompt_hash=row["prompt_hash"], depth=row["depth"],
-                                              selected=take, correct=row["novelty_tok"]["correct"],
-                                              generated=row["novelty_tok"]["generated"])) + "\n")
-            print(f"{args.f_study} screened={start + len(items)}/{total} "
-                  f"F {target} selected={len(selected)}/{args.samples}", flush=True)
-        if ev._broadcast_obj(len(selected) >= args.samples):
-            break
-
-    if rank == 0 and len(selected) < args.samples:
-        print(f"{args.f_study}: archive exhausted, only {len(selected)} F {target} available", flush=True)
-    selected = errors + selected
+        print(f"{args.f_study} Alpha F 128K K24 P2048 span32 B'=356 checkpoint={lm.checkpoint_dir}", flush=True)
+    if d11:
+        selected = samples
+    else:
+        selected = errors + screen_f_samples(args, samples, total, batch, rank, world_size, ev)
     pairs = batch(selected)
     if rank == 0:
         by_hash = {r["prompt_hash"]: r for r in pairs}
@@ -2374,11 +2433,16 @@ def run_f_study(args, rank, world_size):
         with open(args.out, "w", encoding="utf-8") as out:
             for row in ordered:
                 arm = row["second_arm"]
-                print(f"sample {row['index']}: F -> {arm} {int(row['novelty_tok']['correct'])}->{int(row[arm]['correct'])} "
-                      f"delta NLL={row['answer_nll_delta']:+.6f}")
+                if d11:
+                    print(f"sample {row['index']}: F/P3/p3_guard "
+                          + " ".join(f"{int(row[a]['correct'])}/{row[a]['answer_nll']:.6f}"
+                                     for a in ("novelty_tok", "p3", arm)) + " (correct/NLL)")
+                else:
+                    print(f"sample {row['index']}: F -> {arm} {int(row['novelty_tok']['correct'])}->{int(row[arm]['correct'])} "
+                          f"delta NLL={row['answer_nll_delta']:+.6f}")
                 out.write(json.dumps(row) + "\n")
-        if d9:
-            summarize_d9(ordered)
+        if d9 or d11:
+            summarize_f_swaps(ordered)
         else:
             summarize_d8(ordered)
 
@@ -2390,11 +2454,12 @@ def main():
     p.add_argument("--hf-tokenizer", help="HF tokenizer dir for sample generation (defaults to the model's tokenizer)")
     p.add_argument("--task", choices=("niah_single_2", "niah_single_3"), default="niah_single_2")
     p.add_argument("--length", type=int, default=32768)
-    p.add_argument("--samples", type=int, help="samples across ranks (default 8, D8/D9 default 16 per cohort)")
+    p.add_argument("--samples", type=int, help="default 8, D8/D9 16 per cohort, D11 expects 32 archived pairs")
     p.add_argument("--seed", type=int, help="seed Python and NumPy before drawing RULER prompts on rank 0")
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d11-from", metavar="D9.jsonl", help="run guarded P3 only, paired with archived F and P3")
     mode.add_argument("--d9-from", metavar="D8.jsonl", help="F vs live P3 on D8 mistakes and F-correct D7 controls")
     p.add_argument("--d7-prompts", metavar="D7.jsonl", help="original D7 prompt archive for D9")
     mode.add_argument("--d8-from", metavar="D7.jsonl", help="screen D7 128K with F, pair --samples mistakes with Oracle")
@@ -2429,19 +2494,22 @@ def main():
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
     if args.samples is None:
-        args.samples = 16 if args.d8_from or args.d9_from else 8
+        args.samples = 32 if args.d11_from else 16 if args.d8_from or args.d9_from else 8
     if bool(args.d7_prompts) != bool(args.d9_from):
         p.error("--d9-from D8.jsonl and --d7-prompts D7.jsonl must be supplied together")
-    if args.d8_from or args.d9_from:
+    f_archive = args.d8_from or args.d9_from or args.d11_from
+    if f_archive:
         if args.ab_input or args.oracle != "none" or args.admission_score != "cache" or args.task != "niah_single_2":
-            p.error("D8/D9 control both arms and require niah_single_2")
+            p.error("Alpha F diagnostics control the policies and require niah_single_2")
         if not 1 <= args.samples <= 64:
-            p.error("D8/D9 require 1 to 64 mistakes")
-        inputs = [Path(args.d8_from or args.d9_from)]
-        if args.d9_from:
-            inputs.extend([Path(args.d7_prompts), Path(args.d9_from).with_suffix(".screen.jsonl")])
-        if {Path(args.out).resolve(), Path(args.out).with_suffix(".screen.jsonl").resolve()} & {p.resolve() for p in inputs}:
-            p.error("D8/D9 outputs must differ from the input archives and screen")
+            p.error("Alpha F diagnostics require --samples between 1 and 64")
+        if not args.d11_from:
+            inputs = [Path(f_archive)]
+            if args.d9_from:
+                inputs.extend([Path(args.d7_prompts), Path(args.d9_from).with_suffix(".screen.jsonl")])
+            outputs = {Path(args.out).resolve(), Path(args.out).with_suffix(".screen.jsonl").resolve()}
+            if outputs & {p.resolve() for p in inputs}:
+                p.error("D8/D9 outputs must differ from the input archives and screen")
     if args.resume_d7 and not args.d7_from:
         p.error("--resume-d7 requires --d7-from")
     if args.d7_from:
@@ -2494,7 +2562,7 @@ def main():
         p.error("--out must differ from the A/B, prompt and timeline inputs")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    run = run_f_study if args.d8_from or args.d9_from else run_d7 if args.d7_from else run_trace
+    run = run_f_study if f_archive else run_d7 if args.d7_from else run_trace
     if world_size == 1:
         # Direct launches can inherit a parent job's rank without its process group.
         os.environ["RANK"] = "0"

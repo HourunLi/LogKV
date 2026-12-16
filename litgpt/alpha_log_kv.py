@@ -1025,13 +1025,15 @@ def consumed_swap_cost(loss, available, length, victims, density):
 
 
 def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, diagnostics=None, swap_cost_factors=None,
-                 replay_partial_cost=False):
+                 replay_partial_cost=False, density_guard=False):
     """Bounded whole-span greedy. host_scores value both sides of every swap; order_scores,
     when given, only set the order candidates are tried (otherwise the value order is used).
     Optional diagnostics record the actual per-row swap attempts. In a counterfactual replay,
     swap_cost_factors scales only the incoming candidate's acceptance threshold."""
     if replay_partial_cost and (diagnostics is None or swap_cost_factors is not None):
         raise ValueError("partial cost is for diagnostic replay only, without swap discounts")
+    if density_guard and not replay_partial_cost:
+        raise ValueError("density guard requires diagnostic partial cost")
     keep, archive, output_spans, output_positions, archive_positions = [], [], [], [], []
     offset = 0
     for positions, tokens, lengths, old_spans, closed_spans in zip(
@@ -1077,11 +1079,14 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
                     if available >= length:
                         break
             threshold = loss if swap_cost_factors is None else loss * swap_cost_factors[offset + i]
-            if replay_partial_cost:
+            # Victims are ordered weakest first. D11 only discounts a swap that
+            # beats the strongest victim, leaving every full-price swap eligible.
+            if replay_partial_cost and (not density_guard or not remove or density[i] > density[remove[-1]]):
                 threshold = consumed_swap_cost(loss, available, length, remove, density)
             accepted = available >= length and (not remove or density[i] * length > threshold)
             if diagnostics is not None:
-                attempts[i] = dict(room=room, available=available, victims=remove, cost=loss, accepted=accepted)
+                attempts[i] = dict(room=room, available=available, victims=remove, cost=loss,
+                                   threshold=threshold, accepted=accepted)
             if accepted:
                 chosen.difference_update(remove)
                 chosen.add(i)

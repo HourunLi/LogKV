@@ -1,4 +1,4 @@
-"""CPU regression coverage for D8/D9 prompt pairing and live Alpha F diagnostics."""
+"""CPU regression coverage for prompt pairing and live Alpha F diagnostics."""
 import functools
 import json
 import sys
@@ -44,7 +44,8 @@ def test_d8_interleaves_verified_depth_strata(tmp_path):
             trace.d8_prompts(path)
 
 
-def test_d8_resolves_actual_f_width_and_yarn(monkeypatch):
+@pytest.mark.parametrize("archive", ["d8_from", "d9_from", "d11_from"])
+def test_alpha_f_resolves_actual_width_and_yarn(monkeypatch, archive):
     import eval as ev
 
     @functools.wraps(ev.LogKVLM.__init__)
@@ -56,7 +57,7 @@ def test_d8_resolves_actual_f_width_and_yarn(monkeypatch):
 
     monkeypatch.setattr(ev.LogKVLM, "__init__", capture)
     monkeypatch.setattr(trace, "_probe_model_paths", lambda *a: ("original", "tokenizer"))
-    args = SimpleNamespace(config=F_CONFIG, d8_from="d7", length=131072, device="cpu", checkpoint="original")
+    args = SimpleNamespace(config=F_CONFIG, length=131072, device="cpu", checkpoint="original", **{archive: "source"})
     trace.build_lm(args)
     args.config = F_CONFIG.replace("novelty_tok", "cache")
     with pytest.raises(ValueError, match="Alpha F"):
@@ -67,7 +68,7 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
     # A tiny real novelty selector. Admit the evidence first, then evict it with
     # an outlier in the next flush. The answer is correct iff evidence survives.
     class Cache:
-        alpha_exact_tokens = 12
+        alpha_exact_tokens = 16
         _recent_pos_host = [[]]
         recent_count = 0
 
@@ -77,7 +78,7 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
         def _alpha_route_flush(self, k, v, positions, positions_host, ends, *, record):
             width = len(self._alpha_positions[0])
             picked = trace.al.select_spans(
-                k, v, self._alpha_spans, self._alpha_positions, positions_host, ends, width, 12, 12,
+                k, v, self._alpha_spans, self._alpha_positions, positions_host, ends, width, self.alpha_exact_tokens, 12,
                 alpha_score="novelty_tok", beta_novelty=True, centroids=torch.ones(1, 1, 1, 1),
                 centroid_valid=torch.ones(1, 1, 1, dtype=torch.bool))
             self._alpha_positions, self._alpha_spans = picked.positions, picked.spans
@@ -102,12 +103,12 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
                 start = x.size(1) - 12
                 control = x.size(1) == len(source(16)["prompt"])
                 for i in range(2):
-                    # For one D9 control, the six-token candidate can pay for
-                    # half the old span but not the full twelve-token victim.
+                    # Four free slots let a weaker six-token span pay for two
+                    # slots under P3. Only D11 and F keep the stronger incumbent.
                     length = 6 if i and control else 12
                     k = torch.full((1, 1, 12*i + length, 1), 2. if control else 1.)
-                    if i:
-                        k[:, :, 12:] = 3. if control else -1.
+                    if i and not control:
+                        k[:, :, 12:] = -1.
                     positions = [list(range(start + 12*i, start + 12*i + length))]
                     cache._alpha_route_flush(k, k, None, positions, [[False] * (length - 1) + [True]], record=False)
             logits = torch.zeros(1, 1, 128)
@@ -182,22 +183,79 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
     with pytest.raises(ValueError, match="matched Alpha F"):
         trace.main()
 
+    d11 = tmp_path / "D11.jsonl"
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["trace", "--config", F_CONFIG, "--device", "cpu",
+                                      "--d11-from", str(d9), "--samples", "3", "--out", str(d11)])
+    trace.main()
+    guarded = trace.read_jsonl(d11)
+    assert [arm for _, arm in calls] == ["p3_guard"] * 3
+    assert not d11.with_suffix(".screen.jsonl").exists()
+    for original, row in zip(pairs, guarded, strict=True):
+        for field in ("index", "prompt_hash", "novelty_tok", "p3"):
+            assert row[field] == original[field]
+        assert row["second_arm"] == "p3_guard" and row["answer_change"] == "unchanged"
+        assert row["answer_nll_delta"] == 0
+    assert guarded[-1]["p3_guard"]["correct"]
+    assert guarded[-1]["p3_guard"]["admission"]["later_evicted"] == 0
+    report = capsys.readouterr().out
+    assert "p3 -> p3_guard: rescued=1/3" in report and "novelty_tok -> p3_guard: rescued=0/2" in report
+    assert "Answer NLL (p3_guard - p3)" in report
+    for changed in (dict(last, prompt="tampered"), dict(last, checkpoint="other"), dict(last, span_max_tokens=64),
+                    dict(last, p3=dict(last["p3"], answer_nll=float("nan"))), pairs[0]):
+        write_archive(d9, [*pairs[:2], changed])
+        with pytest.raises(ValueError):
+            trace.main()
 
-def test_p3_same_swap_with_or_without_evidence_logging():
+
+@pytest.mark.parametrize("study,arm,budget,key,kept", [
+    ("D9", "p3", 12, 3., True),
+    ("D11", "p3_guard", 12, 3., True),
+    ("D11", "p3_guard", 16, 2., False),
+])
+def test_p3_same_swap_with_or_without_evidence_logging(study, arm, budget, key, kept):
     tracer = trace.Tracer("none", admission_ab=True)
-    tracer.f_study, tracer.admission_score = "D9", "p3"
+    tracer.f_study, tracer.admission_score = study, arm
     tracer.current = object()
     tracer.layer_of = {id(tracer.current): 0}
     tracer.answer_positions = tracer.evidence_positions = {12}
-    k = torch.tensor([2.] * 12 + [3.] * 6).view(1, 1, 18, 1)
-    args = (k, k, [[(12, True)]], [list(range(12))], [list(range(12, 18))], [[False]*5 + [True]], 12, 12, 12)
+    k = torch.tensor([2.] * 12 + [key] * 6).view(1, 1, 18, 1)
+    args = (k, k, [[(12, True)]], [list(range(12))], [list(range(12, 18))], [[False]*5 + [True]], 12, budget, 12)
     kw = dict(centroids=torch.ones(1, 1, 1, 1), centroid_valid=torch.ones(1, 1, 1, dtype=torch.bool),
               beta_novelty=True)
     assert trace.al.select_spans(*args, alpha_score="novelty_tok", **kw).positions == [list(range(12))]
     tracer.d4 = [[]]
     active = tracer.select(*args, **kw)
-    assert active.positions == [list(range(12, 18))] and active.archive == [list(range(12))]
-    decision = tracer.d4[0][0]["targets"][0]["p3"]
-    assert decision["accepted"] and decision["score_margin"] < 0 < decision["effective_margin"]
+    assert active.positions == [list(range(12, 18) if kept else range(12))]
+    assert sorted(active.keep[0] + active.archive[0]) == list(range(18))
+    target = tracer.d4[0][0]["targets"][0]
+    assert target["reason"] == ("kept" if kept else "density_guard")
+    decision = target[arm]
+    assert decision["score_margin"] < 0 < decision["consumed_margin"]
+    assert decision["accepted"] == (decision["effective_margin"] > 0) == kept
     tracer.d4 = None
     assert tracer.select(*args, observe=False, **kw).positions == active.positions
+
+
+@pytest.mark.parametrize("length,density,accepted", [(7, .8, False), (7, 1.1, False), (7, 1.2, True), (10, 1., True)])
+def test_d11_discount_requires_strictly_beating_strongest_victim(length, density, accepted):
+    # P14 with 2 free slots. Both victims are needed, with effective densities .11 and 1.1.
+    # At length 10, density 1.0 already covers the full 9.24 and must still win.
+    new = list(range(12, 12 + length))
+    cut = trace.al.cut_spans([[(4, True), (8, True)]], [list(range(12))], [new],
+                             [[False] * (length - 1) + [True]], 12, 32)
+    scores = [.1, 1., density]
+    assert trace.al.choose_spans(cut, scores, 14, diagnostics=[], replay_partial_cost=True).positions == [new]
+    guarded = trace.al.choose_spans(cut, scores, 14, diagnostics=[], replay_partial_cost=True, density_guard=True)
+    assert guarded.positions == [new if accepted else list(range(12))]
+
+
+def test_d11_stops_a_discounted_same_flush_eviction():
+    # The first eight tokens fit. With two free slots P3 would let a weaker
+    # four-token candidate replace them by paying for just two tokens.
+    ends = [[False] * 7 + [True] + [False] * 3 + [True]]
+    cut = trace.al.cut_spans([[]], [[]], [list(range(12))], ends, 0, 32)
+    for guard, expected in ((False, range(8, 12)), (True, range(8))):
+        selected = trace.al.choose_spans(cut, [1., .9], 10, diagnostics=[], replay_partial_cost=True,
+                                         density_guard=guard)
+        assert selected.positions == [list(expected)]
