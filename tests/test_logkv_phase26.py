@@ -21,14 +21,17 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
     monkeypatch.setenv("LOGKV_P1_PHASE2", "1")
     monkeypatch.setenv("LOGKV_P1_SHADOW_LAYERS", "0")
     monkeypatch.setenv("LOGKV_GATE_BOUNDARY", str(8*step))
-    for enabled in (False, True):
-        folder = tmp_path / str(enabled)
+    runs = ("B", "delayed", "held") if policy == "delayed" and scale == 1. else ("B", policy)
+    for run in runs:
+        enabled = run != "B"
+        folder = tmp_path / run
         monkeypatch.setenv("LOGKV_P1_DIR", str(folder))
         monkeypatch.setenv("LOGKV_ROUTING_DIAG_DIR", str(folder / "stage1"))
         monkeypatch.setenv("LOGKV_ROUTING_DIAG_NN_STRIDE", "1")
         monkeypatch.setattr(diag, "_diag", None)
-        monkeypatch.setenv("LOGKV_P1_PHASE26", str(int(enabled and policy == "lb")))
-        monkeypatch.setenv("LOGKV_P1_PHASE3", str(int(enabled and policy == "delayed")))
+        monkeypatch.setenv("LOGKV_P1_PHASE26", str(int(run == "lb")))
+        monkeypatch.setenv("LOGKV_P1_PHASE3", str(int(run == "delayed")))
+        monkeypatch.setenv("LOGKV_P1_PHASE33", str(int(run == "held")))
         model.set_log_kv_cache(
             1, device="cpu", dtype=torch.float32, B=128, B_prime=8, recent_size=step, prefill_block=step,
             second_order_scale=0., semantic_clusters=True, cluster_k_max=slots, semantic_anchor_mode="post_rope_mean",
@@ -50,13 +53,13 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
         else:
             assert torch.equal(logits, baseline[0]) and events == baseline[1] and routes == baseline[3]
             assert all({k: x[k] for k in old} == old for x, old in zip(prod, baseline[2]))
-            rows = p1.records(folder, policy)
+            rows = p1.records(folder, run)
         if enabled and policy == "delayed":
             assert len(rows) == len(prod)
             assert any(r["prefix_v"] != b["prefix_v"] for r, b in zip(rows, prod))
             for r, b in zip(rows, prod):
                 f = r["flush"]
-                opened = f >= 8 and scale == 1.
+                opened = f >= 8 and scale == 1. and run == "delayed"
                 assert r["active"] == 23 + opened
                 assert r["opened"] == (list(range(23)) if not f else [23] if opened and f == 8 else [])
                 assert sum(r["counts"]) == step
@@ -66,6 +69,12 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
                 assert r["prefix_mass"] == min(f+1, 8)*step and r["suffix_mass"] == max(0, f-7)*step
                 for name in SOURCES:
                     assert r[name+"_energy"] == pytest.approx(b[name+"_energy"])
+            if run == "held":
+                delayed = p1.records(tmp_path / "delayed", "delayed")
+                assert rows[:16] == delayed[:16]
+                assert any(h["assignment_sha256"] != g["assignment_sha256"]
+                           for h, g in zip(rows[16:], delayed[16:]))
+                assert not (folder / "delayed.jsonl").exists()
         elif enabled:
             assert len(rows) == 14
             for r in rows:

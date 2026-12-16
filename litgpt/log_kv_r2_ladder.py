@@ -163,7 +163,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 # ---------------------------------------------------------------------------
 # Typed interfaces (pure Python; the tested core, no torch import)
@@ -881,13 +881,17 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
             or prod.copy_pool_policy != "per_token" or prod._copy_recenter is not None):
         raise ValueError("PROD audit requires dense single-sequence post_rope_mean, shared direct INT8 + per_token pool")
     boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None
+    held = os.getenv("LOGKV_P1_PHASE33") == "1"
     delayed = os.getenv("LOGKV_P1_PHASE3") == "1"
+    if held and delayed:
+        raise ValueError("choose one of the held and delayed shadows")
+    reserved = delayed or held
     balance = os.getenv("LOGKV_P1_PHASE26") == "1"
     # A new sequence starts at an explicit reset, even if its first position differs.
     if getattr(prod, "_p1_audit", None) is None:
         policy = None
-        if balance or delayed:
-            if (balance and delayed) or not prod._phase2 or not boundary or prod._historical or prod.semantic_seed_stop:
+        if balance or reserved:
+            if (balance and reserved) or not prod._phase2 or not boundary or prod._historical or prod.semantic_seed_stop:
                 raise ValueError("select one shadow policy with B, Phase 2 diagnostics and a boundary")
             policy = _new_replica(prod)
         prod._p1_seq = getattr(prod, "_p1_seq", -1) + 1
@@ -905,11 +909,12 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         if min(host[0]) < boundary <= max(host[0]):
             raise ValueError("shadow policy requires an aligned boundary")
         policy_assign = assign
-        if delayed:
+        if reserved:
             before = np.asarray(policy._semantic_alive, dtype=bool)[0].copy()
-            policy_assign, perm, sizes = policy._semantic_attach_decide(k, pos, host, counts, reserve_last=not cut)
+            # H keeps the real boundary for the SSE and merge audits, but never releases slot 24.
+            policy_assign, perm, sizes = policy._semantic_attach_decide(k, pos, host, counts, reserve_last=held or not cut)
             if not np.array_equal(perm, order) or not np.array_equal(sizes, counts):
-                raise ValueError("delayed token order mismatch")
+                raise ValueError("reservation token order mismatch")
         elif cut:
             # Independent decisions on B's raw inputs. Never write the proposal to B.
             plan = {}
@@ -965,13 +970,14 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
 
         emit("shadow", dict(match=True, **row(a, cpu),
                             **(dict(merges=merges[g], cache_bytes=cache_bytes) if prod._phase2 else {})))
-        if delayed:
+        if reserved:
             ids = policy_assign[0, g]
             load = np.bincount(ids, minlength=prod.K_max)
-            emit("delayed", dict(**row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
-                                 counts=load.tolist(), opened=np.flatnonzero(~before[g] & (load > 0)).tolist(),
-                                 active=int(sum(policy._semantic_alive[0][g])), changed=int((ids != assign[0, g]).sum()),
-                                 assignment_sha256=sha256(ids.tobytes()).hexdigest()))
+            emit("held" if held else "delayed", dict(
+                **row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
+                counts=load.tolist(), opened=np.flatnonzero(~before[g] & (load > 0)).tolist(),
+                active=int(sum(policy._semantic_alive[0][g])), changed=int((ids != assign[0, g]).sum()),
+                assignment_sha256=sha256(ids.tobytes()).hexdigest()))
         elif balance and cut:
             emit("lb", dict(**row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
                             load=plan["loads"][g], changed=int((policy_assign[0, g] != assign[0, g]).sum()), **hashes))

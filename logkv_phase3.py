@@ -64,18 +64,22 @@ def collect(args):
     bg.merge_workers(root, phase3=True)
 
 
-def validate(root):
-    events, ladder = bg.load(root, phase3=True)
+def validate(root, *, phase33=False):
+    events, ladder = bg.load(root, phase3=not phase33, phase33=phase33)
     hashes = p1.read(root / "reference.json")
     for layer in range(36):
         for i, e in enumerate(events[layer]):
             require(e["assignment_sha256"] == hashes[layer][i],
                     f"B differs from reference L{layer} seq={i//15} flush={i%15}")
     prod = {(r["seq"], r["layer"], r["g"], r["flush"]): r for r in ladder}
-    delayed, sizes = {}, {}
-    for r in p1.records(root, "delayed"):
+    return events, prod, policy_rows(root, prod, "delayed")
+
+
+def policy_rows(root, prod, name):
+    policy, sizes = {}, {}
+    for r in p1.records(root, name):
         s, layer, g, f = key = tuple(r[n] for n in ("seq", "layer", "g", "flush"))
-        require(key in prod and key not in delayed, f"unexpected G row {key}")
+        require(key in prod and key not in policy, f"unexpected {name} row {key}")
         b = prod[key]
         bg.storage(r)
         require(0 < sizes.setdefault(layer, b["cache_bytes"]) == b["cache_bytes"]
@@ -83,18 +87,19 @@ def validate(root):
                 and all(math.isclose(r[n+"_energy"], b[n+"_energy"], rel_tol=1e-10) for n in SOURCES),
                 f"budget, mass or input energy mismatch {key}")
         require(0 <= r["changed"] <= FLUSH and all(r["prefix_"+q+"_by_cluster"][23] == 0 for q in "kv"),
-                f"invalid assignments or historical mass in delayed slot {key}")
-        delayed[key] = r
-    require(len(delayed) == len(prod), "incomplete G trajectory")
-    for (s, layer, g, f), r in delayed.items():
+                f"invalid assignments or historical mass in {name} slot {key}")
+        policy[key] = r
+    require(len(policy) == len(prod), f"incomplete {name} trajectory")
+    for (s, layer, g, f), r in policy.items():
         if s % 2 and f < 8:
-            other = delayed[s-1, layer, g, f]
-            require(all(r[n] == other[n] for n in r if n != "seq"), f"G prefix mismatch {(s, layer, g, f)}")
-    return events, prod, delayed
+            other = policy[s-1, layer, g, f]
+            require(all(r[n] == other[n] for n in r if n != "seq"), f"{name} prefix mismatch {(s, layer, g, f)}")
+    return policy
 
 
-def trajectory(events, prod, delayed, s, layer):
-    mass = {arm: [[0]*24 for _ in range(8)] for arm in ("B", "G")}
+def trajectory(events, prod, delayed, s, layer, *, held=False):
+    policy = "H" if held else "G"
+    mass = {arm: [[0]*24 for _ in range(8)] for arm in ("B", policy)}
     cumulative = Counter()
     for f in range(15):
         totals = Counter()
@@ -103,15 +108,15 @@ def trajectory(events, prod, delayed, s, layer):
             key = s, layer, g, f
             alt = delayed[key]
             totals.update(lanes=1, changed=alt["changed"], tokens=FLUSH)
-            for arm, r, counts in (("B", prod[key], loads[g]["counts"]), ("G", alt, alt["counts"])):
+            for arm, r, counts in (("B", prod[key], loads[g]["counts"]), (policy, alt, alt["counts"])):
                 hist = mass[arm][g]
                 require(len(counts) == 24 and sum(counts) == FLUSH and min(counts) >= 0, f"bad load {arm} {key}")
                 opened = [c for c, n in enumerate(counts) if n and not hist[c]]
                 hist[:] = [m+n for m, n in zip(hist, counts)]
                 active = sum(m > 0 for m in hist)
-                if arm == "G":
+                if arm == policy:
                     require(opened == r["opened"] and active == r["active"] and all(hist[:23])
-                            and (f >= 8 or hist[23] == 0), f"invalid 23+1 schedule {key}")
+                            and (hist[23] == 0 or (not held and f >= 8)), f"invalid 23-cluster schedule {arm} {key}")
                 else:
                     require(active == 24, f"B not saturated {key}")
                 l0, l1, spill = map(sum, zip(*map(occupancy, hist)))
@@ -131,7 +136,7 @@ def trajectory(events, prod, delayed, s, layer):
                 for name, values in r["merges"].items():
                     cumulative[p+name] += sum(values)
         totals.update(cumulative)
-        for p in ("B_", "G_"):
+        for p in ("B_", policy+"_"):
             for q in "kv":
                 for unit in ("sse", "energy"):
                     totals[p+"total_"+q+"_"+unit] = sum(totals[p+part+"_"+q+"_"+unit] for part in ("prefix", "suffix"))
@@ -140,7 +145,7 @@ def trajectory(events, prod, delayed, s, layer):
                     totals[p+name] = totals[p+name+"_sse"] / totals[p+name+"_energy"]
         for name in METRICS:
             if "B_"+name in totals:
-                totals["delta_"+name] = totals["G_"+name] - totals["B_"+name]
+                totals["delta_"+name] = totals[policy+"_"+name] - totals["B_"+name]
         yield dict(pair=1+s//4, order=ORDERS[s%4], flush=f, d=f-8, layer=layer, **totals)
 
 
