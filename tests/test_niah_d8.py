@@ -1,4 +1,4 @@
-"""CPU regression coverage for D8 archive selection, F admission and continuous protection."""
+"""CPU regression coverage for D8/D9 prompt pairing and live Alpha F diagnostics."""
 import functools
 import json
 import sys
@@ -100,12 +100,16 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
             if x.size(1) > 1:
                 calls.append((x.size(1), trace._ACTIVE[0].admission_score))
                 start = x.size(1) - 12
+                control = x.size(1) == len(source(16)["prompt"])
                 for i in range(2):
-                    k = torch.ones(1, 1, 12 * (i + 1), 1)
+                    # For one D9 control, the six-token candidate can pay for
+                    # half the old span but not the full twelve-token victim.
+                    length = 6 if i and control else 12
+                    k = torch.full((1, 1, 12*i + length, 1), 2. if control else 1.)
                     if i:
-                        k[:, :, 12:] = -1.
-                    positions = [list(range(start + 12*i, start + 12*(i+1)))]
-                    cache._alpha_route_flush(k, k, None, positions, [[False] * 11 + [True]], record=False)
+                        k[:, :, 12:] = 3. if control else -1.
+                    positions = [list(range(start + 12*i, start + 12*i + length))]
+                    cache._alpha_route_flush(k, k, None, positions, [[False] * (length - 1) + [True]], record=False)
             logits = torch.zeros(1, 1, 128)
             logits[0, 0, 55] = 10 if cache._alpha_positions[0][0] == calls[-1][0] - 12 else 0
             return logits
@@ -147,3 +151,53 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
         assert [f["targets"][0]["reason"] for f in row["layers"][0]["flushes"]] == ["kept", "later_eviction"]
     report = capsys.readouterr().out
     assert "rescued=2/2" in report and "later evicted=2/2" in report
+
+    # Reuse D8 negatives without running the baseline or Oracle again. Only
+    # one real F success exists, even though every D7 record claims success.
+    d9 = tmp_path / "D9.jsonl"
+    calls.clear()
+    monkeypatch.setattr(sys, "argv", ["trace", "--config", F_CONFIG, "--device", "cpu",
+                                      "--d9-from", str(out), "--d7-prompts", str(archive),
+                                      "--samples", "2", "--out", str(d9)])
+    trace.main()
+    pairs = trace.read_jsonl(d9)
+    assert [r["index"] for r in pairs] == [0, 8, 16]
+    assert [r["answer_change"] for r in pairs] == ["unchanged", "unchanged", "regressed"]
+    assert len(calls) == 62 + 3 and not any(arm == "oracle" for _, arm in calls)
+    assert [arm for _, arm in calls[-3:]] == ["p3"] * 3
+    for i in (0, 1):
+        assert pairs[i]["novelty_tok"]["answer_nll"] == rows[i]["novelty_tok"]["answer_nll"]
+        assert pairs[i]["novelty_tok"]["layers"] == rows[i]["layers"]
+    last = pairs[-1]
+    assert last["answer_nll_delta"] > 0
+    assert last["novelty_tok"]["admission"]["later_eviction_rate"] == 0
+    assert last["p3"]["admission"]["first_admission_rate"] == last["p3"]["admission"]["later_eviction_rate"] == 1
+    victim = last["p3"]["layers"][0]["flushes"][1]["targets"][0]["p3"]["evicted_by"]
+    assert victim["score_margin"] < 0 < victim["effective_margin"]
+    report = capsys.readouterr().out
+    assert "rescued=0/2" in report and "regressed=1/1" in report and "net=-1" in report
+    assert "[F wrong] n=2" in report and "[F correct] n=1" in report
+
+    write_archive(out, [rows[0], dict(rows[1], B_prime=350)])
+    with pytest.raises(ValueError, match="matched Alpha F"):
+        trace.main()
+
+
+def test_p3_same_swap_with_or_without_evidence_logging():
+    tracer = trace.Tracer("none", admission_ab=True)
+    tracer.f_study, tracer.admission_score = "D9", "p3"
+    tracer.current = object()
+    tracer.layer_of = {id(tracer.current): 0}
+    tracer.answer_positions = tracer.evidence_positions = {12}
+    k = torch.tensor([2.] * 12 + [3.] * 6).view(1, 1, 18, 1)
+    args = (k, k, [[(12, True)]], [list(range(12))], [list(range(12, 18))], [[False]*5 + [True]], 12, 12, 12)
+    kw = dict(centroids=torch.ones(1, 1, 1, 1), centroid_valid=torch.ones(1, 1, 1, dtype=torch.bool),
+              beta_novelty=True)
+    assert trace.al.select_spans(*args, alpha_score="novelty_tok", **kw).positions == [list(range(12))]
+    tracer.d4 = [[]]
+    active = tracer.select(*args, **kw)
+    assert active.positions == [list(range(12, 18))] and active.archive == [list(range(12))]
+    decision = tracer.d4[0][0]["targets"][0]["p3"]
+    assert decision["accepted"] and decision["score_margin"] < 0 < decision["effective_margin"]
+    tracer.d4 = None
+    assert tracer.select(*args, observe=False, **kw).positions == active.positions
