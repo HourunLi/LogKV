@@ -1,0 +1,149 @@
+"""CPU regression coverage for D8 archive selection, F admission and continuous protection."""
+import functools
+import json
+import sys
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from unused import niah_needle_trace as trace
+
+
+F_CONFIG = "exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml"
+
+
+def source(i):
+    text = "x" * i + "One of the special magic numbers for Alice is: 7."
+    _, key, value, _, depth = trace.locate(text, [(j, j + 1) for j in range(len(text))])
+    return dict(index=i, task="niah_single_2", length=131072, prompt=text, tokens=len(text),
+                target=["7"], prompt_hash=sha256(text.encode()).hexdigest(), evidence_positions=key + value,
+                answer_suffix_ids=[32, 55], answer_start=1, checkpoint="original", max_new=32,
+                alpha_exact_tokens=1024, cluster_k_max=24, recent_size=2048, second_arm="novelty_tok",
+                novelty_tok=dict(depth=round(depth, 4), correct=True))
+
+
+def write_archive(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def test_d8_interleaves_verified_depth_strata(tmp_path):
+    path = tmp_path / "D7.jsonl"
+    rows = [source(i) for i in reversed(range(64))]
+    write_archive(path, [dict(rows[0], length=65536), *rows])
+    order = [s["index"] for s in trace.d8_prompts(path)]
+    assert order[:8] == list(range(0, 64, 8))
+    assert sorted(order) == list(range(64))
+    for start in range(0, 64, 8):
+        assert {i // 8 for i in order[start:start+8]} == set(range(8))
+    for changed in (rows[:-1], rows[:-1] + [rows[0]], rows[:-1] + [dict(rows[-1], prompt="tampered")],
+                    rows[:-1] + [dict(rows[-1], checkpoint="other")]):
+        write_archive(path, changed)
+        with pytest.raises(ValueError):
+            trace.d8_prompts(path)
+
+
+def test_d8_resolves_actual_f_width_and_yarn(monkeypatch):
+    import eval as ev
+
+    @functools.wraps(ev.LogKVLM.__init__)
+    def capture(self, checkpoint, **kw):
+        assert checkpoint == "original"
+        assert kw["log_kv_B_prime"] == 356 and kw["log_kv_alpha_score"] == "novelty_tok"
+        assert kw["config_overrides"]["block_size"] == 132096
+        assert kw["config_overrides"]["rope_adjustments"]["factor"] == 4
+
+    monkeypatch.setattr(ev.LogKVLM, "__init__", capture)
+    monkeypatch.setattr(trace, "_probe_model_paths", lambda *a: ("original", "tokenizer"))
+    args = SimpleNamespace(config=F_CONFIG, d8_from="d7", length=131072, device="cpu", checkpoint="original")
+    trace.build_lm(args)
+    args.config = F_CONFIG.replace("novelty_tok", "cache")
+    with pytest.raises(ValueError, match="Alpha F"):
+        trace.build_lm(args)
+
+
+def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, capsys):
+    # A tiny real novelty selector. Admit the evidence first, then evict it with
+    # an outlier in the next flush. The answer is correct iff evidence survives.
+    class Cache:
+        alpha_exact_tokens = 12
+        _recent_pos_host = [[]]
+        recent_count = 0
+
+        def reset(self):
+            self._alpha_positions, self._alpha_spans = [[]], [[]]
+
+        def _alpha_route_flush(self, k, v, positions, positions_host, ends, *, record):
+            width = len(self._alpha_positions[0])
+            picked = trace.al.select_spans(
+                k, v, self._alpha_spans, self._alpha_positions, positions_host, ends, width, 12, 12,
+                alpha_score="novelty_tok", beta_novelty=True, centroids=torch.ones(1, 1, 1, 1),
+                centroid_valid=torch.ones(1, 1, 1, dtype=torch.bool))
+            self._alpha_positions, self._alpha_spans = picked.positions, picked.spans
+
+    cache = Cache()
+    monkeypatch.setattr(trace, "LogStructuredKVCache", Cache)
+    monkeypatch.setattr(trace.al, "select_spans", trace.al.select_spans)
+    monkeypatch.setattr(trace, "_ACTIVE", [None])
+    calls = []
+
+    class Decoder(torch.nn.Module):
+        max_seq_length = 132096
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.transformer = SimpleNamespace(h=[SimpleNamespace(attn=SimpleNamespace(kv_cache=cache))])
+
+        def forward(self, x, *args, **kwargs):
+            if x.size(1) > 1:
+                calls.append((x.size(1), trace._ACTIVE[0].admission_score))
+                start = x.size(1) - 12
+                for i in range(2):
+                    k = torch.ones(1, 1, 12 * (i + 1), 1)
+                    if i:
+                        k[:, :, 12:] = -1.
+                    positions = [list(range(start + 12*i, start + 12*(i+1)))]
+                    cache._alpha_route_flush(k, k, None, positions, [[False] * 11 + [True]], record=False)
+            logits = torch.zeros(1, 1, 128)
+            logits[0, 0, 55] = 10 if cache._alpha_positions[0][0] == calls[-1][0] - 12 else 0
+            return logits
+
+    def generate(model, ids, **kwargs):
+        model(ids[None])
+        logits = model(torch.tensor([[32]]))
+        return torch.cat([ids, torch.tensor([32, 55 if logits.max() else 48])])
+
+    def tokenizer(text, **kw):
+        return dict(input_ids=list(text.encode()), offset_mapping=[(i, i + 1) for i in range(len(text))])
+
+    def build(args):
+        assert args.checkpoint == "original" and args.length == 131072
+        tok = SimpleNamespace(vocab_size=128, alpha_span_boundary_ids=[], alpha_line_end_ids=[], eos_id=0,
+                              encode=lambda s: torch.tensor(list(s.encode())), decode=lambda ids: bytes(ids.tolist()).decode())
+        lm = SimpleNamespace(model=Decoder(), tokenizer=tok, tokenizer_dir="", config=SimpleNamespace(padded_vocab_size=128),
+                             _set_eval_cache=cache.reset, _reset_eval_cache=cache.reset, log_kv_alpha_exact_tokens=2048,
+                             log_kv_cluster_k_max=24, log_kv_recent_size=2048, log_kv_alpha_span_max_tokens=32,
+                             log_kv_B_prime=356, checkpoint_dir=args.checkpoint)
+        return SimpleNamespace(litgpt_generate=generate, _broadcast_obj=lambda x: x), lm
+
+    archive, out = tmp_path / "D7.jsonl", tmp_path / "D8.jsonl"
+    write_archive(archive, [source(i) for i in range(64)])
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setattr(trace, "build_lm", build)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=SimpleNamespace(
+        from_pretrained=lambda _: tokenizer)))
+    monkeypatch.setattr(sys, "argv", ["trace", "--config", F_CONFIG, "--device", "cpu", "--d8-from", str(archive),
+                                      "--samples", "2", "--out", str(out)])
+    trace.main()
+    rows = trace.read_jsonl(out)
+    assert [r["index"] for r in rows] == [0, 8]
+    assert len(calls) == 6  # two screens, two F gold passes, two Oracle generations
+    assert len(trace.read_jsonl(out.with_suffix(".screen.jsonl"))) == 2
+    for row in rows:
+        assert not row["novelty_tok"]["correct"] and row["oracle"]["correct"]
+        assert row["oracle"]["evidence_per_layer"][0]["full"] and row["answer_nll_delta"] < 0
+        assert [f["targets"][0]["reason"] for f in row["layers"][0]["flushes"]] == ["kept", "later_eviction"]
+    report = capsys.readouterr().out
+    assert "rescued=2/2" in report and "later evicted=2/2" in report
