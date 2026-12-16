@@ -5406,7 +5406,8 @@ class LogStructuredKVCache(nn.Module):
                 tensor.record_stream(main)
         self._semantic_attach_commit(assign, order, counts, k_raw, v, positions, positions_host, record=record)
 
-    def _semantic_attach_decide(self, k_raw, positions, positions_host, token_counts, group_start=0, *, lb_plan=None):
+    def _semantic_attach_decide(self, k_raw, positions, positions_host, token_counts, group_start=0, *,
+                                lb_plan=None, reserve_last=False):
         """Final cluster per token in position order (host int8), the order and the counts."""
         if self._p1_stats:
             from time import perf_counter
@@ -5424,6 +5425,11 @@ class LogStructuredKVCache(nn.Module):
         # Free clusters per lane in index order, padded with K_max.
         alive = lanes(np.asarray(self._semantic_alive, dtype=bool))
         n_free = (~alive).sum(-1).astype(np.int64)
+        if reserve_last:
+            if not getattr(self, "_is_prod_shadow", False) or alive[..., -1].any() or self.K_max < 2:
+                raise ValueError("reservation requires an independent replica with an unused final slot")
+            # Free IDs are sorted ascending. Hide only the final ID from FPS, keeping K and storage fixed.
+            n_free -= 1
         n_seed = int(n_free.max(initial=0))
         width = max(n_seed, 1)
         slots = np.where(np.arange(width) < n_free[..., None],

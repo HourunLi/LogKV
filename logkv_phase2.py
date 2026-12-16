@@ -15,20 +15,24 @@ ARMS = ("B", "E")
 SOURCES = ("prefix_k", "prefix_v", "suffix_k", "suffix_v")
 
 
+def source_tokens(doc, tokenizer):
+    path, sep, index = doc["source"].rpartition("#text=")
+    if sep:
+        from eval_tasks.long_ppl.long_ppl_utils import _texts
+
+        text = next(islice(_texts(Path(path)), int(index) - 1, int(index)), None)
+        require(text is not None, f"missing {doc['source']}")
+    else:
+        text = Path(doc["source"]).read_text(encoding="utf-8")
+    return tokenizer.encode(text, bos=False, eos=False, max_length=LENGTH).tolist()
+
+
 def pair_inputs(reference, tokenizer):
     """Resolve only the two originally selected documents, never repeat selection."""
     halves = {}
     for name in ("1A", "1B"):
         doc = reference["sources"][name]
-        path, sep, index = doc["source"].rpartition("#text=")
-        if sep:
-            from eval_tasks.long_ppl.long_ppl_utils import _texts
-
-            text = next(islice(_texts(Path(path)), int(index) - 1, int(index)), None)
-            require(text is not None, f"missing {doc['source']}")
-        else:
-            text = Path(doc["source"]).read_text(encoding="utf-8")
-        ids = tokenizer.encode(text, bos=False, eos=False, max_length=LENGTH).tolist()
+        ids = source_tokens(doc, tokenizer)
         halves[name] = ids[:CUT], ids[CUT:]
         require(len(ids) == LENGTH and list(map(bg.digest, halves[name])) == doc["hashes"],
                 f"source span hash mismatch {name}")

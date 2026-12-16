@@ -26,7 +26,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 | [Beta 算法与运行入口](docs/beta-logkv.md) | 新颖度评分、低失真切分、回放约束、训练与评测 |
 | [Gamma 梯子修正与 cue](docs/gamma-logkv.md) | 延迟归档只重排第 0 层、顶层最轻对合并、同字节余量层、精确池的开头提示词与字面量选择、针的去向诊断 |
 | [niahLogKV 学习保留打分](docs/niah-logkv.md) | 不看开头与问题的精确池打分头、合成检索数据、`train_retention.py`、惊异度准入与诊断、评测与 CPT 配置 |
-| [分簇](#分簇) | [P1 单卡实测](#离线标定与配对实验)、[实验 E 与双阈值实验 F](#实验-e-与双阈值实验-f)、[运行说明](docs/logkv-p1.md)、[32K B 交叉实验](#b-only-32k-交叉实验)、[结果判读](#如何判断是否需要留位或回收)、[Phase 2 B/E](#phase-2-32k-be-配对实验)、[Phase 2.6](#phase-26-七批影子阶梯)、[后续研究计划](#后续验证与回收约束) |
+| [分簇](#分簇) | [P1 单卡实测](#离线标定与配对实验)、[实验 E 与双阈值实验 F](#实验-e-与双阈值实验-f)、[运行说明](docs/logkv-p1.md)、[32K B 交叉实验](#b-only-32k-交叉实验)、[结果判读](#如何判断是否需要留位或回收)、[Phase 2 B/E](#phase-2-32k-be-配对实验)、[Phase 2.6](#phase-26-七批影子阶梯)、[Phase 3](#phase-3-延迟开簇-231)、[后续研究计划](#后续验证与回收约束) |
 | [统一路由实现](docs/semantic-unified-routing.md) | 可选 unified 路由的 Ward/半径公式、增量更新和数值约束 |
 | [位置与注意力](docs/position.md) | pre-RoPE 内容、mid/multi 锚点、质量偏置 |
 | [全程 SWA 对照](docs/swa-niah-comparison.md) | 同权重、同持久缓存字节预算的比较口径 |
@@ -42,7 +42,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 
 **精确池研究（2026-12-15）**　[8B 本地八卡诊断](#8b-精确池入池诊断)已完成。D7 中 `novelty_tok` 相对原生 `cache` 救回 42 题、回退 3 题，答对数从 140/256 增至 179/256。纯评分方案已接入 [D/E/F/G/H 正式长评](#alpha-defgh-正式长评)，默认仍用 `cache`。上述数字仅来自 P1024、span64 的配对诊断。128K 收益较小，[D8](#正式评测与-d8-计划) 将先检查精确保留证据还能救回多少题。
 
-**分簇研究（2026-12-15）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。[Phase 2 B/E](#phase-2-32k-be-配对实验)和 Phase 2.5 离线复核已完成。下一步运行 [Phase 2.6 七批影子阶梯](#phase-26-七批影子阶梯)，直接核算负载分散的重建收益和代价。本实验的生产路由保持 B。
+**分簇研究（2026-12-15）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。[Phase 2 B/E](#phase-2-32k-be-配对实验)和 Phase 2.5 离线复核已完成。[Phase 2.6 七批影子阶梯](#phase-26-七批影子阶梯)和 Phase 2.7 成员复核已完成。下一步运行 [Phase 3 延迟开簇 23+1](#phase-3-延迟开簇-231)，生产路由保持 B。
 
 下表记录 8B Ulysses 作业最近一次确认的状态。“已启动”表示有提交或运行记录，已结束作业的任务和长度覆盖以输出文件为准。
 
@@ -931,6 +931,32 @@ python logkv_phase26.py report out/gate_lb32k_pair1_4gpu
 - `lb.jsonl` 保留每层每组的 LB 决策和阶梯统计。`orphan` 和 `moved` 基于 LB 当批自己的初始分配，`changed` 比较 LB 最终分配与 B，简报三项均除以当批全部分配数。`extra_per_token` 和 `extra_per_move` 以 `s_h` 为单位，只衡量移动引入的语义平方距离增量。
 - `phase26_cohorts.csv` 按 d=0 净流量将簇固定分为流出、已有流入后增收、从零激活、净流量不变四组。记录累计流入、底层私有压缩涉及的历史和新增输入行数、共享层插入数、实际 SSE 和对同层 NMSE 差值的贡献。按簇归属分解时，新成员可跨组迁移。该分解用于定位代价来源，不能单独解释因果。
 
+#### Phase 3 延迟开簇 23+1
+
+**问题。** 只把最后一个簇推迟到已知的 16K 边界，后缀收益能否抵消前缀代价？Phase 2.6 的通用负载分散在 Pair 1 换文 d=6 时，平均总 K 变差、总 V 改善。用 [Phase 2.7](phase27.py) 复核同一对文档，B 的第 21–24 个簇在后七批前缀中的累计流入中位数为 498.5，前 20 个为 412。末位种子有持续流量，仍需实测推迟开簇的净影响。
+
+**对照。** 生产 B 首批开满 24 簇。独立影子 G 在 f=0 用相同的 legacy FPS 开 23 簇，f=1–7 保留最后一个槽位。f=8（d=0）起恢复原规则，有孤立 token 时才开第 24 簇，未开则后续批次仍可开。AA、BB 续写也按同一时刻解锁。K24、每簇私有宽度 356、共享层和 P1024 per-token 精确池预算不变，预留期间空簇的私有容量闲置。全程不回收、合并语义簇或重分配历史 token。
+
+在 ModelArts 仓库根目录启动一次，输出目录须为新目录。保留**原始 B 实验**的 `boundaries.json`、`winner.json`、`prompts.jsonl`、`dispatch.jsonl` 和原路径的文档、tokenizer、checkpoint。GPU 0–3 跑 Pair 1，4–7 跑 Pair 2，每对依次 AA、AB、BB、BA。每卡一次 32K prefill，不加 torchrun。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+bash diag.sh logkv_phase3.py run --gpus 8 \
+  --reference out/gate_b32k_8gpu \
+  --out out/gate_23plus1_32k_8gpu
+
+cat out/gate_23plus1_32k_8gpu/phase3_report.txt
+# 可选，使用合并日志和 Python 标准库重新汇总
+python logkv_phase3.py report out/gate_23plus1_32k_8gpu
+```
+
+[入口](logkv_phase3.py)核对原始片段、八条输入和 B 在 36 层的 15 批分配哈希。L0、8、16、24、32 逐批复核 PROD 阶梯，G 从首批开始按自己的中心、阶梯和精确池连续更新。两臂使用同一批 B 前向的 K/V，检查各自的配对前缀、成员质量、输入能量、缓存字节和分级占用。模型只读取 B。该诊断使用已知边界，不能证明在线检测能力、端到端生成质量或吞吐收益。
+
+- `phase3_report.txt` 给出 G−B 累计 NMSE ×10⁶，负值有利于 G。层内汇总八组，前后缀的 SSE 和能量分别相加再相除，五层等权，K/V 分列。d=−1 看留位成本，d=0 看首次响应，d=6 看七批后的总量。第 24 簇的 active、fed、load% 分别为已开簇的组数、当批接收成员的组数和当批全部分配中的占比。末尾对照共享层占用和边界后涉及前缀的累计合并。
+- 每对分别计算 switch=(AB+BA)/2、control=(AA+BB)/2、interaction=switch−control。优先看 d=6 换文总 K、V 能否同时改善，再核对两个方向、第二对文档和续写代价。仅交互项为负或仅后缀改善均不足以判定净收益。
+- `phase3_paired.csv` 记录每批分层和 ALL5 的未缩放 NMSE、SSE、能量、槽位使用、合并与缓存占用。快照不能跨批相加。精确副本不计入阶梯 SSE，缓存字节按单臂统计，不含诊断副本及工作区。`delayed.jsonl` 保留 G 各组实际开簇编号（从 0 开始）、成员数和分配哈希。
+
 #### 通用 Stage 1 分析
 
 [`analyze_boundary_gate.py`](analyze_boundary_gate.py) 读取 [Stage 1 记录](litgpt/log_kv_routing_diag.py)和一份文档边界元数据，
@@ -963,7 +989,7 @@ python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <bound
 
 ### 后续验证与回收约束
 
-**先看 Phase 2.6 的净效应。** 若 AB、BA 的总误差均改善且续写代价可接受，再考虑独立验证真实分配。若只有局部压缩压力下降，先核对其重建收益是否集中在少数簇，再决定是否设计更有针对性的规则。通用分散策略的代价不能直接套用到其他策略。以下容量方向暂缓，尚未实现。
+**先看 Phase 3 的净效应。** 若两对换文的总 K、V 均改善且续写代价可接受，再研究无需已知边界的触发信号。若新簇有持续流量但留位代价抵消了收益，优先检查闲置私有容量和共享层压力。以下容量方向暂缓，尚未实现。
 
 | Phase 2 观察 | 后续研究 |
 | --- | --- |

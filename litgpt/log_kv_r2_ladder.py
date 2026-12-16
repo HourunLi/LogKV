@@ -881,49 +881,56 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
             or prod.copy_pool_policy != "per_token" or prod._copy_recenter is not None):
         raise ValueError("PROD audit requires dense single-sequence post_rope_mean, shared direct INT8 + per_token pool")
     boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None
+    delayed = os.getenv("LOGKV_P1_PHASE3") == "1"
+    balance = os.getenv("LOGKV_P1_PHASE26") == "1"
     # A new sequence starts at an explicit reset, even if its first position differs.
     if getattr(prod, "_p1_audit", None) is None:
-        lb = None
-        if os.getenv("LOGKV_P1_PHASE26") == "1":
-            if not prod._phase2 or not boundary or prod._historical:
-                raise ValueError("Phase 2.6 requires B with Phase 2 diagnostics and a boundary")
-            lb = _new_replica(prod)
+        policy = None
+        if balance or delayed:
+            if (balance and delayed) or not prod._phase2 or not boundary or prod._historical or prod.semantic_seed_stop:
+                raise ValueError("select one shadow policy with B, Phase 2 diagnostics and a boundary")
+            policy = _new_replica(prod)
         prod._p1_seq = getattr(prod, "_p1_seq", -1) + 1
         # Keep replicas out of the model's registered modules and byte totals.
         prod._p1_audit = (_new_replica(prod), [{} for _ in range(prod.n_groups)],
-                          [[] for _ in range(prod.n_groups)], {}, lb,
-                          [{} for _ in range(prod.n_groups)] if lb is not None else None)
-    shadow, owners, raw, index, lb, lb_owners = prod._p1_audit
+                          [[] for _ in range(prod.n_groups)], {}, policy,
+                          [{} for _ in range(prod.n_groups)] if policy is not None else None)
+    shadow, owners, raw, index, policy, policy_owners = prod._p1_audit
     cut = (boundary if min(host[0]) >= boundary else 0) if prod._phase2 else None
     args = order, counts, k, v, pos, host
     merges = _commit_replica(shadow, assign, *args, cut)
     if prod._phase2:
         cache_bytes = _cache_bytes(prod)
-    if lb is not None:
+    if policy is not None:
         if min(host[0]) < boundary <= max(host[0]):
-            raise ValueError("Phase 2.6 requires an aligned boundary")
-        lb_assign = assign
-        if cut:
+            raise ValueError("shadow policy requires an aligned boundary")
+        policy_assign = assign
+        if delayed:
+            before = np.asarray(policy._semantic_alive, dtype=bool)[0].copy()
+            policy_assign, perm, sizes = policy._semantic_attach_decide(k, pos, host, counts, reserve_last=not cut)
+            if not np.array_equal(perm, order) or not np.array_equal(sizes, counts):
+                raise ValueError("delayed token order mismatch")
+        elif cut:
             # Independent decisions on B's raw inputs. Never write the proposal to B.
             plan = {}
-            provisional, perm, sizes = lb._semantic_attach_decide(k, pos, host, counts, lb_plan=plan)
+            provisional, perm, sizes = policy._semantic_attach_decide(k, pos, host, counts, lb_plan=plan)
             if not np.array_equal(perm, order) or not np.array_equal(sizes, counts):
                 raise ValueError("LB token order mismatch")
             if len(index) == boundary and not np.array_equal(provisional, assign):
                 raise ValueError("LB initial decisions differ from B")
-            lb_assign = plan["assign"]
+            policy_assign = plan["assign"]
             hashes = dict(provisional_sha256=sha256(provisional.tobytes()).hexdigest(),
-                          assignment_sha256=sha256(lb_assign.tobytes()).hexdigest())
-        lb_merges = _commit_replica(lb, lb_assign, *args, cut)
-        lb_bytes = _cache_bytes(lb)
-        if lb_bytes != cache_bytes:
-            raise ValueError("LB cache budget mismatch")
-        if not cut:
-            _check_replica(prod, lb)
+                          assignment_sha256=sha256(policy_assign.tobytes()).hexdigest())
+        policy_merges = _commit_replica(policy, policy_assign, *args, cut)
+        policy_bytes = _cache_bytes(policy)
+        if policy_bytes != cache_bytes:
+            raise ValueError("shadow policy cache budget mismatch")
+        if balance and not cut:
+            _check_replica(prod, policy)
             for field in ("centroid", "n_eff", "p_hi_c", "s_h"):
-                if not torch.equal(getattr(prod, field), getattr(lb, field)):
+                if not torch.equal(getattr(prod, field), getattr(policy, field)):
                     raise ValueError(f"LB prefix mismatch: {field}")
-        lb_cpu = _cpu_state(lb)
+        policy_cpu = _cpu_state(policy)
 
     _check_replica(prod, shadow)
     for p in host[0]:
@@ -935,14 +942,14 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         for j, offset in enumerate(order[0]):
             p = int(host[0][offset])
             owners[g][p] = int(assign[0, g, j])
-            if lb is not None:
-                lb_owners[g][p] = int(lb_assign[0, g, j])
+            if policy is not None:
+                policy_owners[g][p] = int(policy_assign[0, g, j])
         kt = prod._ladder_token_keys(k[0, g].detach().float(), pos[0].long())
         raw[g].append((kt.float().cpu().numpy().copy(), v[0, g].detach().float().cpu().numpy().copy()))
         a, b = [capture_ladder_state(cache, index.keys(), owners[g], g=g) for cache in (cpu, replica)]
-        if lb is not None:
-            alt = capture_ladder_state(lb_cpu, index.keys(), lb_owners[g], g=g)
-        for other in ([b, alt] if lb is not None and not cut else [b]):
+        if policy is not None:
+            alt = capture_ladder_state(policy_cpu, index.keys(), policy_owners[g], g=g)
+        for other in ([b, alt] if balance and not cut else [b]):
             check = compare_ladder_states(a, other, vec_atol=0., vec_rtol=0., mass_atol=0., mass_rtol=0.)
             if not check["match"]:
                 raise ValueError(f"PROD layer {prod._p1_layer} group {g}: {check['diffs']}")
@@ -952,15 +959,22 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
                           mass=sum(state.masses), private=state.private_ladder_occupancy,
                           shared=state.shared_tier_occupancy, copies=state.copy_pool_occupancy,
                           **_distortion(state, index, raw[g], boundary, prod.K_max if prod._phase2 else None))
-            if lb is not None:
+            if policy is not None:
                 result.update(levels=tensors.level_count[0, g, :, :-1].sum(0).tolist(), width=prod.B)
             return result
 
         emit("shadow", dict(match=True, **row(a, cpu),
                             **(dict(merges=merges[g], cache_bytes=cache_bytes) if prod._phase2 else {})))
-        if lb is not None and cut:
-            emit("lb", dict(**row(alt, lb_cpu), merges=lb_merges[g], cache_bytes=lb_bytes,
-                            load=plan["loads"][g], changed=int((lb_assign[0, g] != assign[0, g]).sum()), **hashes))
+        if delayed:
+            ids = policy_assign[0, g]
+            load = np.bincount(ids, minlength=prod.K_max)
+            emit("delayed", dict(**row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
+                                 counts=load.tolist(), opened=np.flatnonzero(~before[g] & (load > 0)).tolist(),
+                                 active=int(sum(policy._semantic_alive[0][g])), changed=int((ids != assign[0, g]).sum()),
+                                 assignment_sha256=sha256(ids.tobytes()).hexdigest()))
+        elif balance and cut:
+            emit("lb", dict(**row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
+                            load=plan["loads"][g], changed=int((policy_assign[0, g] != assign[0, g]).sum()), **hashes))
 
 
 def to_json(reports: list[LadderDistortionReport], path: str) -> None:
