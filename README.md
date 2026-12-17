@@ -26,7 +26,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 | [Beta 算法与运行入口](docs/beta-logkv.md) | 新颖度评分、低失真切分、回放约束、训练与评测 |
 | [Gamma 梯子修正与 cue](docs/gamma-logkv.md) | 延迟归档只重排第 0 层、顶层最轻对合并、同字节余量层、精确池的开头提示词与字面量选择、针的去向诊断 |
 | [niahLogKV 学习保留打分](docs/niah-logkv.md) | 不看开头与问题的精确池打分头、合成检索数据、`train_retention.py`、惊异度准入与诊断、评测与 CPT 配置 |
-| [分簇](#分簇) | [P1 单卡实测](#离线标定与配对实验)、[实验 E 与双阈值实验 F](#实验-e-与双阈值实验-f)、[运行说明](docs/logkv-p1.md)、[32K B 交叉实验](#b-only-32k-交叉实验)、[结果判读](#如何判断是否需要留位或回收)、[Phase 2 B/E](#phase-2-32k-be-配对实验)、[Phase 2.6](#phase-26-七批影子阶梯)、[Phase 3](#phase-3-延迟开簇-231)、[Phase 3.1](#phase-31-留位成本与适应收益)、[Phase 3.2](#phase-32-跨文档留位验证)、[Phase 3.3](#phase-33-固定-23-簇对照)、[Phase 3.4a](#phase-34a-j-组离线容量复核)、[后续研究计划](#后续验证与回收约束) |
+| [分簇](#分簇) | [P1 单卡实测](#离线标定与配对实验)、[实验 E 与双阈值实验 F](#实验-e-与双阈值实验-f)、[运行说明](docs/logkv-p1.md)、[32K B 交叉实验](#b-only-32k-交叉实验)、[结果判读](#如何判断是否需要留位或回收)、[Phase 2 B/E](#phase-2-32k-be-配对实验)、[Phase 2.6](#phase-26-七批影子阶梯)、[Phase 3](#phase-3-延迟开簇-231)、[Phase 3.1](#phase-31-留位成本与适应收益)、[Phase 3.2](#phase-32-跨文档留位验证)、[Phase 3.3](#phase-33-固定-23-簇对照)、[Phase 3.4a](#phase-34a-j-组离线容量复核)、[Phase 3.4b](#phase-34b-j-组真实影子阶梯)、[后续研究计划](#后续验证与回收约束) |
 | [统一路由实现](docs/semantic-unified-routing.md) | 可选 unified 路由的 Ward/半径公式、增量更新和数值约束 |
 | [位置与注意力](docs/position.md) | pre-RoPE 内容、mid/multi 锚点、质量偏置 |
 | [全程 SWA 对照](docs/swa-niah-comparison.md) | 同权重、同持久缓存字节预算的比较口径 |
@@ -42,7 +42,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 
 **精确池研究（2026-12-16）**　[Alpha F](#alpha-长评结果回收与研究计划) 在已回收的 128K 及以内长评中整体表现最好。256K、512K 和 1M 待核对，默认评分仍为 `cache`。[128K 诊断](#128k-置换诊断)中，Oracle 救回 F 错题 14/16，直接放宽置换计价的 P3 在配对 32 题上净少答对 1 题。D10 离线复核已完成，下一步用 D11 验证单位得分约束。
 
-**分簇研究（2026-12-16）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。[Phase 2 B/E](#phase-2-32k-be-配对实验)和 Phase 2.5 离线复核已完成。[Phase 2.6 七批影子阶梯](#phase-26-七批影子阶梯)和 Phase 2.7 成员复核已完成。[Phase 3 延迟开簇 23+1](#phase-3-延迟开簇-231) 与 [Phase 3.1 离线复核](#phase-31-留位成本与适应收益) 已完成。[Phase 3.2 跨文档留位验证](#phase-32-跨文档留位验证) 未找到稳定的留位规则。[Phase 3.3 固定 23 簇对照](#phase-33-固定-23-簇对照)已完成，下一步用 [Phase 3.4a](#phase-34a-j-组离线容量复核) 检查提前使用第 24 条物理阶梯的收益，生产路由保持 B。
+**分簇研究（2026-12-16）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。[Phase 2 B/E](#phase-2-32k-be-配对实验)和 Phase 2.5 离线复核已完成。[Phase 2.6 七批影子阶梯](#phase-26-七批影子阶梯)和 Phase 2.7 成员复核已完成。[Phase 3 延迟开簇 23+1](#phase-3-延迟开簇-231) 与 [Phase 3.1 离线复核](#phase-31-留位成本与适应收益) 已完成。[Phase 3.2 跨文档留位验证](#phase-32-跨文档留位验证) 未找到稳定的留位规则。[Phase 3.3 固定 23 簇对照](#phase-33-固定-23-簇对照)和 [Phase 3.4a](#phase-34a-j-组离线容量复核) 已完成。离线回放显示，提前使用第 24 条物理阶梯后，四条序列在末批均多保留了摘要行。[Phase 3.4b](#phase-34b-j-组真实影子阶梯) 已实现，待验证 K/V 重建收益，生产路由保持 B。
 
 下表记录 8B Ulysses 作业最近一次确认的状态。“已启动”表示有提交或运行记录，已结束作业的任务和长度覆盖以输出文件为准。
 
@@ -1099,6 +1099,33 @@ bash diag.sh phase34a.py out/gate_h23_32k_pair1_4gpu \
 - `phase34a_lanes.csv` 逐组记录中心编号（从 0 起）、分段长度、开簇批次、迁移数量、迁移后且本批写入前的空槽、各级占用及首次满载批次。未发生的事件留空。`phase34a_paired.csv` 按层及 ALL5 汇总。`earlier` 和 `max_lead` 仅在 G 和 J 都已满载的 KV 组中统计 J 提前写满的组数与最大提前批数，只有一方满载的组单列。快照不可跨批相加。
 - 先看 f=7 的增量到 d=6 还剩多少，分别检查换文和续写。若共享层基本抵消了额外行数，先复核迁移代价。若仍有净增，再考虑用真实影子阶梯测 K/V。Beta 输出包括单成员行，无法从计数还原非单成员合并次数。此回放不执行迁移，也不测量 J 的 NMSE、映射与工作区字节或生成质量。
 
+#### Phase 3.4b J 组真实影子阶梯
+
+Phase 3.4a 在 d=6 的 AA、AB、BB、BA 上预计 J 比 G 分别多保留 7,100、7,120、5,944、6,143 行。160 个观测组中 149 个增加，11 个持平。[logkv_phase34b.py](logkv_phase34b.py) 用真实 K/V 检查这些行能否降低重建误差。生产 B 提供模型输入和路由基线，G、H 复用 Phase 3.3 的记录。J 只在 L0/8/16/24/32 的独立副本运行，不参与模型注意力。
+
+在 ModelArts 仓库根目录启动一次，每卡一条序列，依次为 AA、AB、BB、BA。保留 Phase 3.3 合并目录、其中记录的原文、tokenizer、checkpoint 和 Phase 3.4a 的两个 CSV。输出目录须在两个输入目录之外且尚不存在。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+bash diag.sh logkv_phase34b.py run --gpus 4 \
+  --reference out/gate_h23_32k_pair1_4gpu \
+  --replay out/gate_h23_32k_pair1_phase34a \
+  --out out/gate_j_32k_pair1_4gpu
+cat out/gate_j_32k_pair1_4gpu/phase34b_report.txt
+```
+
+**存储与核对**
+
+- [J 副本](litgpt/log_kv_phase34.py) 沿用 G 的 23+1 决策和中心更新。按 3.4a 的规则将首批最大中心最早的 356 个成员单独存入末条阶梯第一级。第 24 个中心实际开出前，把这段单成员行按时间顺序移入组内共享空槽，保留原语义归属，随后正常开簇。空位不足即中止。未开簇时不迁移。
+- 24 条等宽私有阶梯和 P1024 预算不变。未分段模式下，暂用未开中心已有的 `current_segment` 字段保存原中心编号加一，开簇时清零。迁移在现有缓冲区之间直接复制 INT8 K/V、尺度及各行元数据，逐字段核对，无额外 K/V 暂存区。按方案核对常驻缓存字节，排除只读 RoPE 表、实验副本和诊断工作区。该数值不代表整项实验的峰值显存。
+- 启动前从 Phase 3.3 重算并核对两个 CSV，恢复原标定表并核对输入哈希。汇总时核对 B 的 36 层分配、五层 B/G 指纹和 H 记录。J 的 2,400 条逐组逐批记录须与 G 的分配哈希及开簇轨迹一致，并与 3.4a 的迁移量、空位、各级行数、Beta 输出及共享合并数吻合。每批检查成员唯一覆盖、质量、位置与 K/V 输入能量。任一核对失败均报错。
+
+**结果判读**
+
+- 简报按 Phase 3.3 口径报告五层等权的累计 NMSE 差 ×10⁶，负值有利于 J。先看 f=7 与 d=0–6 的 J−G，判断固定语义分配下提前存储及后续迁移的合计影响。精确池照常更新，单列占用，不计入摘要重建误差。再看 d=6 的 J−B。换文 W=(AB+BA)/2 的总 K、V 差都小于零，且与续写 C=(AA+BB)/2 等权后的两项都不大于零，才记为 PASS。只衡量 Pair 1 在固定 B 输入下的摘要重建，不能推断生成质量。
+- `split.jsonl` 保存 J 的逐组明细。`phase34b_paired.csv` 给出各层和 ALL5 的 B/G/H/J 误差、占用与合并计数，`J_beta_rows` 含单成员输出，`J_beta` 仅计实际合并，`gain` 是 J 相对 G 多保留的行数。`phase34b_contrasts.csv` 分方向及平均列出换文、续写和等权结果。CSV 的 NMSE 未缩放。只需新目录即可用 `python logkv_phase34b.py report out/gate_j_32k_pair1_4gpu` 离线复核并重建报告。
+
 #### 通用 Stage 1 分析
 
 [`analyze_boundary_gate.py`](analyze_boundary_gate.py) 读取 [Stage 1 记录](litgpt/log_kv_routing_diag.py)和一份文档边界元数据，
@@ -1131,7 +1158,7 @@ python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <bound
 
 ### 后续验证与回收约束
 
-**先复核 [Phase 3.4a](#phase-34a-j-组离线容量复核) 的容量变化。** 真实 J 影子阶梯尚未实现。若进入下一轮，先核对语义分配与 G 逐批相同，计入映射与迁移工作区，再比较 J−G 和 J−B。最终要求相对 B 的换文总 K/V NMSE 均下降，且换文和续写等权后两项均不退化。
+**先看 [Phase 3.4b](#phase-34b-j-组真实影子阶梯) 的 J−G 和 J−B。** 若提前使用闲置阶梯能降低误差且 J 通过相对 B 的判据，再换文档对验证。若只多保留了摘要行，先复核原中心的历史误差和迁移后的共享合并。
 
 | Phase 2 观察 | 后续研究 |
 | --- | --- |

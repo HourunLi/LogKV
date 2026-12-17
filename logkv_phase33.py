@@ -73,8 +73,8 @@ def collect(args):
     bg.merge_workers(root, phase33=True)
 
 
-def validate(root):
-    events, prod, delayed = phase3.validate(root, phase33=True)
+def validate(root, *, phase34b=False):
+    events, prod, delayed = phase3.validate(root, phase33=not phase34b, phase34b=phase34b)
     held = phase3.policy_rows(root, prod, "held")
     checks = p1.read(root / "phase3_checks.json")
     require(len(checks) == len(prod), "incomplete Phase 3 checks")
@@ -115,14 +115,14 @@ def aggregate(rows):
     return result
 
 
-def contrasts(rows):
+def contrasts(rows, deltas=("H-B", "G-H", "G-B")):
     """AA/AB/BB/BA at one layer and snapshot. Positive gain means release helped."""
     aa, ab, bb, ba = rows
     for label, switches, controls in (("AB", [ab], [aa]), ("BA", [ba], [bb]),
                                       ("mean", [ab, ba], [aa, bb])):
         result = dict(layer=aa["layer"], d=aa["d"], order=label)
         for name in METRICS:
-            for delta in ("H-B", "G-H", "G-B"):
+            for delta in deltas:
                 key = delta+"_"+name
                 w = mean(r[key] for r in switches)
                 c = mean(r[key] for r in controls)

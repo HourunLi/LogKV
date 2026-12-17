@@ -21,7 +21,7 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
     monkeypatch.setenv("LOGKV_P1_PHASE2", "1")
     monkeypatch.setenv("LOGKV_P1_SHADOW_LAYERS", "0")
     monkeypatch.setenv("LOGKV_GATE_BOUNDARY", str(8*step))
-    runs = ("B", "delayed", "held") if policy == "delayed" and scale == 1. else ("B", policy)
+    runs = ("B", "delayed", "held", "split") if policy == "delayed" else ("B", policy)
     for run in runs:
         enabled = run != "B"
         folder = tmp_path / run
@@ -32,6 +32,7 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
         monkeypatch.setenv("LOGKV_P1_PHASE26", str(int(run == "lb")))
         monkeypatch.setenv("LOGKV_P1_PHASE3", str(int(run == "delayed")))
         monkeypatch.setenv("LOGKV_P1_PHASE33", str(int(run == "held")))
+        monkeypatch.setenv("LOGKV_P1_PHASE34B", str(int(run == "split")))
         model.set_log_kv_cache(
             1, device="cpu", dtype=torch.float32, B=128, B_prime=8, recent_size=step, prefill_block=step,
             second_order_scale=0., semantic_clusters=True, cluster_k_max=slots, semantic_anchor_mode="post_rope_mean",
@@ -59,7 +60,7 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
             assert any(r["prefix_v"] != b["prefix_v"] for r, b in zip(rows, prod))
             for r, b in zip(rows, prod):
                 f = r["flush"]
-                opened = f >= 8 and scale == 1. and run == "delayed"
+                opened = f >= 8 and scale == 1. and run in ("delayed", "split")
                 assert r["active"] == 23 + opened
                 assert r["opened"] == (list(range(23)) if not f else [23] if opened and f == 8 else [])
                 assert sum(r["counts"]) == step
@@ -73,7 +74,22 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
                 delayed = p1.records(tmp_path / "delayed", "delayed")
                 assert rows[:16] == delayed[:16]
                 assert any(h["assignment_sha256"] != g["assignment_sha256"]
-                           for h, g in zip(rows[16:], delayed[16:]))
+                           for h, g in zip(rows[16:], delayed[16:])) == (scale == 1.)
+                assert not (folder / "delayed.jsonl").exists()
+            if run == "split":
+                delayed = p1.records(tmp_path / "delayed", "delayed")
+                assert any(j["prefix_v"] != g["prefix_v"] for j, g in zip(rows, delayed))
+                for j, g in zip(rows, delayed):
+                    assert all(j[k] == g[k] for k in ("assignment_sha256", "counts", "changed", "opened"))
+                    f, lane = j["flush"], j["g"]
+                    cold = delayed[lane]["counts"]
+                    owner = cold.index(max(cold))
+                    info = j["split"]
+                    assert info["owner"] == (owner if f <= 8 or scale != 1. else -1)
+                    if j["active"] == 23:
+                        fed = sum(r["counts"][owner] for r in delayed if r["g"] == lane and r["flush"] <= f)
+                        assert j["physical"][-1] == [min(fed, j["width"]), 0]
+                    assert info["moved"] == (rows[14+lane]["physical"][-1][0] if f == 8 and scale == 1. else 0)
                 assert not (folder / "delayed.jsonl").exists()
         elif enabled:
             assert len(rows) == 14

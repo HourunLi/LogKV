@@ -85,14 +85,22 @@ def aggregate(rows, layer):
     return out
 
 
-def analyze(root):
+def reference(root):
     meta = p1.read(root / "boundaries.json")
     require(meta.get("phase") == 3.3, "expected merged Phase 3.3 Pair 1 logs")
     cfg = arm_configs(meta["config"], root / "winner.json")["B"]
     require(meta["eval_prefill_chunk"] == LENGTH and meta["config_overrides"]["block_size"] == 33792
             and cfg["log_kv_B_prime"] == 370 and not cfg.get("log_kv_alpha_exact_tokens")
             and cfg.get("log_kv_seg_gap_max") is None, "expected unsegmented Phase 3.3 K24/P1024")
-    data = phase33.validate(root)
+    return phase33.validate(root)
+
+
+def analyze(root):
+    return replay_all(reference(root))
+
+
+def replay_all(data):
+    """Reuse the same reference arithmetic when checking the real Phase 3.4b ladder."""
     _, prod, delayed, _ = data
     lanes, totals = [], []
     for s, doc in enumerate(ORDERS):

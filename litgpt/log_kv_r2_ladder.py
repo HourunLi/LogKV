@@ -618,7 +618,7 @@ def count_merges():
 
 
 def capture_ladder_state(cache, retained, assign=None, b: int = 0, g: int = 0,
-                         decode_vectors: bool = True) -> "LadderStateSummary":
+                         decode_vectors: bool = True, *, early_owner=None) -> "LadderStateSummary":
     """Read the live ladder of lane (b, g) into a LadderStateSummary.
 
     The cache stores summaries in two physically DECOUPLED places, so they are
@@ -626,6 +626,7 @@ def capture_ladder_state(cache, retained, assign=None, b: int = 0, g: int = 0,
 
       * PRIVATE ladder -- levels ``0..L-2`` (``0..L-1`` when ``shared_tier`` is
         off), per ALIVE cluster ``x``, by ``level_count[b,g,x,lev]``; owner = x.
+        In J the inactive last bank can also hold the early owner's oldest singletons.
       * SHARED top tier -- level ``L-1``, enumerated through ``tier_cluster``
         (``K_max*B`` slots). A tagged slot's physical coordinate is
         ``divmod(slot, B)`` and its LOGICAL owner is the tag; one physical row
@@ -682,12 +683,21 @@ def capture_ladder_state(cache, retained, assign=None, b: int = 0, g: int = 0,
     records, private_occ, shared_occ = [], 0, 0
     top = L - 1 if cache.shared_tier else L          # private levels: 0..top-1
     for x in range(K_max):
-        if not bool(cache.alive[b, g, x]):
+        early = x == K_max - 1 and early_owner is not None
+        if early and (bool(cache.alive[b, g, x]) or not 0 <= early_owner < x):
+            raise ValueError("invalid J private owner")
+        if not early and not bool(cache.alive[b, g, x]):
             continue
         for lev in range(top):
             for s in range(int(cache.level_count[b, g, x, lev])):
-                records.append(read_slot(x, lev, x, s))
+                records.append(read_slot(early_owner if early else x, lev, x, s))
                 private_occ += 1
+    if early_owner is not None:
+        expected = [p for p in inj if owner_of[int(p)] == early_owner][:B]
+        if (not expected or int(cache.level_count[b, g, -1, 0]) != len(expected)
+                or int(cache.level_count[b, g, -1, 1])
+                or any(r.members != (p,) for r, p in zip(records[-len(expected):], expected))):
+            raise ValueError("J private segment does not contain the earliest singletons")
     if cache.shared_tier:
         tier = cache.tier_cluster[b, g]
         for slot in range(K_max * B):
@@ -823,21 +833,21 @@ def _distortion(state, positions, blocks, boundary=None, clusters=None):
     return result
 
 
-def _new_replica(prod):
-    replica = type(prod)(**prod._p1_shadow_args)
+def _new_replica(prod, cls=None):
+    replica = (cls or type(prod))(**prod._p1_shadow_args)
     replica._is_prod_shadow = True
     replica._p1_shadow_args = None
     replica._p1_stats = replica._phase2 = False
     return replica
 
 
-def _commit_replica(cache, assign, order, counts, k, v, pos, host, cut):
+def _commit_replica(cache, assign, order, counts, k, v, pos, host, cut, *, observer=None):
     import torch
     from litgpt.log_kv_copy_pool import commit_candidates
     from litgpt.log_kv_phase2 import MergeCounts
 
     if cut is not None:
-        cache._phase2_merges = MergeCounts(cache, cut)
+        cache._phase2_merges = observer if observer is not None else MergeCounts(cache, cut)
     cache._copy_candidates = {}
     try:
         with torch.no_grad(), cache._semantic_deferred_scalars():
@@ -883,9 +893,12 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
     boundary = int(os.getenv("LOGKV_GATE_BOUNDARY", "0")) or None
     held = os.getenv("LOGKV_P1_PHASE33") == "1"
     delayed = os.getenv("LOGKV_P1_PHASE3") == "1"
-    if held and delayed:
-        raise ValueError("choose one of the held and delayed shadows")
-    reserved = delayed or held
+    split = os.getenv("LOGKV_P1_PHASE34B") == "1"
+    if sum((held, delayed, split)) > 1:
+        raise ValueError("choose one reservation shadow")
+    if split:
+        from litgpt.log_kv_phase34 import SplitCounts, SplitShadow
+    reserved = delayed or held or split
     balance = os.getenv("LOGKV_P1_PHASE26") == "1"
     # A new sequence starts at an explicit reset, even if its first position differs.
     if getattr(prod, "_p1_audit", None) is None:
@@ -893,7 +906,7 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         if balance or reserved:
             if (balance and reserved) or not prod._phase2 or not boundary or prod._historical or prod.semantic_seed_stop:
                 raise ValueError("select one shadow policy with B, Phase 2 diagnostics and a boundary")
-            policy = _new_replica(prod)
+            policy = _new_replica(prod, SplitShadow if split else None)
         prod._p1_seq = getattr(prod, "_p1_seq", -1) + 1
         # Keep replicas out of the model's registered modules and byte totals.
         prod._p1_audit = (_new_replica(prod), [{} for _ in range(prod.n_groups)],
@@ -926,7 +939,8 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
             policy_assign = plan["assign"]
             hashes = dict(provisional_sha256=sha256(provisional.tobytes()).hexdigest(),
                           assignment_sha256=sha256(policy_assign.tobytes()).hexdigest())
-        policy_merges = _commit_replica(policy, policy_assign, *args, cut)
+        observer = SplitCounts(policy, cut, policy_assign) if split else None
+        policy_merges = _commit_replica(policy, policy_assign, *args, cut, observer=observer)
         policy_bytes = _cache_bytes(policy)
         if policy_bytes != cache_bytes:
             raise ValueError("shadow policy cache budget mismatch")
@@ -953,7 +967,8 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         raw[g].append((kt.float().cpu().numpy().copy(), v[0, g].detach().float().cpu().numpy().copy()))
         a, b = [capture_ladder_state(cache, index.keys(), owners[g], g=g) for cache in (cpu, replica)]
         if policy is not None:
-            alt = capture_ladder_state(policy_cpu, index.keys(), policy_owners[g], g=g)
+            early = policy.early_owner(g) if split and not policy._semantic_alive[0][g][-1] else None
+            alt = capture_ladder_state(policy_cpu, index.keys(), policy_owners[g], g=g, early_owner=early)
         for other in ([b, alt] if balance and not cut else [b]):
             check = compare_ladder_states(a, other, vec_atol=0., vec_rtol=0., mass_atol=0., mass_rtol=0.)
             if not check["match"]:
@@ -973,8 +988,12 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
         if reserved:
             ids = policy_assign[0, g]
             load = np.bincount(ids, minlength=prod.K_max)
-            emit("held" if held else "delayed", dict(
-                **row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
+            target, details = ("held" if held else "delayed"), {}
+            if split:
+                target = "split"
+                details = dict(split=observer.info[g], physical=policy_cpu.level_count[0, g, :, :-1].tolist())
+            emit(target, dict(
+                **row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes, **details,
                 counts=load.tolist(), opened=np.flatnonzero(~before[g] & (load > 0)).tolist(),
                 active=int(sum(policy._semantic_alive[0][g])), changed=int((ids != assign[0, g]).sum()),
                 assignment_sha256=sha256(ids.tobytes()).hexdigest()))

@@ -84,8 +84,7 @@ def test_overflow_offsets_saved_rows_and_no_forced_migration():
         list(audit.replay(data, "bad"))
 
 
-def test_merged_cli_read_only(tmp_path):
-    ref, root, out = tmp_path / "g", tmp_path / "h", tmp_path / "j"
+def make_reference(ref, root):
     tokenizer = phase3_reference(ref)
     # The generic fixture uses dummy merge counters. Its G tier never fills.
     rows = p1.records(ref, "delayed")
@@ -98,6 +97,12 @@ def test_merged_cli_read_only(tmp_path):
     for s in range(4):
         held_worker(ref, root, s)
     bg.merge_workers(root, phase33=True)
+    return tokenizer
+
+
+def test_merged_cli_read_only(tmp_path):
+    ref, root, out = tmp_path / "g", tmp_path / "h", tmp_path / "j"
+    make_reference(ref, root)
     ref.rename(tmp_path / "offline")
 
     def snapshot():
