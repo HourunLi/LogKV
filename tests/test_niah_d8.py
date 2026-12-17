@@ -44,7 +44,7 @@ def test_d8_interleaves_verified_depth_strata(tmp_path):
             trace.d8_prompts(path)
 
 
-@pytest.mark.parametrize("archive", ["d8_from", "d9_from", "d11_from"])
+@pytest.mark.parametrize("archive", ["d8_from", "d9_from", "d11_from", "d12_from"])
 def test_alpha_f_resolves_actual_width_and_yarn(monkeypatch, archive):
     import eval as ev
 
@@ -206,6 +206,34 @@ def test_d8_screen_and_oracle_preserve_native_scores(monkeypatch, tmp_path, caps
         write_archive(d9, [*pairs[:2], changed])
         with pytest.raises(ValueError):
             trace.main()
+
+    # Reuse the actual three-arm records, in a different order. No generation,
+    # teacher forcing or evidence-only filtering is allowed in D12.
+    d12 = tmp_path / "D12.jsonl"
+    write_archive(d11, guarded[::-1])
+    calls.clear()
+    monkeypatch.setattr(trace, "answer_nll", lambda *a: pytest.fail("D12 ran NLL"))
+    monkeypatch.setattr(sys, "argv", ["trace", "--config", F_CONFIG, "--device", "cpu",
+                                      "--d12-from", str(d11), "--samples", "2", "--out", str(d12)])
+    trace.main()
+    reports = trace.read_jsonl(d12)
+    assert [row["index"] for row in reports] == [0, 16]
+    assert calls == [(r["tokens"], arm) for r in reports for arm in ("novelty_tok", "p3", "p3_guard")]
+    for row in reports:
+        for arm in ("novelty_tok", "p3", "p3_guard"):
+            assert len(row[arm]["layers"][0]["flushes"]) == 2
+            assert ("same_state" in row[arm]["summary"]) == (arm == "novelty_tok")
+    assert reports[1]["p3"]["summary"]["first_kept"] == 0
+    assert reports[1]["p3_guard"]["summary"]["first_kept"] == 12
+    assert reports[1]["novelty_tok"]["summary"]["same_state"]["p3"]["negative"] == 1
+    assert "F state, p3_guard - F" in capsys.readouterr().out
+    write_archive(d11, [*guarded[:2], dict(guarded[2], prompt="changed")])
+    with pytest.raises(ValueError, match="prompt_hash"):
+        trace.main()
+    guarded[0]["p3_guard"]["value_exact_per_layer"][0] += 1
+    write_archive(d11, guarded)
+    with pytest.raises(RuntimeError, match="does not reproduce D11"):
+        trace.main()
 
 
 @pytest.mark.parametrize("study,arm,budget,key,kept", [

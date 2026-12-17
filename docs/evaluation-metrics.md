@@ -97,6 +97,34 @@ prompt 哈希和配对结果，按原顺序跳过完整组，向同一文件追�
 `(task, length, prompt_hash)` 区分样本。最终按任务和长度列出两组答对数、救回、退化、净增和
 平均 Answer NLL，差值为 `novelty_tok - cache`。跨任务比较应关注各组内部配对变化。
 
+### D12 精确池动态
+
+在 ModelArts 仓库根目录运行，读 D11 三组归档。按 `(depth, index)` 排序后在首尾之间等距抽取 8 个名次，
+不按对错筛选。每卡一个 prompt，依次从空缓存运行 F、P3、D11 的 prefill。核对 prompt 哈希、checkpoint、
+证据位置和三组逐层答案、证据留存。JSONL 每行一个 prompt，保留原编号和哈希。无需生成或计算 NLL。
+
+```bash
+bash diag.sh --torchrun --standalone --nproc_per_node=8 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml \
+  --d12-from d11_p3_guard_8b_k24_p2048_128k_32.jsonl --samples 8 \
+  --out d12_pool_dynamics_8b_k24_p2048_128k_8.jsonl
+```
+
+三组分别为 `novelty_tok`、`p3`、`p3_guard`。每组保存 `layers[].flushes[]` 和 `summary`。
+
+- `age_tokens[a]` 统计本次更新后仍在精确池中、自离开 Recent 起经过 a 次更新的 token 数，当前批记为 0。
+  `age_spans` 按每段最后一个 token 计算。汇总直方图只取每层最后一次更新。`first_retention` 为首批 token
+  在 prefill 末的留存率，`first_non_sink_retention` 扣除强制保留的开头 token。占用率按所有层、所有更新统计。
+- `refill` 只统计实际接受且产生剩余空位的整段置换。`discount_only` 是其中未通过完整计价的子集。
+  将此后直接填入空位的片段价值累加为 `refill_value`，遇到下一次成功换出或本次 flush 结束即停止。
+  被拒绝的候选不中断计数。剩余空位分别记入 `room_at_next_eviction` 和 `room_at_end`。
+  这是直接回填的毛价值，后续再被换出也计入。`marginal_value` 用最后一个被换出片段的单位得分估算剩余空位价值，
+  `applied_credit` 记录实际折价。汇总时先累加再相除，`realized_density` 按全部剩余空位计算，
+  `filled_density` 只按已直接回填的槽位计算，分母为零时记为 null。
+- 只有 F 记录 `same_state`。同一份更新前池、分段和打分分别应用三条规则，只写回 F。
+  `pool_value` 为本次更新结束时所选各段的单位得分乘段长之和，沿用本次旧段 1.1 倍加成。
+  `delta` 为试算值减 F 值，`relative_delta` 为总差值除以 F 总值。各次试算独立，其总和不能解释为累计生成收益。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，
