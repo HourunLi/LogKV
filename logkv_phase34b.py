@@ -14,12 +14,14 @@ from logkv_phase2 import ORDERS, SOURCES, arm_configs, bg, gate, p1, pair_prompt
 from logkv_phase26 import METRICS, WIDTH, occupancy
 
 
-def check_csv(path, rows, label):
+def check_csv(path, rows, label, *, allow_reordered=False):
     """Verify all rows, including fields left blank before the boundary."""
     fields = list(dict.fromkeys(k for row in rows for k in row))
     with path.open(encoding="utf-8-sig", newline="") as fp:
         actual = csv.DictReader(fp)
-        require(actual.fieldnames == fields, f"{label} column mismatch")
+        header = actual.fieldnames or []
+        require(header == fields or (allow_reordered and sorted(header) == sorted(fields)),
+                f"{label} column mismatch")
         for i, row in enumerate(rows):
             expected = {k: "" if row.get(k) is None else str(row[k]) for k in fields}
             require(expected == next(actual, None), f"{label} mismatch at row {i+2}")

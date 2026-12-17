@@ -70,12 +70,12 @@ def analyze(root):
     return replay_all(*validate_b(root))
 
 
-def replay_all(events, prod, *, pair2_only=False):
-    """Use the merged Phase 3 order or the four local Pair 2 sequence numbers."""
+def replay_all(events, prod, *, local_pair=None):
+    """Use the merged Phase 3 order or four locally numbered sequences from one pair."""
     lanes, totals = [], []
     sizes = {}
-    for s in range(4 if pair2_only else 8):
-        pair, doc = 2 if pair2_only else 1+s//4, ORDERS[s%4]
+    for s in range(8 if local_pair is None else 4):
+        pair, doc = 1+s//4 if local_pair is None else local_pair, ORDERS[s%4]
         by_flush = [[] for _ in range(15)]
         for layer in p1.LAYERS:
             loads = [e["loads"] for e in events[layer][s*15:(s+1)*15]]

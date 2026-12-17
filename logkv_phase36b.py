@@ -1,4 +1,4 @@
-"""Phase 3.6b. Pair 2 B+ storage shadow on B assignments, with the saved Phase 3.5 J reference."""
+"""B+ storage shadow on B assignments, with the saved J reference for the same pair."""
 import argparse
 import math
 import os
@@ -16,15 +16,17 @@ import phase36a
 from logkv_phase2 import ORDERS, SOURCES, arm_configs, bg, gate, p1, require
 from logkv_phase26 import METRICS, WIDTH, occupancy
 
+J_PHASE = {1: "3.4b", 2: 3.5}
+
 
 def check_replay(folder, tables):
     for name, rows in zip(("lanes", "paired"), tables):
         shadow.check_csv(folder / f"phase36a_{name}.csv", rows, f"Phase 3.6a {name}")
 
 
-def j_baseline(folder, data):
+def j_baseline(folder, data, pair, held=None):
     """Rebuild the old J results on the verified Phase 3 B/G records. No model or new J run."""
-    full = (*data, None)
+    full = (*data, held)
     split = phase3.policy_rows(folder, data[1], "split")
     lanes, _ = phase34a.replay_all(full)
     replay = {(ORDERS.index(r["order"]), r["layer"], r["g"], r["flush"]): r for r in lanes}
@@ -32,41 +34,52 @@ def j_baseline(folder, data):
         layers = [shadow.paired(full, split, replay, s, layer) for layer in p1.LAYERS]
         for rows in zip(*layers):
             for row in (*rows, phase33.aggregate(rows)):
-                row["pair"] = 2
+                row["pair"] = pair
                 yield row
 
 
-def prepare(ref, j, replay, root, tokenizer):
+def prepare(ref, j, replay, root, tokenizer, *, pair=2):
     require(not root.exists() and not any(root.is_relative_to(p) for p in (ref, j, replay)),
             "choose a new directory outside all inputs")
     all_data = phase3.validate(ref)
-    prompts, model_args, meta, data = phase33.read_pair(ref, root, tokenizer, pair=2, data=all_data)
+    prompts, model_args, meta, data = phase33.read_pair(ref, root, tokenizer, pair=pair, data=all_data)
     tables = phase36a.replay_all(*all_data[:2])
     check_replay(replay, tables)
     old = p1.read(j / "boundaries.json")
-    require(old.get("phase") == 3.5 and all(old[k] == v for k, v in meta.items() if k not in ("config", "reference"))
+    origin = J_PHASE[pair]
+    require(old.get("phase") == origin
+            and all(old[k] == v for k, v in meta.items() if k not in ("config", "reference"))
             and arm_configs(old["config"], root / "winner.json")["B"] == meta["config"]
             and p1.read(j / "winner.json") == p1.read(ref / "winner.json")
             and p1.read(j / "reference.json") == [[e["assignment_sha256"] for e in data[0][l]] for l in range(36)],
-            "Phase 3.5 Pair 2 inputs differ from Phase 3")
+            f"Phase {origin} Pair {pair} inputs differ from Phase 3")
     phase33.check_reference(j, data[1], data[2])
-    shadow.check_csv(j / "phase35_paired.csv", list(j_baseline(j, data)), "Phase 3.5 paired")
+    # Pair 1's original paired table includes H. Verify it in full before dropping H from the B+ report.
+    held = None
+    if pair == 1:
+        require(sha256((j / "held.jsonl").read_bytes()).hexdigest() == old["held_sha256"],
+                "changed Phase 3.4b H reference")
+        held = phase33.held_rows(j, data[1], data[2])
+    paired_csv = "phase34b_paired.csv" if pair == 1 else "phase35_paired.csv"
+    # The original 3.4b writer put G_changed after the H columns. Compare every value by name.
+    shadow.check_csv(j / paired_csv, list(j_baseline(j, data, pair, held)), f"Phase {origin} paired",
+                     allow_reordered=pair == 1)
     digest = sha256((j / "split.jsonl").read_bytes()).hexdigest()
-    phase33.save_pair(root, dict(meta, phase="3.6b", j=str(j), replay=str(replay), j_sha256=digest), data)
+    phase33.save_pair(root, dict(meta, phase=bg.BPLUS_PHASE[pair], j=str(j), replay=str(replay), j_sha256=digest), data)
     shutil.copyfile(j / "split.jsonl", root / "split.jsonl")
     for name, rows in zip(("lanes", "paired"), tables):
-        gate.save(root, f"phase36a_{name}.csv", [r for r in rows if r["pair"] == 2])
-    print("Pair 2 | Phase 3 B/G, Phase 3.5 J and both Phase 3.6a CSVs verified | B and B+ | "
+        gate.save(root, f"phase36a_{name}.csv", [r for r in rows if r["pair"] == pair])
+    print(f"Pair {pair} | Phase 3 B/G, Phase {origin} J and both Phase 3.6a CSVs verified | B and B+ | "
           + " ".join(ORDERS), flush=True)
     return prompts, model_args
 
 
-def worker(seq, root, prompts, model_args):
-    os.environ.update(LOGKV_P1_PHASE2="1", LOGKV_P1_PHASE36B="1")
+def worker(seq, root, prompts, model_args, pair):
+    os.environ.update(LOGKV_P1_PHASE2="1", LOGKV_P1_PHASE36B="1", LOGKV_P1_BP_PAIR=str(pair))
     bg.worker(seq, root, prompts, model_args)
 
 
-def collect(args):
+def collect(args, pair):
     import torch
     import eval as ev
 
@@ -78,8 +91,9 @@ def collect(args):
     require(old.get("phase") == 3, "expected the merged eight-sequence Phase 3 directory")
     require((Path(old["checkpoint_dir"]) / "lit_model.pth").is_file(), "original checkpoint unavailable")
     bg.clear_diagnostics()
-    prompts, model_args = prepare(ref, args.j.resolve(), args.replay.resolve(), root, ev.Tokenizer(old["tokenizer_dir"]))
-    torch.multiprocessing.spawn(worker, args=(root, prompts, model_args), nprocs=args.gpus)
+    prompts, model_args = prepare(ref, args.j.resolve(), args.replay.resolve(), root,
+                                  ev.Tokenizer(old["tokenizer_dir"]), pair=pair)
+    torch.multiprocessing.spawn(worker, args=(root, prompts, model_args, pair), nprocs=args.gpus)
     bg.merge_workers(root, phase36b=True)
 
 
@@ -177,11 +191,12 @@ def passes(row):
     return all(row["W_BP-B_total_"+q] < 0 and row["M_BP-B_total_"+q] <= 0 for q in "kv")
 
 
-def summary(by_key, means):
+def summary(by_key, means, pair):
     def kv(r, prefix, suffix=""):
         return "/".join(f"{r[prefix+q+suffix]*1e6:+.1f}" for q in "kv")
 
-    lines = ["Phase 3.6b | Pair 2 | B matched 36 layers | B+ matched 3.6a, J from 3.5 | equal buffer bytes",
+    lines = [f"Phase {bg.BPLUS_PHASE[pair]} | Pair {pair} | B matched 36 layers | "
+             f"B+ matched 3.6a, J from {J_PHASE[pair]} | equal buffer bytes",
              "Cumulative NMSE delta x1e6 K/V on B inputs, 5 layers, negative favors B+",
              "f7 prefix B+-B B+-J | " + " | ".join(
                  doc+" "+" ".join(kv(by_key[order, "ALL5", -1], arm+"_total_") for arm in ("BP-B", "BP-J"))
@@ -208,46 +223,47 @@ def summary(by_key, means):
         lines.append(f"{doc} | {r['sent']} | {single} | {r['BP_early_merges']} | "
                      f"{kv(r, 'BP-B_early_', '_contribution')} {rest}")
     verdict = "PASS" if passes(means[-1]) else "FAIL"
-    lines.append(f"Pair 2 d6 B+-B, both switch < 0 and both mixed <= 0 | {verdict}")
+    lines.append(f"Pair {pair} d6 B+-B, both switch < 0 and both mixed <= 0 | {verdict}")
     return "\n".join(lines)+"\n"
 
 
-def report(root):
-    data = phase3.validate(root, phase36b=True)
+def report(root, *, pair=2):
+    data = phase3.validate(root, bplus_pair=pair)
     phase33.check_reference(root, data[1], data[2])
     require(sha256((root / "split.jsonl").read_bytes()).hexdigest() == p1.read(root / "boundaries.json")["j_sha256"],
-            "changed Phase 3.5 J reference")
-    tables = phase36a.replay_all(*data[:2], pair2_only=True)
+            f"changed Phase {J_PHASE[pair]} J reference")
+    tables = phase36a.replay_all(*data[:2], local_pair=pair)
     check_replay(root, tables)
     replay = {(ORDERS.index(r["order"]), r["layer"], r["g"], r["flush"]): r for r in tables[0]}
     bp = phase3.policy_rows(root, data[1], "bplus")
-    by_key = {(r["order"], r["layer"], r["d"]): r for r in paired(data, bp, replay, j_baseline(root, data))}
+    by_key = {(r["order"], r["layer"], r["d"]): r for r in paired(data, bp, replay, j_baseline(root, data, pair))}
     contrasts = []
     for layer in (*p1.LAYERS, "ALL5"):
         for d in range(7):
             rows = [by_key[doc, layer, d] for doc in ORDERS]
             contrasts.extend(phase33.contrasts(rows, ("J-B", "BP-B", "BP-J")))
-    text = summary(by_key, [r for r in contrasts if r["layer"] == "ALL5" and r["order"] == "mean"])
-    gate.save(root, "phase36b_paired.csv", list(by_key.values()))
-    gate.save(root, "phase36b_contrasts.csv", contrasts)
-    (root / "phase36b_report.txt").write_text(text, encoding="utf-8")
+    text = summary(by_key, [r for r in contrasts if r["layer"] == "ALL5" and r["order"] == "mean"], pair)
+    prefix = "phase37" if pair == 1 else "phase36b"
+    gate.save(root, f"{prefix}_paired.csv", list(by_key.values()))
+    gate.save(root, f"{prefix}_contrasts.csv", contrasts)
+    (root / f"{prefix}_report.txt").write_text(text, encoding="utf-8")
     print(text, end="")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, pair=2):
+    parser = argparse.ArgumentParser(description=f"Phase {bg.BPLUS_PHASE[pair]} | Pair {pair} | {__doc__}")
     sub = parser.add_subparsers(dest="mode", required=True)
     run = sub.add_parser("run")
     run.add_argument("--gpus", type=int, choices=[4], default=4)
     run.add_argument("--reference", type=Path, required=True, help="Phase 3 merged logs")
-    run.add_argument("--j", type=Path, required=True, help="Phase 3.5 Pair 2 directory")
+    run.add_argument("--j", type=Path, required=True, help=f"Phase {J_PHASE[pair]} Pair {pair} directory")
     run.add_argument("--replay", type=Path, required=True, help="Phase 3.6a CSV directory")
     run.add_argument("--out", type=Path, required=True)
     sub.add_parser("report").add_argument("out", type=Path)
     args = parser.parse_args()
     if args.mode == "run":
-        collect(args)
-    report(args.out)
+        collect(args, pair)
+    report(args.out, pair=pair)
 
 
 if __name__ == "__main__":

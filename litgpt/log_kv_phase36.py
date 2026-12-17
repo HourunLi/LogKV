@@ -1,4 +1,4 @@
-"""Phase 3.6b only. Change storage destinations after B has committed to a routing decision."""
+"""B+ shadow for Phases 3.6b and 3.7. Change storage only after B commits its routing decision."""
 import numpy as np
 import torch
 

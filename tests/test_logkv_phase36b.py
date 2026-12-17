@@ -1,4 +1,4 @@
-"""B+ real INT8 overflow and independent Phase 3 / 3.5 / 3.6a fixtures."""
+"""B+ real INT8 overflow and paired Phase 3.6b / 3.7 reference checks."""
 import csv
 import os
 import py_compile
@@ -14,15 +14,18 @@ import torch
 
 import logkv_phase35 as phase35
 import logkv_phase36b as phase
+import logkv_phase37 as phase37
 import phase36a
 from logkv_phase2 import ORDERS, bg, gate, p1
 from logkv_phase26 import occupancy
+from test_logkv_phase33 import held_worker, phase3_reference
 from test_logkv_phase34b import split_worker
 from test_logkv_phase35 import pair2_reference, write_rows
 from test_logkv_phase36a import HOT_LAST
 
 
-def test_launcher_ignores_truncated_bytecode_in_spawned_workers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("entry", [phase, phase37])
+def test_launcher_ignores_truncated_bytecode_in_spawned_workers(tmp_path, monkeypatch, entry):
     monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
     monkeypatch.setattr(sys, "pycache_prefix", None)
     package = tmp_path / "litgpt"
@@ -42,7 +45,7 @@ def test_launcher_ignores_truncated_bytecode_in_spawned_workers(tmp_path, monkey
     # Run the real launcher after the ModelArts-only environment setup.
     launcher = (Path(phase.__file__).parent / "diag.sh").read_text()
     tail = launcher[launcher.index("export PYTHONUNBUFFERED=1"):]
-    script = tmp_path / "logkv_phase36b.py"
+    script = tmp_path / Path(entry.__file__).name
     script.write_text("""import multiprocessing as mp
 import sys
 
@@ -63,7 +66,7 @@ if __name__ == "__main__":
                          text=True, capture_output=True, timeout=60)
     assert run.returncode == 0, run.stderr
     assert run.stdout.count("worker imported from source") == 4
-    assert cache.read_bytes() == damaged and not list(tmp_path.glob("logkv-phase36b.*"))
+    assert cache.read_bytes() == damaged and not list(tmp_path.glob("logkv-bplus.*"))
 
 
 @torch.inference_mode()
@@ -116,8 +119,8 @@ def test_real_int8_direct_overflow():
         assert info[f"BP_early_{q}_sse"] > sse
 
 
-def references(ref, j, replay):
-    tokenizer = pair2_reference(ref)
+def references(ref, j, replay, pair):
+    tokenizer = phase3_reference(ref) if pair == 1 else pair2_reference(ref)
     # In this synthetic B trace no group reaches the shared-tier limit.
     for folder in (ref, *(ref/f"gpu{s}" for s in range(8))):
         rows = p1.records(folder, "shadow")
@@ -125,20 +128,60 @@ def references(ref, j, replay):
             assert r["shared"] < 8544
             r["merges"]["tier"] = r["merges"]["tier_prefix"] = [0]*24
         write_rows(folder, "shadow", rows)
-    phase35.prepare(ref, j, tokenizer)
+    if pair == 1:
+        # Build a real 3.4b table with H columns, then remove the dependency on the 3.3 folder.
+        for i in (2, 3):
+            (ref / f"{i}.txt").unlink()
+        rows = p1.records(ref, "delayed")
+        for r in rows:
+            r["merges"]["tier"] = r["merges"]["tier_prefix"] = [0]*24
+        write_rows(ref, "delayed", rows)
+        held = ref.parent / "held"
+        phase.phase33.prepare(ref, held, tokenizer)
+        for s in range(4):
+            held_worker(ref, held, s)
+        bg.merge_workers(held, phase33=True)
+        for name, table in zip(("lanes", "paired"), phase.phase34a.analyze(held)):
+            gate.save(held, "phase34a_"+name+".csv", table)
+        phase.shadow.prepare(held, held, j, tokenizer)
+        held.rename(held.with_suffix(".offline"))
+    else:
+        phase35.prepare(ref, j, tokenizer)
     for s in range(4):
-        split_worker(ref, j, s, offset=4)
+        split_worker(ref, j, s, offset=4*(pair-1))
     bg.merge_workers(j, phase34b=True)
-    phase35.report(j)
+    (phase.shadow if pair == 1 else phase35).report(j)
+    if pair == 1:
+        # Reproduce the published 3.4b column order from before 3.5 added support for H-free tables.
+        with (j / "phase34b_paired.csv").open(encoding="utf-8-sig", newline="") as fp:
+            rows = list(csv.DictReader(fp))
+        fields = list(rows[0])
+        fields.remove("G_changed")
+        fields.insert(fields.index("H_changed"), "G_changed")
+        gate.save(j, "phase34b_paired.csv", [{k: r[k] for k in fields} for r in rows])
     replay.mkdir()
     for name, table in zip(("lanes", "paired"), phase36a.analyze(ref)):
         gate.save(replay, "phase36a_"+name+".csv", table)
     return tokenizer
 
 
-def simulate_bp(ref, root, s):
+def test_legacy_j_header_still_requires_all_columns_and_values(tmp_path):
+    path = tmp_path / "j.csv"
+    rows = [dict(G_changed=4, H_shared=12, H_changed=7)]
+    path.write_text("H_shared,G_changed,H_changed\n12,4,7\n")
+    phase.shadow.check_csv(path, rows, "J", allow_reordered=True)
+    with pytest.raises(ValueError, match="column mismatch"):
+        phase.shadow.check_csv(path, rows, "J")
+    for text in ("G_changed,H_changed\n4,7\n", "G_changed,H_shared,H_shared,H_changed\n4,12,12,7\n",
+                 "H_shared,G_changed,H_changed\n13,4,7\n"):
+        path.write_text(text)
+        with pytest.raises(ValueError, match="mismatch"):
+            phase.shadow.check_csv(path, rows, "J", allow_reordered=True)
+
+
+def simulate_bp(ref, root, s, offset):
     dst = root / f"gpu{s}"
-    shutil.copytree(ref / f"gpu{s+4}", dst, ignore=shutil.ignore_patterns("delayed.jsonl"))
+    shutil.copytree(ref / f"gpu{s+offset}", dst, ignore=shutil.ignore_patterns("delayed.jsonl"))
     events = p1.records(dst, "dispatch")
     rows = p1.records(dst, "shadow")
     hist = [0]*24
@@ -168,20 +211,38 @@ def simulate_bp(ref, root, s):
     write_rows(dst, "bplus", rows)
 
 
-def test_pair2_references_workers_and_offline_report(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("pair,entry,prefix,j_csv", [
+    (1, phase37, "phase37", "phase34b_paired.csv"),
+    (2, phase, "phase36b", "phase35_paired.csv"),
+])
+def test_references_workers_and_offline_report(tmp_path, monkeypatch, capsys, pair, entry, prefix, j_csv):
     ref, j, replay, out = (tmp_path / d for d in ("phase3", "j", "replay", "bp"))
-    tok = references(ref, j, replay)
-    # Mismatch in the *other* pair also invalidates a claimed full 3.6a replay.
-    for path in (replay / "phase36a_lanes.csv", replay / "phase36a_paired.csv", j / "phase35_paired.csv"):
+    tok = references(ref, j, replay, pair)
+    offset = 4*(pair-1)
+    if pair == 1:
+        meta = p1.read(j / "boundaries.json")
+        p1.write(j / "boundaries.json", dict(meta, phase=3.5))
+        with pytest.raises(ValueError, match="Phase 3.4b Pair 1 inputs differ"):
+            phase.prepare(ref, j, replay, out, tok, pair=1)
+        p1.write(j / "boundaries.json", meta)
+        path = j / "held.jsonl"
         before = path.read_bytes()
-        path.write_bytes(before.replace(b"AA", b"BA", 1))
+        path.write_bytes(before+b"\n")
+        with pytest.raises(ValueError, match="changed Phase 3.4b H"):
+            phase.prepare(ref, j, replay, out, tok, pair=1)
+        path.write_bytes(before)
+        assert not out.exists()
+    # Mismatch in the *other* pair also invalidates a claimed full 3.6a replay.
+    for path in (replay / "phase36a_lanes.csv", replay / "phase36a_paired.csv", j / j_csv):
+        before = path.read_bytes()
+        path.write_bytes(before.replace(b"AA", b"BA", 1) if pair == 2 else b"AA".join(before.rsplit(b"BA", 1)))
         with pytest.raises(ValueError, match="mismatch"):
-            phase.prepare(ref, j, replay, out, tok)
+            phase.prepare(ref, j, replay, out, tok, pair=pair)
         path.write_bytes(before)
         assert not out.exists()
     for folder in ref, j, replay:
         with pytest.raises(ValueError, match="outside"):
-            phase.prepare(ref, j, replay, folder / "child", tok)
+            phase.prepare(ref, j, replay, folder / "child", tok, pair=pair)
 
     def snapshot():
         return {p: p.stat().st_mtime_ns for folder in (ref, j, replay) for p in folder.rglob("*")}
@@ -194,44 +255,51 @@ def test_pair2_references_workers_and_offline_report(tmp_path, monkeypatch, caps
     monkeypatch.setenv("LOGKV_P1_PHASE34B", "1")
 
     def spawn(fn, args, nprocs):
-        root, prompts, cfg = args
-        assert len(prompts) == nprocs == 4 and "LOGKV_P1_PHASE34B" not in os.environ
+        root, prompts, cfg, selected = args
+        assert selected == pair and len(prompts) == nprocs == 4 and "LOGKV_P1_PHASE34B" not in os.environ
         assert cfg["checkpoint_dir"] == str(ref) and cfg["log_kv_semantic_s_h_path"] == str(out / "winner.json")
         assert (root / "split.jsonl").read_bytes() == (j / "split.jsonl").read_bytes()
 
         def simulate(s, path, inputs, model):
             assert os.environ["LOGKV_P1_PHASE36B"] == os.environ["LOGKV_P1_PHASE2"] == "1"
-            assert bg.digest(inputs[s]) == p1.read(ref / "boundaries.json")["sequences"][4+s]["sha256"]
-            simulate_bp(ref, path, s)
+            assert os.environ["LOGKV_P1_BP_PAIR"] == str(pair)
+            assert bg.digest(inputs[s]) == p1.read(ref / "boundaries.json")["sequences"][offset+s]["sha256"]
+            simulate_bp(ref, path, s, offset)
 
         with monkeypatch.context() as m:
             m.setenv("LOGKV_P1_PHASE2", "0")
             m.setenv("LOGKV_P1_PHASE36B", "0")
+            m.setenv("LOGKV_P1_BP_PAIR", "0")
             m.setattr(bg, "worker", simulate)
             for seq in range(4):
                 fn(seq, *args)
 
     monkeypatch.setattr(torch.multiprocessing, "spawn", spawn)
-    monkeypatch.setattr(sys, "argv", [phase.__file__, "run", "--gpus", "4", "--reference", str(ref),
+    monkeypatch.setattr(sys, "argv", [entry.__file__, "run", "--gpus", "4", "--reference", str(ref),
                                       "--j", str(j), "--replay", str(replay), "--out", str(out)])
-    phase.main()
-    report = (out / "phase36b_report.txt").read_text()
-    assert capsys.readouterr().out.endswith(report) and "Pair 2" in report and report.endswith("PASS\n")
+    entry.main()
+    report = (out / f"{prefix}_report.txt").read_text()
+    assert capsys.readouterr().out.endswith(report) and f"Pair {pair}" in report and report.endswith("PASS\n")
+    assert report.startswith("Phase 3.7" if pair == 1 else "Phase 3.6b")
+    assert ("J from 3.4b" if pair == 1 else "J from 3.5") in report
+    assert not (out / "held.jsonl").exists()
+    with pytest.raises(ValueError, match="wrong report entry point"):
+        phase.report(out, pair=3-pair)
     assert before == snapshot()
     for folder in ref, j, replay:
         folder.rename(folder.with_suffix(".offline"))
-    assert subprocess.check_output([sys.executable, "-S", phase.__file__, "report", str(out)], text=True) == report
+    assert subprocess.check_output([sys.executable, "-S", entry.__file__, "report", str(out)], text=True) == report
 
     def read(name):
         with (out / name).open(encoding="utf-8-sig") as fp:
             return list(csv.DictReader(fp))
 
     assert len(read("phase36a_lanes.csv")) == 2400 and len(read("phase36a_paired.csv")) == 360
-    rows = read("phase36b_paired.csv")
-    contrasts = read("phase36b_contrasts.csv")
-    assert len(rows) == 360 and len(contrasts) == 126
+    rows = read(f"{prefix}_paired.csv")
+    contrasts = read(f"{prefix}_contrasts.csv")
+    assert len(rows) == 360 and len(contrasts) == 126 and "H_changed" not in rows[0]
     end = {r["order"]: r for r in rows if r["layer"] == "ALL5" and r["d"] == "6"}
-    assert tuple(end) == ORDERS and all(row["pair"] == "2" for row in rows)
+    assert tuple(end) == ORDERS and all(row["pair"] == str(pair) for row in rows)
     ab = end["AB"]
     assert ab["BP_single"] == ab["sent"] == "14240"
     assert ab["BP_cache_bytes"] == ab["B_cache_bytes"] == ab["J_cache_bytes"]
@@ -245,10 +313,10 @@ def test_pair2_references_workers_and_offline_report(tmp_path, monkeypatch, caps
     assert not phase.passes({**metrics, "M_BP-B_total_v": 1e-10})
     assert not phase.passes({**metrics, "W_BP-B_total_k": 0})
 
-    data = phase.phase3.validate(out, phase36b=True)
+    data = phase.phase3.validate(out, bplus_pair=pair)
     bp = phase.phase3.policy_rows(out, data[1], "bplus")
     assert len(bp) == 2400
-    lanes = phase36a.replay_all(*data[:2], pair2_only=True)[0]
+    lanes = phase36a.replay_all(*data[:2], local_pair=pair)[0]
     table = {(ORDERS.index(r["order"]), r["layer"], r["g"], r["flush"]): r for r in lanes}
     r = bp[1, 8, 0, 14]
     for target, key, value, error in (
@@ -265,5 +333,5 @@ def test_pair2_references_workers_and_offline_report(tmp_path, monkeypatch, caps
                 phase.check_group(*data[:2], bp, table, 1, 8, 0)
     with (out / "split.jsonl").open("a") as fp:
         fp.write("\n")
-    with pytest.raises(ValueError, match="changed Phase 3.5"):
-        phase.report(out)
+    with pytest.raises(ValueError, match="changed Phase .* J reference"):
+        phase.report(out, pair=pair)

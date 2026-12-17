@@ -78,12 +78,12 @@ if [ ! -f "$1" ]; then
     echo "❌ 致命错误：找不到脚本 $1"
     exit 1
 fi
-# -B alone still reads an existing .pyc. Give Phase 3.6b and all spawned
+# -B alone still reads an existing .pyc. Give both B+ launchers and all spawned
 # workers an empty lookup directory without touching the shared checkout.
-if [ "${1##*/}" = "logkv_phase36b.py" ]; then
-    phase36b_cache=$(mktemp -d "${TMPDIR:-/tmp}/logkv-phase36b.XXXXXXXX") || exit 1
-    trap 'rmdir "$phase36b_cache"' EXIT
-    export PYTHONPYCACHEPREFIX="$phase36b_cache" PYTHONDONTWRITEBYTECODE=1
+if [ "${1##*/}" = "logkv_phase36b.py" ] || [ "${1##*/}" = "logkv_phase37.py" ]; then
+    bplus_cache=$(mktemp -d "${TMPDIR:-/tmp}/logkv-bplus.XXXXXXXX") || exit 1
+    trap 'rmdir "$bplus_cache"' EXIT
+    export PYTHONPYCACHEPREFIX="$bplus_cache" PYTHONDONTWRITEBYTECODE=1
 fi
 echo "🔬 诊断: ${PYTHON_BIN} $*"
 "${PYTHON_BIN}" "$@"

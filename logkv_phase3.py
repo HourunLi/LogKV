@@ -64,9 +64,10 @@ def collect(args):
     bg.merge_workers(root, phase3=True)
 
 
-def validate_b(root, *, phase33=False, phase34b=False, phase35=False, phase36b=False):
+def validate_b(root, *, phase33=False, phase34b=False, phase35=False, bplus_pair=None):
     """Load the production B trajectory independently of any policy replica."""
-    events, ladder = bg.load(root, phase3=True, phase33=phase33, phase34b=phase34b, phase35=phase35, phase36b=phase36b)
+    events, ladder = bg.load(root, phase3=True, phase33=phase33, phase34b=phase34b, phase35=phase35,
+                             bplus_pair=bplus_pair)
     hashes = p1.read(root / "reference.json")
     require(len(hashes) == 36 and all(len(hashes[l]) == len(events[l]) for l in range(36)),
             "incomplete Phase 3 B reference")
@@ -78,8 +79,8 @@ def validate_b(root, *, phase33=False, phase34b=False, phase35=False, phase36b=F
     return events, prod
 
 
-def validate(root, *, phase33=False, phase34b=False, phase35=False, phase36b=False):
-    events, prod = validate_b(root, phase33=phase33, phase34b=phase34b, phase35=phase35, phase36b=phase36b)
+def validate(root, *, phase33=False, phase34b=False, phase35=False, bplus_pair=None):
+    events, prod = validate_b(root, phase33=phase33, phase34b=phase34b, phase35=phase35, bplus_pair=bplus_pair)
     return events, prod, policy_rows(root, prod, "delayed")
 
 

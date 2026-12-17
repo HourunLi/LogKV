@@ -101,13 +101,17 @@ def check_reference(root, prod, delayed):
 def validate(root, *, phase34b=False):
     events, prod, delayed = phase3.validate(root, phase33=not phase34b, phase34b=phase34b)
     check_reference(root, prod, delayed)
+    return events, prod, delayed, held_rows(root, prod, delayed)
+
+
+def held_rows(root, prod, delayed):
     held = phase3.policy_rows(root, prod, "held")
     for key, h in held.items():
         if key[3] < 8:
             require(h == delayed[key], f"H/G prefix mismatch {key}")
         require(h["active"] == 23 and h["counts"][23] == 0
                 and all(h[n+"_by_cluster"][23] == 0 for n in SOURCES), f"H used slot 24 {key}")
-    return events, prod, delayed, held
+    return held
 
 
 def paired(events, prod, delayed, held, seq, layer):

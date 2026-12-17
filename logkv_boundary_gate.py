@@ -20,6 +20,7 @@ FLUSH = 2048
 CUT = 16384
 LENGTH = 2 * CUT
 ORDERS = ("AA", "AB", "BB", "BA")
+BPLUS_PHASE = {1: 3.7, 2: "3.6b"}
 BUCKETS = ("winner_unchanged", "changed_direct", "lost_admission", "changed_orphan")
 RATES = (
     "orphan_frac",
@@ -249,7 +250,7 @@ def prefill(root, jobs, model_args):
         for seq, ids in jobs:
             label = f"pair{seq // 4 + 1}"
             if os.getenv("LOGKV_P1_PHASE36B") == "1":
-                label = "pair2_B+Bplus"
+                label = f"pair{os.getenv('LOGKV_P1_BP_PAIR', '2')}_B+Bplus"
             elif os.getenv("LOGKV_P1_PHASE34B") == "1":
                 label = f"pair{os.getenv('LOGKV_P1_J_PAIR', '1')}_B+J"
             elif os.getenv("LOGKV_P1_PHASE33") == "1":
@@ -307,17 +308,17 @@ def storage(r):
 
 
 def load(root, *, phase2=False, phase26=False, phase3=False, phase33=False, phase34b=False, phase35=False,
-         phase36b=False):
+         bplus_pair=None):
     meta = p1.read(root / "boundaries.json")
-    nseq = 4 if phase26 or phase33 or phase34b or phase35 or phase36b else 8
+    nseq = 4 if phase26 or phase33 or phase34b or phase35 or bplus_pair else 8
     expected = 3.3 if phase33 else 3 if phase3 else 2.6 if phase26 else 2 if phase2 else None
     if phase34b or phase35:
         expected = 3.5 if phase35 else "3.4b"
-    if phase36b:
-        expected = "3.6b"
+    if bplus_pair is not None:
+        expected = BPLUS_PHASE[bplus_pair]
     require(meta.get("phase") == expected, "wrong report entry point")
     phase2 = phase2 or phase26
-    phase3 = phase3 or phase33 or phase34b or phase35 or phase36b
+    phase3 = phase3 or phase33 or phase34b or phase35 or bplus_pair is not None
     seqs = meta["sequences"]
     require(len(seqs) == nseq and meta["flush_tokens"] == FLUSH, "invalid crossed sequences")
     require(
@@ -325,7 +326,7 @@ def load(root, *, phase2=False, phase26=False, phase3=False, phase33=False, phas
         "prompt hash or order mismatch",
     )
     for i, s in enumerate(seqs):
-        pair = 2 if phase35 or phase36b else 1 if phase2 else 1 + i // 4
+        pair = bplus_pair or (2 if phase35 else 1 if phase2 else 1 + i // 4)
         require(
             (s["seq"], s["pair"], s["order"], s["boundaries"]) == (i, pair, ORDERS[i % 4], [CUT]),
             f"invalid boundary/order seq={i}",
