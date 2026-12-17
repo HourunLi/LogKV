@@ -1285,6 +1285,7 @@ class LogKVLM(LM):
         log_kv_semantic_lambda_seed_warm: float | None = None,
         log_kv_alpha_score: str = "cache",
         log_kv_alpha_swap_policy: str = "full",
+        log_kv_alpha_bplus: bool = False,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1341,6 +1342,11 @@ class LogKVLM(LM):
         self.log_kv_alpha_span_max_tokens = log_kv_alpha_span_max_tokens
         self.log_kv_alpha_score = log_kv_alpha_score
         self.log_kv_alpha_swap_policy = log_kv_alpha_swap_policy
+        if not isinstance(log_kv_alpha_bplus, bool):
+            raise ValueError("log_kv_alpha_bplus must be a boolean")
+        if log_kv_alpha_bplus and log_kv_alpha_score != "novelty_tok":
+            raise ValueError("B+ requires Alpha F with log_kv_alpha_score=novelty_tok")
+        self.log_kv_alpha_bplus = log_kv_alpha_bplus
         if log_kv_alpha_swap_policy != "full" and log_kv_alpha_score != "novelty_tok":
             raise ValueError("P3 swap policies require log_kv_alpha_score=novelty_tok")
         if log_kv_alpha_score not in ("cache", "novelty_tok"):
@@ -1563,6 +1569,7 @@ class LogKVLM(LM):
             alpha_span_max_tokens=self.log_kv_alpha_span_max_tokens,
             alpha_score=self.log_kv_alpha_score,
             alpha_swap_policy=self.log_kv_alpha_swap_policy,
+            alpha_bplus=self.log_kv_alpha_bplus,
             alpha_hybrid=self.log_kv_alpha_hybrid,
             beta_novelty=self.log_kv_beta_novelty,
             beta_adaptive_merge=self.log_kv_beta_adaptive_merge,
@@ -2540,6 +2547,7 @@ def main(
     log_kv_semantic_lambda_seed_warm: float | None = None,
     log_kv_alpha_score: str = "cache",
     log_kv_alpha_swap_policy: str = "full",
+    log_kv_alpha_bplus: bool = False,
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2598,6 +2606,7 @@ def main(
     log_kv_alpha_span_max_tokens = int(_o("log_kv_alpha_span_max_tokens", log_kv_alpha_span_max_tokens))
     log_kv_alpha_score = _o("log_kv_alpha_score", log_kv_alpha_score)
     log_kv_alpha_swap_policy = _o("log_kv_alpha_swap_policy", log_kv_alpha_swap_policy)
+    log_kv_alpha_bplus = _o("log_kv_alpha_bplus", log_kv_alpha_bplus)
     log_kv_alpha_hybrid = bool(_o("log_kv_alpha_hybrid", log_kv_alpha_hybrid))
     log_kv_beta_novelty = bool(_o("log_kv_beta_novelty", log_kv_beta_novelty))
     log_kv_beta_adaptive_merge = bool(_o("log_kv_beta_adaptive_merge", log_kv_beta_adaptive_merge))
@@ -2755,6 +2764,7 @@ def main(
                 f"centroid={log_kv_semantic_centroid_backend}, "
                 f"replay_updates={log_kv_semantic_replay_updates}, "
                 f"alpha_score={log_kv_alpha_score}, alpha_swap_policy={log_kv_alpha_swap_policy}, "
+                f"alpha_bplus={log_kv_alpha_bplus}, "
                 f"beta_novelty={log_kv_beta_novelty}, beta_adaptive_merge={log_kv_beta_adaptive_merge}, "
                 f"gamma_level0_reinsert={log_kv_gamma_level0_reinsert}, gamma_top_merge={log_kv_gamma_top_merge}, "
                 f"gamma_level_slack={log_kv_gamma_level_slack}, gamma_cue_tokens={log_kv_gamma_cue_tokens}, "
@@ -2841,6 +2851,7 @@ def main(
             log_kv_alpha_span_max_tokens=log_kv_alpha_span_max_tokens,
             log_kv_alpha_score=log_kv_alpha_score,
             log_kv_alpha_swap_policy=log_kv_alpha_swap_policy,
+            log_kv_alpha_bplus=log_kv_alpha_bplus,
             log_kv_alpha_hybrid=log_kv_alpha_hybrid,
             log_kv_beta_novelty=log_kv_beta_novelty,
             log_kv_beta_adaptive_merge=log_kv_beta_adaptive_merge,
@@ -3043,6 +3054,7 @@ def main(
                     "log_kv_alpha_span_max_tokens": log_kv_alpha_span_max_tokens,
                     "log_kv_alpha_score": log_kv_alpha_score,
                     "log_kv_alpha_swap_policy": log_kv_alpha_swap_policy,
+                    "log_kv_alpha_bplus": log_kv_alpha_bplus,
                     "log_kv_alpha_hybrid": log_kv_alpha_hybrid,
                     "log_kv_beta_novelty": log_kv_beta_novelty,
                     "log_kv_beta_adaptive_merge": log_kv_beta_adaptive_merge,

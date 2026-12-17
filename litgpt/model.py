@@ -660,6 +660,7 @@ class GPT(nn.Module):
         semantic_lambda_seed_warm: float | None = None,
         alpha_score: str = "cache",
         alpha_swap_policy: str = "full",
+        alpha_bplus: bool = False,
     ) -> None:
         """Initialize log-structured KV caches for all attention layers.
 
@@ -785,6 +786,7 @@ class GPT(nn.Module):
                 copy_pool_policy=copy_pool_policy,
                 alpha_score=alpha_score,
                 alpha_swap_policy=alpha_swap_policy,
+                alpha_bplus=alpha_bplus,
                 alpha_hybrid=alpha_hybrid,
                 copy_pool_seed=copy_pool_seed,
                 cos_cache=cos_cache,
@@ -1931,6 +1933,7 @@ class CausalSelfAttention(nn.Module):
         semantic_lambda_seed_warm: float | None = None,
         alpha_score: str = "cache",
         alpha_swap_policy: str = "full",
+        alpha_bplus: bool = False,
     ) -> "LogStructuredKVCache":
         """Build a log-structured KV cache with strict O(B * log(N)) memory.
 
@@ -2016,6 +2019,7 @@ class CausalSelfAttention(nn.Module):
             alpha_span_max_tokens=alpha_span_max_tokens,
             alpha_score=alpha_score,
             alpha_swap_policy=alpha_swap_policy,
+            alpha_bplus=alpha_bplus,
             alpha_hybrid=alpha_hybrid,
             beta_novelty=beta_novelty,
             beta_adaptive_merge=beta_adaptive_merge,

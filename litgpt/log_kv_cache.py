@@ -762,6 +762,7 @@ class LogStructuredKVCache(nn.Module):
         semantic_lambda_seed_warm: float | None = None,
         alpha_score: str = "cache",
         alpha_swap_policy: str = "full",
+        alpha_bplus: bool = False,
     ) -> None:
         super().__init__()
         self._p1_shadow_args = None
@@ -1076,6 +1077,16 @@ class LogStructuredKVCache(nn.Module):
                     or sum(self.group_budgets) != n_groups * alpha_exact_tokens or gamma_query_pool_tokens or retention_head):
                 raise ValueError("invalid group quotas or unsupported exact pool mode")
         self.real_int8 = budget_mode == "direct_int8"
+        self.alpha_bplus = alpha_bplus
+        if alpha_bplus:
+            if (not shared_tier or not self.real_int8 or alpha_score != "novelty_tok" or alpha_swap_policy != "full"
+                    or self.K_max < 2 or self.semantic_legacy_route or self.semantic_seed_stop
+                    or self.semantic_seed_mode != "legacy" or self.semantic_novelty_dispatch
+                    or not self._semantic_attach_one_transfer or self._semantic_hard_cap() != math.inf
+                    or self.seg_gap_max != math.inf):
+                raise ValueError("B+ requires Alpha F with direct_int8 shared tier and unsegmented attach routing")
+            self._bplus_owner = {}
+            self._bplus_remaining = {}
         if type(copy_pool_tokens) is not int or copy_pool_tokens < 0:
             raise ValueError("copy_pool_tokens must be a nonnegative integer")
         if copy_pool_tokens:
@@ -2208,6 +2219,9 @@ class LogStructuredKVCache(nn.Module):
             from litgpt.log_kv_shared import append_shared
             stage = "route_shared_append" if replay_cuts is None else "replay_shared_append"
             with logkv_timed(stage):
+                if self.alpha_bplus and self._bplus_remaining:
+                    from litgpt.log_kv_shared import append_bplus
+                    return append_bplus(self, lanes, counts, block)
                 append_shared(self, lanes, counts, block, replay_cuts)
             return
         if self.beta_adaptive_merge and self._replaying_updates and replay_cuts is None:
@@ -5644,6 +5658,16 @@ class LogStructuredKVCache(nn.Module):
         clusters = np.concatenate([assign[b, :, :counts[b]].reshape(-1) for b in range(n_batch)]).astype(np.int64)
         if not len(clusters):
             return
+        if self.alpha_bplus and len(self._bplus_owner) < self.batch_size * self.n_groups:
+            # The first flush may fit entirely in Alpha. Decide once per nonempty
+            # batch row and group, including seeds, excluding padded assignments.
+            for b, count in enumerate(counts):
+                if count:
+                    for g, ids in enumerate(assign[b, :, :count]):
+                        if (b, g) not in self._bplus_owner:
+                            c = int(np.bincount(ids).argmax())
+                            self._bplus_owner[b, g] = c
+                            self._bplus_remaining[b, g, c] = self.B
         sort = np.argsort(lane_ids * (self.K_max + 1) + clusters, kind="stable")
         lane_ids, clusters, offsets = lane_ids[sort], clusters[sort], offsets[sort]
         starts = np.flatnonzero(np.concatenate(([True], (lane_ids[1:] != lane_ids[:-1])
@@ -5994,6 +6018,8 @@ class LogStructuredKVCache(nn.Module):
     def _flush_with_replay(self, *args, **kwargs) -> None:
         self._mid_decode_state = None
         replay = any(kwargs.get(name) is not None for name in ("replay_op_log", "replay_op_log_host"))
+        if self.alpha_bplus and (self._active_updates is not None or replay or kwargs.get("record_op_log")):
+            raise RuntimeError("B+ is evaluation-only and does not support recording or replaying updates")
         phase = "replay" if replay else "route"
         diagnostics = logkv_cache_diagnostics(self)
         with logkv_timed(phase), diagnostics.warn_on_sync(phase) if diagnostics else contextlib.nullcontext():
@@ -7473,6 +7499,9 @@ class LogStructuredKVCache(nn.Module):
         if self.shared_tier:
             self._shared_tier_started = False
             self.tier_cluster.fill_(-1)
+            if self.alpha_bplus:
+                self._bplus_owner.clear()
+                self._bplus_remaining.clear()
         if self.allocate_second_order:
             self.level_sigma_u.zero_()
             self.level_sigma2.zero_()

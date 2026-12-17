@@ -89,6 +89,57 @@ def _tier(cache, lane, rows, plans, replay, *, observe_merge=None):
         cache._shared_tier_started = True
 
 
+def append_bplus(cache, lanes, counts, block):
+    """Divert the first B archived rows of each fixed owner, leaving centroid inputs intact."""
+    from litgpt.log_kv_cache import _fused_on, _triton_updates, _upload
+
+    # While an owner has quota, it has never written a private row. Even
+    # Alpha's sorted level-0 reinsertion therefore contains only new arrivals
+    # for that lane. Once exhausted it can never divert an old row.
+    direct, sizes, private, lengths = [], [], [], []
+    mask = np.zeros(len(block[0]), dtype=bool)
+    start = 0
+    for lane, n in zip(lanes, counts):
+        remaining = cache._bplus_remaining.get(lane, 0)
+        take = min(remaining, n)
+        if take:
+            direct.append(lane)
+            sizes.append(take)
+            mask[start:start + take] = True
+            if take == remaining:
+                del cache._bplus_remaining[lane]
+            else:
+                cache._bplus_remaining[lane] = remaining - take
+        if n > take:
+            private.append(lane)
+            lengths.append(n - take)
+        start += n
+    if not direct:
+        return append_shared(cache, lanes, counts, block)
+
+    device = block[0].device
+    fused = _triton_updates() if _fused_on(device) else None
+    indices = _upload(np.concatenate((np.flatnonzero(mask), np.flatnonzero(~mask))), device)
+    count = sum(sizes)
+    rows = _take(block, indices[:count])
+    if fused is None:
+        offset = 0
+        for lane, n in zip(direct, sizes):
+            _tier(cache, lane, _take(rows, slice(offset, offset + n)), [], None)
+            offset += n
+    else:
+        # Preserve seed -> joins -> ordinary overflow order within the flush.
+        steps = torch.empty((count, 2), dtype=torch.int32, device=device)
+        job = (direct, sizes, rows, steps, False)
+        pending = getattr(cache, "_shared_tier_queue", None)
+        if pending is None:
+            fused.shared_tier_batch(cache, [job])
+        else:
+            pending.append(job)
+    if private:
+        append_shared(cache, private, lengths, _take(block, indices[count:]))
+
+
 def append_shared(cache, lanes, counts, block, replay_data=None):
     """Save writes' source rows and discrete decisions. Recompute only arithmetic in replay."""
     record = cache._update_actions is not None

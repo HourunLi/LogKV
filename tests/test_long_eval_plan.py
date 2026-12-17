@@ -264,7 +264,8 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
         return rows
 
     reference = launch(base)
-    for suffix, policy in (("p3", "p3"), ("d11", "p3_guard")):
+    for suffix, policy in (("p3", "p3"), ("d11", "p3_guard"), ("d18", "p3_joint"), ("bplus", None)):
+        option = f"--log_kv_alpha_swap_policy {policy}" if policy else "--log_kv_alpha_bplus true"
         for ref, row in zip(reference, launch(f"{base}_{suffix}")):
             assert Path(row[0]).parents[1] == Path(ref[0]).parents[1]
             assert row[1:-1] == ref[1:-1]
@@ -277,8 +278,9 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
             assert row[3].split(",") == plan_module.ruler_tasks(json.loads(row[4])[0])
             assert not row[5]  # Explicit suites are required, including both PPL datasets.
             assert "--log_kv_alpha_swap_policy" not in ref[-1]
-            assert row[-1].replace(f" --log_kv_alpha_swap_policy {policy}", "") == ref[-1]
-            assert f"--log_kv_alpha_swap_policy {policy}" in row[-1]
+            assert "--log_kv_alpha_bplus" not in ref[-1]
+            assert row[-1].replace(f" {option}", "") == ref[-1]
+            assert option in row[-1]
 
 
 def test_the_launcher_runs_one_pass_per_length(tmp_path):
