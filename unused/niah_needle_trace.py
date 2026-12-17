@@ -32,6 +32,9 @@ P3 changes the acceptance price on every live swap, including during gold-prefix
 must beat every victim's density. Full-price swaps remain eligible.
 --d12-from D11.jsonl samples eight prompts by depth. Replay only prefill under F,
 P3 and D11. Only F also prices both alternatives on its own incoming pool.
+--d15-from F.json P3.json reads paired 128K RULER reports. Replay only prefill
+for 8 Multivalue and 8 Multiquery prompts. Write summary and target timelines
+to --out and all live swaps to per-prompt streams in <output stem>.swaps/.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -73,7 +76,7 @@ prefill and record the actual candidate decisions at their saved flushes.
     python unused/niah_needle_trace.py --config exp/qwen1.7b-32k/arc_attach_alpha_beta_k12_b128_2k.yaml \
         --hf-tokenizer <Qwen3-1.7B-Base dir> --task niah_single_2 --samples 8 --out trace.jsonl
 
-With torchrun, --samples is the total across all ranks.
+With torchrun, --samples is shared across ranks. D15 always takes 8 per task.
 """
 from __future__ import annotations
 
@@ -544,7 +547,7 @@ class Tracer:
                 observe = watch and not (tracer.evidence_positions.isdisjoint(new_positions[0])
                                          and tracer.evidence_positions.isdisjoint(old_positions[0]))
                 if tracer.f_study:
-                    if tracer.f_study == "D12" or tracer.admission_score in ("p3", "p3_guard"):
+                    if tracer.f_study in ("D12", "D15") or tracer.admission_score in ("p3", "p3_guard"):
                         # Evidence controls logging only. P3 updates the real pool on every flush.
                         return tracer.select(*args, observe=observe, **kwargs)
                     if not observe:
@@ -618,10 +621,14 @@ class Tracer:
             order_scores = predict  # cache values the swaps; predict_key only orders attempts
         if cues is not None:
             host = al.add_cue_values(cut, host, *cues)
-        if self.f_study == "D12":
+        if self.f_study in ("D12", "D15"):
             if cues is not None or retention is not None or not beta_novelty:
-                raise ValueError("D12 requires unmodified Alpha F scores")
-            history = self.pool_flushes[self.layer_of[id(self.current)]]
+                raise ValueError(f"{self.f_study} requires unmodified Alpha F scores")
+            layer = self.layer_of[id(self.current)]
+            if self.f_study == "D15":
+                return self.d15.select(layer, cut, k, v, host, budget, sink_tokens, new_positions[0],
+                                       cold=not bool(centroid_valid.any()))
+            history = self.pool_flushes[layer]
             return dynamics.select(history, self.admission_score, cut, host, budget, sink_tokens,
                                    new_positions[0], cold=not bool(centroid_valid.any()))
         if self.d4 is not None or self.admission_score in ("p3", "p3_guard"):
@@ -1176,6 +1183,8 @@ def _probe_model_paths(ev, cfg, checkpoint):
 
 def admission_archive(args):
     # Other diagnostics also call build_lm without the admission flags.
+    if getattr(args, "d15_from", None):
+        return args.d15_from[0]
     for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
                  "d7_from", "d8_from", "d9_from", "d11_from", "d12_from"):
         if path := getattr(args, name, None):
@@ -1187,6 +1196,9 @@ def build_lm(args):
     ev = importlib.import_module("eval")
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
         ev._load_yaml_config(os.path.join(os.getcwd(), args.config), args.checkpoint or "") or {}))
+    d15 = getattr(args, "d15_from", None)
+    if d15:
+        cfg["tokenizer_dir"] = args.hf_tokenizer or args.d15_tokenizer or cfg.get("tokenizer_dir")
     defaults = {k: p.default for k, p in inspect.signature(ev.main).parameters.items()}
     kwargs = {}
     for name in inspect.signature(ev.LogKVLM.__init__).parameters:
@@ -1209,18 +1221,23 @@ def build_lm(args):
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     overrides = cfg.get("config_overrides")
-    alpha_f = any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
+    alpha_f = d15 or any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
     if alpha_f:
         kwargs["log_kv_B_prime"] = cfg.get("log_kv_B_prime_by_length", {}).get("128k")
         expected = dict(log_kv_alpha_score="novelty_tok", log_kv_alpha_exact_tokens=2048,
                         log_kv_alpha_span_max_tokens=32, log_kv_B_prime=356, log_kv_cluster_k_max=24,
                         log_kv_recent_size=2048, log_kv_alpha_hybrid=False, log_kv_beta_novelty=True,
                         log_kv_shared_tier=True, log_kv_budget_mode="direct_int8")
-        if getattr(args, "d12_from", None):
+        if d15 or getattr(args, "d12_from", None):
             expected.update(log_kv_semantic_flush_granularity=2048, log_kv_alpha_swap_policy="full")
         for key, value in expected.items():
             if kwargs.get(key) != value:
                 raise ValueError(f"Expected Alpha F {key}={value}, got {kwargs.get(key)}")
+    if d15:
+        kwargs["eval_prefill_chunk"] = cfg["eval_prefill_chunk"]
+        for key, value in args.d15_settings.items():
+            if key in kwargs and kwargs[key] != value:
+                raise ValueError(f"D15 archive {key}={value}, config gives {kwargs[key]}")
     if getattr(args, "d7_from", None) or alpha_f:
         overrides = overrides_for(args.length, args.length / ORIGINAL, overrides or {})
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=overrides,
@@ -2521,6 +2538,12 @@ def run_f_study(args, rank, world_size):
             summarize_d8(ordered)
 
 
+def run_d15(args, rank, world_size):
+    from unused import niah_d15
+
+    niah_d15.run(args, rank, world_size, Tracer("none", admission_ab=True), build_lm)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", required=True, help="experiment YAML, as for eval.sh")
@@ -2533,6 +2556,8 @@ def main():
     p.add_argument("--max-new", type=int, default=32)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d15-from", nargs=2, metavar=("F.json", "P3.json"),
+                      help="prefill 8 paired prompts per 128K task from the two official RULER reports")
     mode.add_argument("--d12-from", metavar="D11.jsonl", help="prefill only, sample by depth and compare pool dynamics")
     mode.add_argument("--d11-from", metavar="D9.jsonl", help="run guarded P3 only, paired with archived F and P3")
     mode.add_argument("--d9-from", metavar="D8.jsonl", help="F vs live P3 on D8 mistakes and F-correct D7 controls")
@@ -2568,6 +2593,11 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    if args.d15_from:
+        if args.samples not in (None, 8) or args.ab_input or args.oracle != "none" or args.admission_score != "cache":
+            p.error("D15 selects 8 per task and controls both policies from the F and P3 reports")
+        if Path(args.out).resolve() == Path(args.d15_from[1]).resolve():
+            p.error("D15 output must differ from the P3 report")
     if args.samples is None:
         args.samples = 32 if args.d11_from else 16 if args.d8_from or args.d9_from else 8
     if bool(args.d7_prompts) != bool(args.d9_from):
@@ -2637,7 +2667,7 @@ def main():
         p.error("--out must differ from the A/B, prompt and timeline inputs")
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    run = run_f_study if f_archive else run_d7 if args.d7_from else run_trace
+    run = run_d15 if args.d15_from else run_f_study if f_archive else run_d7 if args.d7_from else run_trace
     if world_size == 1:
         # Direct launches can inherit a parent job's rank without its process group.
         os.environ["RANK"] = "0"
