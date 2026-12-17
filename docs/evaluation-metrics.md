@@ -147,6 +147,35 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 `prefill_time_s` 计设备同步之间的完整 prompt 前向，包含 CPU 置换，排除分词、预热、缓存重置和解码。
 `ttft_ms` 另含首 token 采样，`prefill_change` 为 D18 与 P3 平均耗时之比减一。
 
+### D21 多目标留存、注意力与固定前缀 Answer NLL
+
+在 ModelArts 仓库根目录运行。脚本校验 D19 两个任务各 32 题的哈希、配置和命中集合，复用归档的 checkpoint。
+按 P3 → D18 的命中数选择全中后退化、零命中后有命中、命中 3 个后退化三组。每题在同一卡上独立重放两种策略。
+
+```bash
+bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
+  --master_addr=127.0.0.1 --master_port=29621 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml \
+  --d21-from d19_p3_vs_d18_8b_k24_p2048_128k_64.jsonl \
+  --out d21_p3_vs_d18_8b_k24_p2048_128k_21.jsonl
+```
+
+JSONL 保留逐题明细，同名 `.summary.json` 按组和总体汇总。分组依据是 D19 的结果，不能用这批样本估计总体胜率。
+
+- `layers` 按层和目标分别记录 prefill 结束时原文线索和答案在精确池与 Recent 中的 token 数。
+  `full_binding` 要求同一层完整持有二者，包含尚未配对的尾 token。
+- `greedy` 重放自由生成并比对 D19 的文本和 token 数。只有两组都复现的题计入自由生成读取对比。
+  `steps` 按 D19 的目标顺序，依次给定前 0 到 3 个正确答案，用逗号和空格分隔。
+  每步都给全部四个候选独立计分，包括已给出的答案。Answer NLL 取答案 token 的平均负对数概率，分隔符只作上下文。
+  `repeat_p_among_four` 是四个候选按整串概率归一化后，已给出答案所占的份额。
+- `first_read` 取预测首 token 前的查询，`mean_read` 按预测位置平均。用该层实际查询和可见 K/V 重算注意力，
+  对查询头取均值，分别累加原文线索、答案和固定前缀中此前给出的答案。梯子参与归一化，仅报总权重。
+  `max_relative_error` 比较重算的加权 V 与原生注意力输出，取相对 L2 误差最大值。
+- `comparisons` 按 D19 生成结果标记目标的丢失、救回、均命中和均未命中。`first_nll` 使用尚未给出答案的前缀，
+  `answer_nll` 使用该目标对应的参考步骤。`common_read_layers` 只取两组在 prefill 结束和该步预测前
+  都完整保留原文线索与答案的层。没有可比层时读取差异记为缺失。留存减少与读取减弱可能同时发生，
+  这些观测不能单独证明生成错误的原因。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，
