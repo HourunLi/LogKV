@@ -79,6 +79,20 @@ def select_arm(lm, arm):
         block.attn.kv_cache.alpha_swap_policy = POLICIES[arm]
 
 
+def score_generation(generated, targets):
+    hits = [v for v in targets if v in generated]
+    numbers = re.findall(r"\d+", generated)
+    wrong = [v for v in numbers if v not in targets]
+    return dict(
+        generated=generated,
+        hits=hits,
+        score=len(hits) / 4,
+        wrong_numbers=len(wrong),
+        wrong_7digit=sum(len(v) == 7 for v in wrong),
+        repeats=len(numbers) - len(set(numbers)),
+    )
+
+
 @torch.inference_mode()
 def paired(lm, sample, max_new, rank, local_index):
     ids = lm.tokenizer.encode(sample["prompt"]).to(lm._device)
@@ -106,17 +120,9 @@ def paired(lm, sample, max_new, rank, local_index):
         finally:
             lm._reset_eval_cache()
         generated = lm.tokenizer.decode(out[n:])
-        hits = [v for v in sample["target"] if v in generated]
-        numbers = re.findall(r"\d+", generated)
-        wrong = [v for v in numbers if v not in sample["target"]]
         row[arm] = dict(
             swap_policy=POLICIES[arm],
-            generated=generated,
-            hits=hits,
-            score=len(hits) / 4,
-            wrong_numbers=len(wrong),
-            wrong_7digit=sum(len(v) == 7 for v in wrong),
-            repeats=len(numbers) - len(set(numbers)),
+            **score_generation(generated, sample["target"]),
             generated_tokens=timing["generated_tokens"],
             prefill_time_s=timing["prefill_forward_s"],
             ttft_ms=timing["prefill_time_s"] * 1000,

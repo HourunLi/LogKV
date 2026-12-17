@@ -40,6 +40,8 @@ runs paired P3 / local joint generation on fresh 128K Multivalue and Multiquery
 prompts. Use the P3 YAML. --samples is per task (default 32).
 --d21-from D19.jsonl replays the full-hit losses, zero-hit gains and three-hit
 losses. Both live policies score all four targets at every fixed D19 prefix.
+--d22b-from D19.jsonl runs both policies with greedy and width-2 beam search
+on all 64 D19 prompts. Only the top sequence by mean log probability is scored.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -1191,7 +1193,7 @@ def admission_archive(args):
     if getattr(args, "d15_from", None):
         return args.d15_from[0]
     for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
-                 "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from", "d21_from"):
+                 "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from", "d21_from", "d22b_from"):
         if path := getattr(args, name, None):
             return path
     return None
@@ -1202,11 +1204,11 @@ def build_lm(args):
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
         ev._load_yaml_config(os.path.join(os.getcwd(), args.config), args.checkpoint or "") or {}))
     d19 = getattr(args, "d19_from", None)
-    d21 = getattr(args, "d21_from", None)
+    replay = getattr(args, "d21_from", None) or getattr(args, "d22b_from", None)
     ruler_report = getattr(args, "d15_from", None) or d19
     if ruler_report:
         cfg["tokenizer_dir"] = args.hf_tokenizer or args.d15_tokenizer or cfg.get("tokenizer_dir")
-    elif d21 and args.hf_tokenizer:
+    elif replay and args.hf_tokenizer:
         cfg["tokenizer_dir"] = args.hf_tokenizer
     defaults = {k: p.default for k, p in inspect.signature(ev.main).parameters.items()}
     kwargs = {}
@@ -1230,21 +1232,21 @@ def build_lm(args):
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     overrides = cfg.get("config_overrides")
-    alpha_f = ruler_report or d21 or any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
+    alpha_f = ruler_report or replay or any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
     if alpha_f:
         kwargs["log_kv_B_prime"] = cfg.get("log_kv_B_prime_by_length", {}).get("128k")
         expected = dict(log_kv_alpha_score="novelty_tok", log_kv_alpha_exact_tokens=2048,
                         log_kv_alpha_span_max_tokens=32, log_kv_B_prime=356, log_kv_cluster_k_max=24,
                         log_kv_recent_size=2048, log_kv_alpha_hybrid=False, log_kv_beta_novelty=True,
                         log_kv_shared_tier=True, log_kv_budget_mode="direct_int8")
-        if ruler_report or d21 or getattr(args, "d12_from", None):
-            expected.update(log_kv_semantic_flush_granularity=2048, log_kv_alpha_swap_policy="p3" if d19 or d21 else "full")
-        if d21:
+        if ruler_report or replay or getattr(args, "d12_from", None):
+            expected.update(log_kv_semantic_flush_granularity=2048, log_kv_alpha_swap_policy="p3" if d19 or replay else "full")
+        if replay:
             expected.update(log_kv_second_order_scale=0.0, log_kv_semantic_anchor_mode="post_rope_mean", log_kv_sink_tokens=0)
         for key, value in expected.items():
             if kwargs.get(key) != value:
                 raise ValueError(f"Expected Alpha F {key}={value}, got {kwargs.get(key)}")
-    if ruler_report or d21:
+    if ruler_report or replay:
         kwargs["eval_prefill_chunk"] = cfg["eval_prefill_chunk"]
     if ruler_report:
         for key, value in args.d15_settings.items():
@@ -2563,7 +2565,7 @@ def run_d19(args, rank, world_size):
     niah_d19.run(args, rank, world_size, build_lm, ruler_samples, render_prompt)
 
 
-def run_d21(args, rank, world_size):
+def run_d19_archive(args, rank, world_size):
     from unused import niah_d21
 
     niah_d21.run(args, rank, world_size, build_lm)
@@ -2581,6 +2583,8 @@ def main():
     p.add_argument("--max-new", type=int, default=None)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d22b-from", metavar="D19.jsonl",
+                      help="all 64 D19 prompts, P3 and D18 x greedy and beam search (width 2, length penalty 1)")
     mode.add_argument("--d21-from", metavar="D19.jsonl",
                       help="paired 128K retention, attention and four-way fixed-prefix NLL on D19 cohorts")
     mode.add_argument("--d19-from", metavar="P3_REPORT_OR_DIRECTORY",
@@ -2622,14 +2626,15 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    replay_d19 = args.d21_from or args.d22b_from
     if args.length is None:
-        args.length = 131072 if args.d19_from or args.d21_from else 32768
-    if args.d21_from and (args.length != 131072 or args.samples is not None or args.max_new is not None
+        args.length = 131072 if args.d19_from or replay_d19 else 32768
+    if replay_d19 and (args.length != 131072 or args.samples is not None or args.max_new is not None
                           or args.ab_input or args.oracle != "none" or args.admission_score != "cache"
                           or args.task != "niah_single_2" or args.seed is not None):
-        p.error("D21 fixes length, cohorts, policies and teacher-forced prefixes from the D19 archive")
+        p.error("D19 replay fixes prompts, length, generation budget and policies from the archive")
     if args.max_new is None:
-        args.max_new = 128 if args.d19_from or args.d21_from else 32
+        args.max_new = 128 if args.d19_from or replay_d19 else 32
     if args.d19_from:
         if (args.length != 131072 or args.max_new != 128 or args.ab_input or args.oracle != "none"
                 or args.admission_score != "cache" or args.task != "niah_single_2"):
@@ -2715,8 +2720,8 @@ def main():
     run = run_d15 if args.d15_from else run_f_study if f_archive else run_d7 if args.d7_from else run_trace
     if args.d19_from:
         run = run_d19
-    if args.d21_from:
-        run = run_d21
+    if replay_d19:
+        run = run_d19_archive
     if world_size == 1:
         # Direct launches can inherit a parent job's rank without its process group.
         os.environ["RANK"] = "0"

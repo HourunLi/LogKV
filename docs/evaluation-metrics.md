@@ -176,6 +176,31 @@ JSONL 保留逐题明细，同名 `.summary.json` 按组和总体汇总。分组
   都完整保留原文线索与答案的层。没有可比层时读取差异记为缺失。留存减少与读取减弱可能同时发生，
   这些观测不能单独证明生成错误的原因。
 
+### D22-B 多目标检索与解码成本
+
+直接读取 D19 全部 64 条原始 prompt 和归档的 checkpoint。Multivalue、Multiquery 各 32 条，
+每题同卡运行 P3 和 D18，每种策略都实测 Greedy 和宽度为 2 的 Beam Search。四组沿用 D19 的
+128K、K24、P2048、Recent 2048、span32、B′356 和 128 个生成 token 上限。
+
+```bash
+bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
+  --master_addr=127.0.0.1 --master_port=29622 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml \
+  --d22b-from d19_p3_vs_d18_8b_k24_p2048_128k_64.jsonl \
+  --out d22b_p3_vs_d18_greedy_vs_beam2_8b_k24_p2048_128k_64.jsonl
+```
+
+- 搜索每步按累计对数概率扩展两条路径，结束候选按生成 token 平均对数概率排序，长度惩罚系数为 1。
+  计入实际生成的 EOS，排除 prompt。只给第一名计分，`runner_up` 供复查。每个目标在输出中出现即算一次命中。
+- 主 JSONL 保留逐题输出、token ID、命中集合、`beam_vs_greedy` 和耗时显存。同名 `.summary.json`
+  按任务及总体报告总召回、每题命中 0–4 个目标的分布、全中率、目标救回与退化、错误数字及重复次数。
+  配对比较使用本轮实测，`d19_mismatches` 单列 Greedy 文本或生成长度与原归档不一致的题。
+- 每种策略通常共用一次 prefill，若先运行的解码改变了已压缩的缓存，则重新 prefill。两条 Beam 路径
+  串行前向，各自保存 Recent 尾部和待配对 token，遇到压缩更新时隔离可变缓存。策略和解码先后顺序交替。
+- `decode.time_s` 从首 token 选择开始，到确定返回序列结束，包含搜索和分支缓存操作。CUDA 在计时前后同步，
+  prefill 单独计时，文本转换不计时。`peak_bytes` 为本阶段 PyTorch 已分配显存峰值，`extra_bytes` 为该峰值减去
+  阶段开始时的已分配量。汇总分别给出两者的逐题配对差值，并单列含 prefill 的全程最大峰值。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

@@ -37,9 +37,9 @@ SETTINGS = dict(
 )
 
 
-def select_prompts(path):
-    """Screen by archived generated answers only, never by the new probes."""
-    keys, hashes, checkpoints, selected = set(), set(), set(), []
+def load_d19(path):
+    """Validate the entire paired archive before distributing any prompts."""
+    keys, hashes, checkpoints, rows = set(), set(), set(), []
     with open(path, encoding="utf8") as src:
         for line in src:
             if not line.strip():
@@ -61,18 +61,26 @@ def select_prompts(path):
                 hits = [v for v in r["target"] if v in r[arm]["generated"]]
                 if r[arm]["swap_policy"] != policy or hits != r[arm]["hits"]:
                     raise ValueError(f"{key}: D19 {arm} policy/hits mismatch")
-            a, b = (len(r[arm]["hits"]) for arm in POLICIES)
-            if a == 4 and b < 4:
-                cohort = "full_loss"
-            elif a == 0 and b > 0:
-                cohort = "zero_gain"
-            elif a == 3 and b < 3:
-                cohort = "three_loss"
-            else:
-                continue
-            selected.append(dict(r, cohort=cohort))
+            rows.append(r)
     if keys != {(t, i) for t in TASKS for i in range(32)} or len(checkpoints) != 1 or not all(checkpoints):
-        raise ValueError("D21 needs both complete 32-prompt tasks and a single D19 checkpoint")
+        raise ValueError("Expected both complete 32-prompt tasks and a single D19 checkpoint")
+    return rows
+
+
+def select_prompts(path):
+    """Screen by archived generated answers only, never by the new probes."""
+    selected = []
+    for r in load_d19(path):
+        a, b = (len(r[arm]["hits"]) for arm in POLICIES)
+        if a == 4 and b < 4:
+            cohort = "full_loss"
+        elif a == 0 and b > 0:
+            cohort = "zero_gain"
+        elif a == 3 and b < 3:
+            cohort = "three_loss"
+        else:
+            continue
+        selected.append(dict(r, cohort=cohort))
     if {r["cohort"] for r in selected} != set(COHORTS):
         raise ValueError("D19 archive does not contain all three D21 cohorts")
     return sorted(selected, key=lambda r: (COHORTS.index(r["cohort"]), r["task"], r["index"]))
@@ -471,12 +479,16 @@ def run(args, rank, world_size, build_lm):
     out = Path(args.out)
     tmp = out.with_suffix(".partial")
     path = out.with_suffix(".summary.json")
-    if Path(args.d21_from).resolve() in {f.resolve() for f in (out, tmp, path)}:
-        raise ValueError("D21 must not overwrite its source")
+    d22b = getattr(args, "d22b_from", None)
+    if d22b:
+        from unused import niah_d22b
+    label = "D22-B" if d22b else "D21"
+    if Path(d22b or args.d21_from).resolve() in {f.resolve() for f in (out, tmp, path)} or out in (tmp, path):
+        raise ValueError(f"{label} must not overwrite its source or summary")
     shards = None
     if rank == 0:
-        selected = select_prompts(args.d21_from)
-        print("D21 cohorts", Counter(r["cohort"] for r in selected), flush=True)
+        selected = load_d19(d22b) if d22b else select_prompts(args.d21_from)
+        print(label, Counter(r["task" if d22b else "cohort"] for r in selected), flush=True)
         # Empty ranks still participate in checkpoint and tokenizer resolution.
         shards = [(selected[0]["checkpoint"], selected[i::world_size]) for i in range(world_size)]
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -488,11 +500,11 @@ def run(args, rank, world_size, build_lm):
         args.checkpoint, local = shards[0]
     _, lm = build_lm(args)
     if lm._prefill_chunk() != SETTINGS["prefill_chunk"]:
-        raise ValueError("D19/D21 prefill chunk mismatch")
+        raise ValueError(f"D19/{label} prefill chunk mismatch")
     results = []
-    for source in local:
-        print(f"D21 rank {rank} {source['cohort']} {source['task']} #{source['index']}", flush=True)
-        results.append(replay(lm, source))
+    for i, source in enumerate(local):
+        print(f"{label} rank {rank} {source.get('cohort', '')} {source['task']} #{source['index']}", flush=True)
+        results.append(niah_d22b.replay(lm, source, rank, i) if d22b else replay(lm, source))
     if world_size > 1:
         gathered = [None] * world_size if rank == 0 else None
         dist.gather_object(results, gathered, dst=0)
@@ -501,12 +513,12 @@ def run(args, rank, world_size, build_lm):
         results = [r for shard in gathered for r in shard]
     keyed = {r["prompt_hash"]: r for r in results}
     if len(results) != len(selected) or keyed.keys() != {r["prompt_hash"] for r in selected}:
-        raise RuntimeError("Missing or duplicate D21 prompts")
+        raise RuntimeError(f"Missing or duplicate {label} prompts")
     rows = [keyed[r["prompt_hash"]] for r in selected]
     with tmp.open("w", encoding="utf8") as f:
         for row in rows:
             f.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
     tmp.replace(out)
-    summary = summarize(rows)
+    summary = niah_d22b.summarize(rows) if d22b else summarize(rows)
     path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf8")
     print(f"Saved {out} and {path}")
