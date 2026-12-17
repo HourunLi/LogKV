@@ -125,6 +125,28 @@ bash diag.sh --torchrun --standalone --nproc_per_node=8 unused/niah_needle_trace
   `pool_value` 为本次更新结束时所选各段的单位得分乘段长之和，沿用本次旧段 1.1 倍加成。
   `delta` 为试算值减 F 值，`relative_delta` 为总差值除以 F 总值。各次试算独立，其总和不能解释为累计生成收益。
 
+### D19 多目标配对生成
+
+在 ModelArts 仓库根目录运行。`--d19-from` 接受 D13 的 128K P3 正式报告或其目录，目录按文件名选最新 RULER 报告。
+沿用该报告的 checkpoint，校验 Multivalue 和 Multiquery 各 100 条旧 prompt 的 SHA-256。
+两个任务分别用种子 1901、1902 生成各 32 条新题，发现旧题或重复哈希即停止。每卡独立处理 8 题。
+
+```bash
+bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
+  --master_addr=127.0.0.1 --master_port=29619 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml \
+  --d19-from /data/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k/evaluate/ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3/long128k \
+  --length 131072 --samples 32 --seed 1901 \
+  --out d19_p3_vs_d18_8b_k24_p2048_128k_64.jsonl
+```
+
+每题在同一卡上从空缓存分别运行 P3 和 [D18 局部联合置换](alpha-logkv.md#d18-局部联合置换)，交替先后顺序。
+策略决定后续所有更新的真实池状态。贪心生成最多 128 个 token。JSONL 逐题保存 prompt、哈希、输出、命中目标和计时。
+同名 `.summary.json` 按任务和总计汇总。每个目标按 RULER 子串匹配计一次，救回与退化分别取两组命中集合的差集。
+`hits_0_to_4` 为命中 0 到 4 个目标的题数，`changed_at_tie` 为数量持平但目标不同的题数。
+`prefill_time_s` 计设备同步之间的完整 prompt 前向，包含 CPU 置换，排除分词、预热、缓存重置和解码。
+`ttft_ms` 另含首 token 采样，`prefill_change` 为 D18 与 P3 平均耗时之比减一。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

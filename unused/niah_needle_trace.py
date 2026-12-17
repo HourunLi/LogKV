@@ -35,6 +35,9 @@ P3 and D11. Only F also prices both alternatives on its own incoming pool.
 --d15-from F.json P3.json reads paired 128K RULER reports. Replay only prefill
 for 8 Multivalue and 8 Multiquery prompts. Write summary and target timelines
 to --out and all live swaps to per-prompt streams in <output stem>.swaps/.
+--d19-from P3_REPORT_OR_DIRECTORY excludes the original 200 D13 prompts and
+runs paired P3 / local joint generation on fresh 128K Multivalue and Multiquery
+prompts. Use the P3 YAML. --samples is per task (default 32).
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -1186,7 +1189,7 @@ def admission_archive(args):
     if getattr(args, "d15_from", None):
         return args.d15_from[0]
     for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
-                 "d7_from", "d8_from", "d9_from", "d11_from", "d12_from"):
+                 "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from"):
         if path := getattr(args, name, None):
             return path
     return None
@@ -1196,8 +1199,9 @@ def build_lm(args):
     ev = importlib.import_module("eval")
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
         ev._load_yaml_config(os.path.join(os.getcwd(), args.config), args.checkpoint or "") or {}))
-    d15 = getattr(args, "d15_from", None)
-    if d15:
+    d19 = getattr(args, "d19_from", None)
+    ruler_report = getattr(args, "d15_from", None) or d19
+    if ruler_report:
         cfg["tokenizer_dir"] = args.hf_tokenizer or args.d15_tokenizer or cfg.get("tokenizer_dir")
     defaults = {k: p.default for k, p in inspect.signature(ev.main).parameters.items()}
     kwargs = {}
@@ -1221,23 +1225,23 @@ def build_lm(args):
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     overrides = cfg.get("config_overrides")
-    alpha_f = d15 or any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
+    alpha_f = ruler_report or any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
     if alpha_f:
         kwargs["log_kv_B_prime"] = cfg.get("log_kv_B_prime_by_length", {}).get("128k")
         expected = dict(log_kv_alpha_score="novelty_tok", log_kv_alpha_exact_tokens=2048,
                         log_kv_alpha_span_max_tokens=32, log_kv_B_prime=356, log_kv_cluster_k_max=24,
                         log_kv_recent_size=2048, log_kv_alpha_hybrid=False, log_kv_beta_novelty=True,
                         log_kv_shared_tier=True, log_kv_budget_mode="direct_int8")
-        if d15 or getattr(args, "d12_from", None):
-            expected.update(log_kv_semantic_flush_granularity=2048, log_kv_alpha_swap_policy="full")
+        if ruler_report or getattr(args, "d12_from", None):
+            expected.update(log_kv_semantic_flush_granularity=2048, log_kv_alpha_swap_policy="p3" if d19 else "full")
         for key, value in expected.items():
             if kwargs.get(key) != value:
                 raise ValueError(f"Expected Alpha F {key}={value}, got {kwargs.get(key)}")
-    if d15:
+    if ruler_report:
         kwargs["eval_prefill_chunk"] = cfg["eval_prefill_chunk"]
         for key, value in args.d15_settings.items():
             if key in kwargs and kwargs[key] != value:
-                raise ValueError(f"D15 archive {key}={value}, config gives {kwargs[key]}")
+                raise ValueError(f"RULER archive {key}={value}, config gives {kwargs[key]}")
     if getattr(args, "d7_from", None) or alpha_f:
         overrides = overrides_for(args.length, args.length / ORIGINAL, overrides or {})
     lm = ev.LogKVLM(checkpoint, device=args.device, config_overrides=overrides,
@@ -1258,9 +1262,10 @@ def ruler_samples(args, hf_tokenizer):
             options["random_seed"] = args.seed
         elif "seed" in params:
             options["seed"] = args.seed
-    value_type = {"niah_single_2": "numbers", "niah_single_3": "uuids", "niah_multikey_1": "numbers"}[args.task]
-    if args.task == "niah_multikey_1":
-        options["num_needle_k"] = 4
+    value_type = "uuids" if args.task == "niah_single_3" else "numbers"
+    multi = {"niah_multikey_1": "num_needle_k", "niah_multivalue": "num_needle_v", "niah_multiquery": "num_needle_q"}
+    if args.task in multi:
+        options[multi[args.task]] = 4
     return generate_samples(get_haystack(type_haystack="essay"), max_seq_length=args.length, template=TEMPLATE,
                             type_haystack="essay", type_needle_k="words", type_needle_v=value_type,
                             num_samples=args.samples, TOKENIZER=hf_tokenizer, **options)
@@ -2544,18 +2549,26 @@ def run_d15(args, rank, world_size):
     niah_d15.run(args, rank, world_size, Tracer("none", admission_ab=True), build_lm)
 
 
+def run_d19(args, rank, world_size):
+    from unused import niah_d19
+
+    niah_d19.run(args, rank, world_size, build_lm, ruler_samples, render_prompt)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", required=True, help="experiment YAML, as for eval.sh")
     p.add_argument("--checkpoint", default=None, help="defaults to the YAML save_path (latest step_*, either ModelArts mount)")
     p.add_argument("--hf-tokenizer", help="HF tokenizer dir for sample generation (defaults to the model's tokenizer)")
     p.add_argument("--task", choices=("niah_single_2", "niah_single_3"), default="niah_single_2")
-    p.add_argument("--length", type=int, default=32768)
+    p.add_argument("--length", type=int, default=None)
     p.add_argument("--samples", type=int, help="default 8 including D12, D8/D9 16 per cohort, D11 expects 32 pairs")
     p.add_argument("--seed", type=int, help="seed Python and NumPy before drawing RULER prompts on rank 0")
-    p.add_argument("--max-new", type=int, default=32)
+    p.add_argument("--max-new", type=int, default=None)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d19-from", metavar="P3_REPORT_OR_DIRECTORY",
+                      help="128K P3 RULER report or long128k folder. Generate fresh paired four-target retrieval prompts")
     mode.add_argument("--d15-from", nargs=2, metavar=("F.json", "P3.json"),
                       help="prefill 8 paired prompts per 128K task from the two official RULER reports")
     mode.add_argument("--d12-from", metavar="D11.jsonl", help="prefill only, sample by depth and compare pool dynamics")
@@ -2593,6 +2606,18 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
+    if args.length is None:
+        args.length = 131072 if args.d19_from else 32768
+    if args.max_new is None:
+        args.max_new = 128 if args.d19_from else 32
+    if args.d19_from:
+        if (args.length != 131072 or args.max_new != 128 or args.ab_input or args.oracle != "none"
+                or args.admission_score != "cache" or args.task != "niah_single_2"):
+            p.error("D19 controls both tasks and policies and uses the 128K RULER generation settings")
+        if args.samples is None:
+            args.samples = 32
+        if args.samples < 1 or args.seed is None:
+            p.error("D19 requires --seed and positive --samples per task")
     if args.d15_from:
         if args.samples not in (None, 8) or args.ab_input or args.oracle != "none" or args.admission_score != "cache":
             p.error("D15 selects 8 per task and controls both policies from the F and P3 reports")
@@ -2668,6 +2693,8 @@ def main():
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     run = run_d15 if args.d15_from else run_f_study if f_archive else run_d7 if args.d7_from else run_trace
+    if args.d19_from:
+        run = run_d19
     if world_size == 1:
         # Direct launches can inherit a parent job's rank without its process group.
         os.environ["RANK"] = "0"

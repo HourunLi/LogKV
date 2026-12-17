@@ -791,7 +791,7 @@ class LogStructuredKVCache(nn.Module):
             or gamma_query_pool_tokens or gamma_query_cue or gamma_cue_tokens or gamma_literals or retention_head
         ):
             raise ValueError("novelty_tok requires the shared Alpha span pool without hybrid, cues or retention")
-        if alpha_swap_policy not in ("full", "p3", "p3_guard"):
+        if alpha_swap_policy not in ("full", "p3", "p3_guard", "p3_joint"):
             raise ValueError(f"unknown alpha_swap_policy: {alpha_swap_policy}")
         if alpha_swap_policy != "full" and alpha_score != "novelty_tok":
             raise ValueError("P3 swap policies require alpha_score=novelty_tok")

@@ -1838,7 +1838,8 @@ class LogKVLM(LM):
                 kept.append(out[:, max(lm_head_start - a, 0) - first:])
         return torch.cat(kept, dim=1)
 
-    def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None):
+    def _generate_chunked(self, prompt, max_returned_tokens, temperature, top_k, top_p, *, timing=None,
+                          time_prefill_forward=False):
         """litgpt's generate for a prompt prefilled in chunks (_forward): the same tokens, the prompt included and
         the last token (eos or the length limit) not forwarded."""
         from litgpt.generate.base import sample
@@ -1849,6 +1850,10 @@ class LogKVLM(LM):
             generation_start = time.perf_counter()
         eos, out = self.tokenizer.eos_id, [prompt]
         logits, pos = self._forward(prompt, 0, prompt.numel() - 1), int(prompt.numel())
+        if timing is not None and time_prefill_forward:
+            # D19 separates forward time (including CPU selection) from first-token sampling.
+            _synchronize_inference_device(self._device)
+            timing["prefill_forward_s"] = time.perf_counter() - generation_start
         for step in range(max_returned_tokens - pos):
             if step:
                 logits = self.model(token.view(1, 1), input_pos=torch.tensor([pos], device=self._device),

@@ -77,6 +77,13 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_
 
 两组分别写入各自的 `evaluate/<eval_tag>/long<长度>/`。沿用 F 的 32K、64K、128K、256K、512K、1M 正式长评，包含两类 PPL、BABILong、NIAH Turns、LongBench2、RULER 和 InfiniteBench。InfiniteBench 截至 256K，RULER SQuAD 截至 128K。
 
+### D18 局部联合置换
+
+[D19 配对生成](evaluation-metrics.md#d19-多目标配对生成) 的实验组使用 `p3_joint`。每层每次更新先运行 P3，
+仅将成功置换的换入段、换出段以及置换后直接回填的片段放回候选集合。其余已选片段保持原状，包括
+强制保留段和此前用空位接纳且未被换出的片段。用剩余容量做整段 0/1 背包，最大化本次密度乘段长之和，
+旧段加成只计一次。没有更高总分时保留 P3 选择。选定后才写回精确池并归档其余 token。
+
 ## 归档与注意力
 
 - 精确池保留各 token 的原始 K/V 和位置，均值只用于打分。读出按原始位置施加 RoPE，

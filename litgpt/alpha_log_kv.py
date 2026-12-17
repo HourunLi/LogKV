@@ -1024,13 +1024,38 @@ def consumed_swap_cost(loss, available, length, victims, density):
     return loss - surplus * density[victims[-1]] if victims else loss
 
 
+def _joint_swap_selection(chosen, local, room, size, density):
+    """D18: solve a whole-span knapsack only over P3 swaps and their refills in this flush."""
+    active = chosen & local
+    capacity = room + sum(size[i] for i in active)
+    # Match the offline tie order: P3 survivors first, then original position.
+    items = sorted(local, key=lambda i: (i not in chosen, i))
+    best = np.zeros(capacity + 1)
+    take = np.zeros((len(items), capacity + 1), dtype=bool)
+    for j, i in enumerate(items):
+        length = size[i]
+        if length <= capacity:
+            candidate = best[:-length] + density[i] * length
+            take[j, length:] = candidate > best[length:]
+            np.maximum(best[length:], candidate, out=best[length:])
+    if best[-1] <= math.fsum(density[i] * size[i] for i in active) + 1e-9:
+        return chosen
+    result = chosen - local
+    for j in reversed(range(len(items))):
+        if take[j, capacity]:
+            i = items[j]
+            result.add(i)
+            capacity -= size[i]
+    return result
+
+
 def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, swap_policy="full",
                  diagnostics=None, swap_cost_factors=None):
     """Bounded whole-span greedy. host_scores value both sides of every swap; order_scores,
     when given, only set the order candidates are tried (otherwise the value order is used).
-    Optional diagnostics record the actual per-row swap attempts. In a counterfactual replay,
+    Optional diagnostics record the greedy attempts (before p3_joint reselects). In a counterfactual replay,
     swap_cost_factors scales only the incoming candidate's acceptance threshold."""
-    if swap_policy not in ("full", "p3", "p3_guard"):
+    if swap_policy not in ("full", "p3", "p3_guard", "p3_joint"):
         raise ValueError(f"unknown swap_policy: {swap_policy}")
     if swap_policy != "full" and swap_cost_factors is not None:
         raise ValueError("P3 pricing cannot be combined with swap discounts")
@@ -1057,8 +1082,8 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
                 break
             chosen.remove(i)
             room += size[i]
-        # ponytail: bounded whole-span swaps, not an exact knapsack solver.
-        # All policies evict whole spans. Only the admission threshold changes.
+        local = set() if swap_policy == "p3_joint" else None
+        p3 = swap_policy in ("p3", "p3_joint")
         ranked = sorted((i for i in range(n) if i not in chosen), key=lambda i: (-order[i], i))
         if diagnostics is not None:
             attempts = {}
@@ -1081,17 +1106,23 @@ def choose_spans(cut, host_scores, budget, sink_tokens=0, order_scores=None, *, 
             threshold = loss if swap_cost_factors is None else loss * swap_cost_factors[offset + i]
             # Victims are ordered weakest first. D11 only discounts a swap that
             # beats the strongest victim, leaving every full-price swap eligible.
-            if remove and (swap_policy == "p3" or (swap_policy == "p3_guard" and density[i] > density[remove[-1]])):
+            if remove and (p3 or (swap_policy == "p3_guard" and density[i] > density[remove[-1]])):
                 threshold = consumed_swap_cost(loss, available, length, remove, density)
             accepted = available >= length and (not remove or density[i] * length > threshold)
             if diagnostics is not None:
                 attempts[i] = dict(room=room, available=available, victims=remove, cost=loss,
                                    threshold=threshold, accepted=accepted)
             if accepted:
+                # Admissions before the first eviction remain locked unless later evicted.
+                if local is not None and (remove or local):
+                    local.update(remove)
+                    local.add(i)
                 chosen.difference_update(remove)
                 chosen.add(i)
                 room = available - length
                 victim_order = None
+        if local:
+            chosen = _joint_swap_selection(chosen, local, room, size, density)
         selected = sorted(chosen)
         kept = np.zeros(n, dtype=bool)
         kept[selected] = True
