@@ -1187,6 +1187,8 @@ bash diag.sh logkv_phase36b.py run --gpus 4 \
   --out out/gate_bplus_32k_pair2_4gpu
 ```
 
+**中断后重跑。** 如果导入模块时在 `_compile_bytecode` 报 `EOFError: marshal data too short`，保留失败目录和三份输入，更新代码后沿用上面的 `bash diag.sh` 命令，把 `--out` 换成新目录（例如 `out/gate_bplus_32k_pair2_4gpu_retry1`）。启动器为 Phase 3.6b 的主进程和四个子进程指定空的临时字节码目录并禁写 `.pyc`，无需删除共享缓存。单独使用 `python -B` 仍会读取已有缓存。该实验从首批重跑，不会接续不完整的影子阶梯。
+
 1. 启动四卡前，核对原文和 prompt 哈希、B/G 指纹，从 Phase 3.5 的 `split.jsonl` 重建并核对 `phase35_paired.csv`。用两对 B 的分配复算 Phase 3.6a 的 4,800 条逐组和 720 条汇总记录。G 和 J 直接读取历史记录。
 2. 运行及汇总时，核对 B 的 36 层分配哈希、五层 B 指纹、B+ 的路由状态及缓存字节。逐条核对 Pair 2 的 2,400 条回放记录，包括直写量、私有和共享占用、Beta 输出及共享合并。检查成员唯一归属、质量、位置和最早成员集合。组内共享合并只要包含任一直写成员即计一次，重复合并会再次计数。
 3. 查看 `phase36b_report.txt`，逐方向比较 B+−B 和 B+−J。五层总 NMSE 差 ×10⁶ 为负表示 B+ 更优。按未舍入值判定 d=6 的 B+−B。换文 W（AB、BA 均值）总 K/V 均小于零，且混合 M（换文与续写等权）总 K/V 均不大于零才记为 PASS。另查 AA、AB 的 V 是否仍回退。输入或回放不一致会报错。报告衡量固定 B 输入下的重建，长文理解效果须另行验证。

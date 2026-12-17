@@ -21,7 +21,6 @@ export HF_DATASETS_OFFLINE=1
 export HF_DATASETS_IN_MEMORY_MAX_SIZE=0
 export HF_DATASETS_TRUST_REMOTE_CODE=1
 export TOKENIZERS_PARALLELISM=false
-export PYTHONUNBUFFERED=1
 export HF_ALLOW_CODE_EVAL=1
 
 PYTHON_BIN=$(python -c 'import sys; print(sys.executable)') || exit 1
@@ -65,6 +64,7 @@ export NCCL_MIN_NCHANNELS=4  # Increase NCCL channels # optim0129
 #   bash diag.sh unused/niah_surprisal.py --config exp/qwen1.7b-32k/arc_gamma_k12_b128_p1024_2k.yaml --out s.jsonl
 # 选卡：CUDA_VISIBLE_DEVICES=3 bash diag.sh ...
 # ==============================================================================
+export PYTHONUNBUFFERED=1
 if [ "${1:-}" = "--torchrun" ]; then
     shift
     exec "${PYTHON_BIN}" -m torch.distributed.run "$@"
@@ -77,6 +77,13 @@ fi
 if [ ! -f "$1" ]; then
     echo "❌ 致命错误：找不到脚本 $1"
     exit 1
+fi
+# -B alone still reads an existing .pyc. Give Phase 3.6b and all spawned
+# workers an empty lookup directory without touching the shared checkout.
+if [ "${1##*/}" = "logkv_phase36b.py" ]; then
+    phase36b_cache=$(mktemp -d "${TMPDIR:-/tmp}/logkv-phase36b.XXXXXXXX") || exit 1
+    trap 'rmdir "$phase36b_cache"' EXIT
+    export PYTHONPYCACHEPREFIX="$phase36b_cache" PYTHONDONTWRITEBYTECODE=1
 fi
 echo "🔬 诊断: ${PYTHON_BIN} $*"
 "${PYTHON_BIN}" "$@"

@@ -1,9 +1,11 @@
 """B+ real INT8 overflow and independent Phase 3 / 3.5 / 3.6a fixtures."""
 import csv
 import os
+import py_compile
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,6 +20,50 @@ from logkv_phase26 import occupancy
 from test_logkv_phase34b import split_worker
 from test_logkv_phase35 import pair2_reference, write_rows
 from test_logkv_phase36a import HOT_LAST
+
+
+def test_launcher_ignores_truncated_bytecode_in_spawned_workers(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    package = tmp_path / "litgpt"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    module = package / "log_kv_phase2.py"
+    module.write_text("def observe_load(): return 24\n")
+    cache = Path(py_compile.compile(str(module), doraise=True))
+    damaged = cache.read_bytes()[:24]  # Keep the valid header and truncate the code object.
+    cache.write_bytes(damaged)
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    env = dict(os.environ, PYTHON_BIN=sys.executable, TMPDIR=str(tmp_path))
+    bad = subprocess.run([sys.executable, "-B", "-c", "from litgpt.log_kv_phase2 import observe_load"],
+                         cwd=tmp_path, env=env, text=True, capture_output=True)
+    assert bad.returncode and "EOFError" in bad.stderr
+
+    # Run the real launcher after the ModelArts-only environment setup.
+    launcher = (Path(phase.__file__).parent / "diag.sh").read_text()
+    tail = launcher[launcher.index("export PYTHONUNBUFFERED=1"):]
+    script = tmp_path / "logkv_phase36b.py"
+    script.write_text("""import multiprocessing as mp
+import sys
+
+def worker():
+    from litgpt.log_kv_phase2 import observe_load
+    assert observe_load() == 24 and sys.dont_write_bytecode
+    print("worker imported from source")
+
+if __name__ == "__main__":
+    workers = [mp.get_context("spawn").Process(target=worker) for _ in range(4)]
+    for p in workers:
+        p.start()
+    for p in workers:
+        p.join()
+        assert p.exitcode == 0
+""")
+    run = subprocess.run(["bash", "-c", tail, "bash", str(script)], cwd=tmp_path, env=env,
+                         text=True, capture_output=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.count("worker imported from source") == 4
+    assert cache.read_bytes() == damaged and not list(tmp_path.glob("logkv-phase36b.*"))
 
 
 @torch.inference_mode()

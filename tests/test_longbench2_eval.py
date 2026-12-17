@@ -247,7 +247,9 @@ def test_nul_terminated_source_link_is_copied_without_a_download(data_module, mo
 def test_launchers_export_the_same_plain_directory(script, monkeypatch, tmp_path):
     import subprocess
     text = (ROOT / script).read_text()
-    header = text[text.index("export HF_HOME="):text.index("PYTHON_BIN=")]
+    start = text.index("export HF_HOME=")
+    header = text[start:text.index("PYTHON_BIN=", start)]
+    monkeypatch.delenv("HF_HOME", raising=False)
     monkeypatch.delenv("LONGBENCH2_DIR", raising=False)
     for override in (None, str(tmp_path / "plain files")):
         environment = dict(os.environ)
