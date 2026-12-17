@@ -22,6 +22,8 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
     monkeypatch.setenv("LOGKV_P1_SHADOW_LAYERS", "0")
     monkeypatch.setenv("LOGKV_GATE_BOUNDARY", str(8*step))
     runs = ("B", "delayed", "held", "split") if policy == "delayed" else ("B", policy)
+    if policy == "delayed" and scale == 1.:
+        runs += ("bplus",)
     for run in runs:
         enabled = run != "B"
         folder = tmp_path / run
@@ -33,6 +35,7 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
         monkeypatch.setenv("LOGKV_P1_PHASE3", str(int(run == "delayed")))
         monkeypatch.setenv("LOGKV_P1_PHASE33", str(int(run == "held")))
         monkeypatch.setenv("LOGKV_P1_PHASE34B", str(int(run == "split")))
+        monkeypatch.setenv("LOGKV_P1_PHASE36B", str(int(run == "bplus")))
         model.set_log_kv_cache(
             1, device="cpu", dtype=torch.float32, B=128, B_prime=8, recent_size=step, prefill_block=step,
             second_order_scale=0., semantic_clusters=True, cluster_k_max=slots, semantic_anchor_mode="post_rope_mean",
@@ -55,7 +58,19 @@ def test_independent_trajectory(monkeypatch, tmp_path, policy, scale):
             assert torch.equal(logits, baseline[0]) and events == baseline[1] and routes == baseline[3]
             assert all({k: x[k] for k in old} == old for x, old in zip(prod, baseline[2]))
             rows = p1.records(folder, run)
-        if enabled and policy == "delayed":
+        if run == "bplus":
+            assert len(rows) == len(prod)
+            assert any(bp["v_realized"] != b["v_realized"] for bp, b in zip(rows, prod))
+            for bp, b in zip(rows, prod):
+                f, g = bp["flush"], bp["g"]
+                assert bp["assignment_sha256"] == events[f]["assignment_sha256"]
+                assert bp["counts"] == events[f]["loads"][g]["counts"]
+                assert bp["changed"] == 0 and bp["cache_bytes"] == b["cache_bytes"]
+                cold = events[0]["loads"][g]["counts"]
+                assert bp["cohort"]["owner"] == cold.index(max(cold))
+                assert bp["cohort"]["BP_single"] == bp["cohort"]["sent"]
+                assert bp["cohort"]["early_merges"] == 0
+        elif enabled and policy == "delayed":
             assert len(rows) == len(prod)
             assert any(r["prefix_v"] != b["prefix_v"] for r, b in zip(rows, prod))
             for r, b in zip(rows, prod):

@@ -64,9 +64,9 @@ def collect(args):
     bg.merge_workers(root, phase3=True)
 
 
-def validate_b(root, *, phase33=False, phase34b=False, phase35=False):
+def validate_b(root, *, phase33=False, phase34b=False, phase35=False, phase36b=False):
     """Load the production B trajectory independently of any policy replica."""
-    events, ladder = bg.load(root, phase3=True, phase33=phase33, phase34b=phase34b, phase35=phase35)
+    events, ladder = bg.load(root, phase3=True, phase33=phase33, phase34b=phase34b, phase35=phase35, phase36b=phase36b)
     hashes = p1.read(root / "reference.json")
     require(len(hashes) == 36 and all(len(hashes[l]) == len(events[l]) for l in range(36)),
             "incomplete Phase 3 B reference")
@@ -78,8 +78,8 @@ def validate_b(root, *, phase33=False, phase34b=False, phase35=False):
     return events, prod
 
 
-def validate(root, *, phase33=False, phase34b=False, phase35=False):
-    events, prod = validate_b(root, phase33=phase33, phase34b=phase34b, phase35=phase35)
+def validate(root, *, phase33=False, phase34b=False, phase35=False, phase36b=False):
+    events, prod = validate_b(root, phase33=phase33, phase34b=phase34b, phase35=phase35, phase36b=phase36b)
     return events, prod, policy_rows(root, prod, "delayed")
 
 
@@ -94,8 +94,11 @@ def policy_rows(root, prod, name):
                 and all(r[n] == b[n] for n in ("cache_bytes", "prefix_mass", "suffix_mass", "mass"))
                 and all(math.isclose(r[n+"_energy"], b[n+"_energy"], rel_tol=1e-10) for n in SOURCES),
                 f"budget, mass or input energy mismatch {key}")
-        require(0 <= r["changed"] <= FLUSH and all(r["prefix_"+q+"_by_cluster"][23] == 0 for q in "kv"),
-                f"invalid assignments or historical mass in {name} slot {key}")
+        if name == "bplus":
+            require(r["changed"] == 0, f"B+ changed production assignments {key}")
+        else:
+            require(0 <= r["changed"] <= FLUSH and all(r["prefix_"+q+"_by_cluster"][23] == 0 for q in "kv"),
+                    f"invalid assignments or historical mass in {name} slot {key}")
         policy[key] = r
     require(len(policy) == len(prod), f"incomplete {name} trajectory")
     for (s, layer, g, f), r in policy.items():

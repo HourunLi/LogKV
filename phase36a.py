@@ -67,11 +67,15 @@ def analyze(root):
     require(meta["eval_prefill_chunk"] == LENGTH and meta["config_overrides"]["block_size"] == 33792
             and cfg["log_kv_B_prime"] == 370 and not cfg.get("log_kv_alpha_exact_tokens")
             and cfg.get("log_kv_seg_gap_max") is None, "expected unsegmented Phase 3 K24/P1024")
-    events, prod = validate_b(root)
+    return replay_all(*validate_b(root))
+
+
+def replay_all(events, prod, *, pair2_only=False):
+    """Use the merged Phase 3 order or the four local Pair 2 sequence numbers."""
     lanes, totals = [], []
     sizes = {}
-    for s in range(8):
-        pair, doc = 1+s//4, ORDERS[s%4]
+    for s in range(4 if pair2_only else 8):
+        pair, doc = 2 if pair2_only else 1+s//4, ORDERS[s%4]
         by_flush = [[] for _ in range(15)]
         for layer in p1.LAYERS:
             loads = [e["loads"] for e in events[layer][s*15:(s+1)*15]]

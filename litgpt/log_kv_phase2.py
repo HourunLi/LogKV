@@ -116,6 +116,10 @@ class MergeCounts:
             self.counts["beta"][g, c] += n
             self.counts["beta_prefix"][g, c] += h
 
+    def tier_merge(self, g, owner, first):
+        self.counts["tier"][g, owner] += 1
+        self.counts["tier_prefix"][g, owner] += int(first < self.cut)
+
     def finish(self, cache):
         # CUDA writes steps at the end of the deferred commit. Read them only here.
         for lanes, lengths, ages, steps in self.jobs:
@@ -129,8 +133,7 @@ class MergeCounts:
                         if owner < 0 or tags[dest] != owner:
                             raise ValueError("invalid shared merge owner")
                         lo[left] = min(lo[left], lo[dest])
-                        self.counts["tier"][g, owner] += 1
-                        self.counts["tier_prefix"][g, owner] += int(lo[left] < self.cut)
+                        self.tier_merge(g, owner, lo[left])
                     tags[dest], lo[dest] = c, age
         if self.tags != cache.tier_cluster[0].tolist() or self.ages != cache.level_p_lo[0, :, :, -1].flatten(1).tolist():
             raise ValueError("shared tier insertion trace mismatch")

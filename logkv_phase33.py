@@ -21,7 +21,7 @@ def fingerprint(row):
     return sha256(json.dumps(row, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def read_pair(ref, root, tokenizer, pair):
+def read_pair(ref, root, tokenizer, pair, *, data=None):
     """Select one Phase 3 pair. Only the worker-local sequence number changes."""
     require(not root.exists() and not root.is_relative_to(ref), "choose a new directory outside the Phase 3 input")
     old = p1.read(ref / "boundaries.json")
@@ -33,7 +33,7 @@ def read_pair(ref, root, tokenizer, pair):
             and cfg.get("log_kv_seg_gap_max") is None and common["config_overrides"]["block_size"] == 33792,
             "expected unsegmented Phase 3 K24/P1024")
     prompts = pair_prompts(old, tokenizer, pair)
-    events, prod, delayed = phase3.validate(ref)
+    events, prod, delayed = phase3.validate(ref) if data is None else data
     start = 4*(pair-1)
     sequences = [dict(old["sequences"][start+s], seq=s) for s in range(4)]
     meta = dict(reference=str(ref), gpus=4, config=cfg, flush_tokens=FLUSH, sequences=sequences,

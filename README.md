@@ -26,7 +26,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 | [Beta 算法与运行入口](docs/beta-logkv.md) | 新颖度评分、低失真切分、回放约束、训练与评测 |
 | [Gamma 梯子修正与 cue](docs/gamma-logkv.md) | 延迟归档只重排第 0 层、顶层最轻对合并、同字节余量层、精确池的开头提示词与字面量选择、针的去向诊断 |
 | [niahLogKV 学习保留打分](docs/niah-logkv.md) | 不看开头与问题的精确池打分头、合成检索数据、`train_retention.py`、惊异度准入与诊断、评测与 CPT 配置 |
-| [分簇](#分簇) | [P1 单卡实测](#离线标定与配对实验)、[实验 E 与双阈值实验 F](#实验-e-与双阈值实验-f)、[运行说明](docs/logkv-p1.md)、[32K B 交叉实验](#b-only-32k-交叉实验)、[结果判读](#如何判断是否需要留位或回收)、[Phase 2 B/E](#phase-2-32k-be-配对实验)、[Phase 2.6](#phase-26-七批影子阶梯)、[Phase 3](#phase-3-延迟开簇-231)、[Phase 3.1](#phase-31-留位成本与适应收益)、[Phase 3.2](#phase-32-跨文档留位验证)、[Phase 3.3](#phase-33-固定-23-簇对照)、[Phase 3.4a](#phase-34a-j-组离线容量复核)、[Phase 3.4b](#phase-34b-j-组真实影子阶梯)、[Phase 3.5](#phase-35-pair-2-跨文档验证)、[Phase 3.6a](#phase-36a-b-离线容量复核)、[后续研究计划](#后续验证与回收约束) |
+| [分簇](#分簇) | [P1 单卡实测](#离线标定与配对实验)、[实验 E 与双阈值实验 F](#实验-e-与双阈值实验-f)、[运行说明](docs/logkv-p1.md)、[32K B 交叉实验](#b-only-32k-交叉实验)、[结果判读](#如何判断是否需要留位或回收)、[Phase 2 B/E](#phase-2-32k-be-配对实验)、[Phase 2.6](#phase-26-七批影子阶梯)、[Phase 3](#phase-3-延迟开簇-231)、[Phase 3.1](#phase-31-留位成本与适应收益)、[Phase 3.2](#phase-32-跨文档留位验证)、[Phase 3.3](#phase-33-固定-23-簇对照)、[Phase 3.4a](#phase-34a-j-组离线容量复核)、[Phase 3.4b](#phase-34b-j-组真实影子阶梯)、[Phase 3.5](#phase-35-pair-2-跨文档验证)、[Phase 3.6a](#phase-36a-b-离线容量复核)、[Phase 3.6b](#phase-36b-pair-2-b-真实影子阶梯)、[后续研究计划](#后续验证与回收约束) |
 | [统一路由实现](docs/semantic-unified-routing.md) | 可选 unified 路由的 Ward/半径公式、增量更新和数值约束 |
 | [位置与注意力](docs/position.md) | pre-RoPE 内容、mid/multi 锚点、质量偏置 |
 | [全程 SWA 对照](docs/swa-niah-comparison.md) | 同权重、同持久缓存字节预算的比较口径 |
@@ -42,7 +42,7 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 
 **精确池研究（2026-12-16）**　[Alpha F](#alpha-长评结果回收与研究计划) 在已回收的 128K 及以内长评中整体表现最好。256K、512K 和 1M 待核对，默认评分仍为 `cache`。[128K 诊断](#128k-置换诊断)中，Oracle 救回 F 错题 14/16，直接放宽置换计价的 P3 在配对 32 题上净少答对 1 题。D10 离线复核已完成，下一步用 D11 验证单位得分约束。
 
-**分簇研究（2026-12-16）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。[Phase 2 B/E](#phase-2-32k-be-配对实验)和 Phase 2.5 离线复核已完成。[Phase 2.6 七批影子阶梯](#phase-26-七批影子阶梯)和 Phase 2.7 成员复核已完成。[Phase 3 延迟开簇 23+1](#phase-3-延迟开簇-231) 与 [Phase 3.1 离线复核](#phase-31-留位成本与适应收益) 已完成。[Phase 3.2 跨文档留位验证](#phase-32-跨文档留位验证) 未找到稳定的留位规则。[Phase 3.3 固定 23 簇对照](#phase-33-固定-23-簇对照)和 [Phase 3.4a](#phase-34a-j-组离线容量复核) 已完成。离线回放显示，提前使用第 24 条物理阶梯后，四条序列在末批均多保留了摘要行。[Phase 3.4b](#phase-34b-j-组真实影子阶梯) 在 Pair 1 通过了 K/V 重建判据。[Phase 3.5](#phase-35-pair-2-跨文档验证) 在 Pair 2 复现了 J 相对 G 的前缀收益，但 J 相对 B 的混合 V 略有回退。[Phase 3.6a](#phase-36a-b-离线容量复核) 已实现，待复核首批开满 24 簇时的存储收益，生产路由保持 B。
+**分簇研究（2026-12-16）**　[旧版 Seed Stop](#距离标定与路由诊断) 的 8K 诊断已完成，暂缓专项验证。8K E/F、两对长文的 [32K B 交叉实验](#b-only-32k-交叉实验)和首批回放已完成。[Phase 2 B/E](#phase-2-32k-be-配对实验)和 Phase 2.5 离线复核已完成。[Phase 2.6 七批影子阶梯](#phase-26-七批影子阶梯)和 Phase 2.7 成员复核已完成。[Phase 3 延迟开簇 23+1](#phase-3-延迟开簇-231) 与 [Phase 3.1 离线复核](#phase-31-留位成本与适应收益) 已完成。[Phase 3.2 跨文档留位验证](#phase-32-跨文档留位验证) 未找到稳定的留位规则。[Phase 3.3 固定 23 簇对照](#phase-33-固定-23-簇对照)和 [Phase 3.4a](#phase-34a-j-组离线容量复核) 已完成。离线回放显示，提前使用第 24 条物理阶梯后，四条序列在末批均多保留了摘要行。[Phase 3.4b](#phase-34b-j-组真实影子阶梯) 在 Pair 1 通过了 K/V 重建判据。[Phase 3.5](#phase-35-pair-2-跨文档验证) 在 Pair 2 复现了 J 相对 G 的前缀收益，但 J 相对 B 的混合 V 略有回退。[Phase 3.6a](#phase-36a-b-离线容量复核) 在两对文档的末批均观察到摘要行数净增。[Phase 3.6b](#phase-36b-pair-2-b-真实影子阶梯) 已实现，待验证 Pair 2 的 B+ 重建误差，生产路由保持 B。
 
 下表记录 8B Ulysses 作业最近一次确认的状态。“已启动”表示有提交或运行记录，已结束作业的任务和长度覆盖以输出文件为准。
 
@@ -1169,6 +1169,34 @@ bash diag.sh phase36a.py out/gate_23plus1_32k_8gpu \
 - 共享层首次写满按组判定，恰好写满时可以尚未合并。`early/max` 只统计两者都已满的组，给出 B+ 提前写满的组数及最多提前几批。`B+only` 单列仅 B+ 已满的组。
 - `phase36a_lanes.csv` 逐组记录 15 批的固定中心编号（从 0 起）、当批和累计直写量、各级占用、首次满载批次及累计合并数。`phase36a_paired.csv` 按层及 ALL5 汇总，`BP` 表示 B+。逐批核对 B 的真实占用及共享合并数。快照不可跨批相加。计数无法判断哪些直写成员仍保持单成员状态，也无法推算 K/V 重建误差或生成质量。
 
+#### Phase 3.6b Pair 2 B+ 真实影子阶梯
+
+Phase 3.6a 的末批（f=14）中，八条序列合计节省 56,837 行，额外共享合并抵消 3,671 行，净增 53,166 行。320 个组次中 303 个净增，17 个持平。行数无法说明哪些成员仍独立存放，也无法估计重建误差。Pair 2 的 J−B 混合 V 为 +10.1，因此先用这对文档验证 B+ 能否改善换文 K/V 且不增加混合误差。
+
+**固定对照。** [实验入口](logkv_phase36b.py) 在 AA、AB、BB、BA 上各重跑一次 32K 前向。生产 B 首批开满 24 簇，只有 B 参与模型注意力。[B+ 影子阶梯](litgpt/log_kv_phase36.py) 从首批开始使用 B 的同一份 token 分配。每层每组固定首批最忙中心，并列取最小编号，按位置跨批累计最早 356 个成员（含种子），直接写为可合并的共享层单成员摘要。其余成员走原私有阶梯。16K 边界只用于统计。两级私有阶梯每簇各 356 行，不借用。组内共享层 8,544 行。P1024 的预算与 `per_token` 规则固定，实际入池成员可能随合并变化，副本不计入摘要重建。
+
+在 ModelArts 仓库根目录启动一次。保留 Phase 3 合并目录及原 checkpoint、tokenizer 和 Pair 2 原文，Phase 3.5 的 J 结果目录，以及 Phase 3.6a 的两份 CSV。输出目录应在三个输入目录之外且尚不存在。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 \
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+bash diag.sh logkv_phase36b.py run --gpus 4 \
+  --reference out/gate_23plus1_32k_8gpu \
+  --j out/gate_j_32k_pair2_4gpu \
+  --replay out/gate_bplus_32k_phase36a \
+  --out out/gate_bplus_32k_pair2_4gpu
+```
+
+1. 启动四卡前，核对原文和 prompt 哈希、B/G 指纹，从 Phase 3.5 的 `split.jsonl` 重建并核对 `phase35_paired.csv`。用两对 B 的分配复算 Phase 3.6a 的 4,800 条逐组和 720 条汇总记录。G 和 J 直接读取历史记录。
+2. 运行及汇总时，核对 B 的 36 层分配哈希、五层 B 指纹、B+ 的路由状态及缓存字节。逐条核对 Pair 2 的 2,400 条回放记录，包括直写量、私有和共享占用、Beta 输出及共享合并。检查成员唯一归属、质量、位置和最早成员集合。组内共享合并只要包含任一直写成员即计一次，重复合并会再次计数。
+3. 查看 `phase36b_report.txt`，逐方向比较 B+−B 和 B+−J。五层总 NMSE 差 ×10⁶ 为负表示 B+ 更优。按未舍入值判定 d=6 的 B+−B。换文 W（AB、BA 均值）总 K/V 均小于零，且混合 M（换文与续写等权）总 K/V 均不大于零才记为 PASS。另查 AA、AB 的 V 是否仍回退。输入或回放不一致会报错。报告衡量固定 B 输入下的重建，长文理解效果须另行验证。
+
+`bplus.jsonl` 记录逐组详情。`phase36b_paired.csv` 按层和五层等权汇总，`phase36b_contrasts.csv` 给出换文、续写与混合对照，`BP` 表示 B+，CSV 中 NMSE 未缩放。`early` 比较同一批直写成员在 B 与 B+ 中的误差，除以各层全体成员的 K 或 V 能量后再等权平均，可与其余成员贡献相加。`BP_merged_k_sse` 和 `BP_merged_v_sse` 只统计已进入多成员摘要的直写成员。单成员行仍有 INT8 量化误差。仅用新目录即可离线重建报告。
+
+```bash
+python logkv_phase36b.py report out/gate_bplus_32k_pair2_4gpu
+```
+
 #### 通用 Stage 1 分析
 
 [`analyze_boundary_gate.py`](analyze_boundary_gate.py) 读取 [Stage 1 记录](litgpt/log_kv_routing_diag.py)和一份文档边界元数据，
@@ -1201,7 +1229,7 @@ python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <bound
 
 ### 后续验证与回收约束
 
-**先看 [Phase 3.6a](#phase-36a-b-离线容量复核) 在两对文档上的净增行数和共享层压力。** 若末批仍能稳定多保留摘要行，优先在 Pair 2 用真实 B+ 影子阶梯比较 B+、B 与 J 的重建误差。若共享层提前写满并抵消增益，先检查直写占用和发生净损失的组。
+**先看 [Phase 3.6b](#phase-36b-pair-2-b-真实影子阶梯) 的 Pair 2 结果。** 若 B+ 通过，优先用相同规则复核 Pair 1。若未通过，按直写成员和其余成员分解误差，检查共享合并是否抵消了减少私有压缩的收益。
 
 | Phase 2 观察 | 后续研究 |
 | --- | --- |

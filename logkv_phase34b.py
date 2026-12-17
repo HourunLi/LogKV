@@ -14,16 +14,23 @@ from logkv_phase2 import ORDERS, SOURCES, arm_configs, bg, gate, p1, pair_prompt
 from logkv_phase26 import METRICS, WIDTH, occupancy
 
 
+def check_csv(path, rows, label):
+    """Verify all rows, including fields left blank before the boundary."""
+    fields = list(dict.fromkeys(k for row in rows for k in row))
+    with path.open(encoding="utf-8-sig", newline="") as fp:
+        actual = csv.DictReader(fp)
+        require(actual.fieldnames == fields, f"{label} column mismatch")
+        for i, row in enumerate(rows):
+            expected = {k: "" if row.get(k) is None else str(row[k]) for k in fields}
+            require(expected == next(actual, None), f"{label} mismatch at row {i+2}")
+        require(next(actual, None) is None, f"extra rows in {label}")
+
+
 def check_replay(folder, data, prefix="phase34a"):
     """Require both supplied CSVs to match the complete replay, including all layer sums."""
     lanes, totals = phase34a.replay_all(data)
     for name, rows in (("lanes", lanes), ("paired", totals)):
-        with (folder / f"{prefix}_{name}.csv").open(encoding="utf-8-sig", newline="") as fp:
-            actual = list(csv.DictReader(fp))
-        require(len(actual) == len(rows), f"incomplete Phase 3.4a {name}")
-        for i, (row, recorded) in enumerate(zip(rows, actual)):
-            expected = {k: "" if v is None else str(v) for k, v in row.items()}
-            require(expected == recorded, f"Phase 3.4a {name} mismatch at row {i+2}")
+        check_csv(folder / f"{prefix}_{name}.csv", rows, f"Phase 3.4a {name}")
     return {(ORDERS.index(r["order"]), r["layer"], r["g"], r["flush"]): r for r in lanes}
 
 

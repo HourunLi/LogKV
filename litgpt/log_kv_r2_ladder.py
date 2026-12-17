@@ -894,19 +894,25 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
     held = os.getenv("LOGKV_P1_PHASE33") == "1"
     delayed = os.getenv("LOGKV_P1_PHASE3") == "1"
     split = os.getenv("LOGKV_P1_PHASE34B") == "1"
-    if sum((held, delayed, split)) > 1:
-        raise ValueError("choose one reservation shadow")
+    direct = os.getenv("LOGKV_P1_PHASE36B") == "1"
+    balance = os.getenv("LOGKV_P1_PHASE26") == "1"
+    if sum((held, delayed, split, balance, direct)) > 1:
+        raise ValueError("select one shadow policy")
+    replica_cls = None
     if split:
         from litgpt.log_kv_phase34 import SplitCounts, SplitShadow
+        replica_cls = SplitShadow
+    if direct:
+        from litgpt.log_kv_phase36 import DirectCounts, DirectShadow
+        replica_cls = DirectShadow
     reserved = delayed or held or split
-    balance = os.getenv("LOGKV_P1_PHASE26") == "1"
     # A new sequence starts at an explicit reset, even if its first position differs.
     if getattr(prod, "_p1_audit", None) is None:
         policy = None
-        if balance or reserved:
-            if (balance and reserved) or not prod._phase2 or not boundary or prod._historical or prod.semantic_seed_stop:
+        if balance or reserved or direct:
+            if not prod._phase2 or not boundary or prod._historical or prod.semantic_seed_stop:
                 raise ValueError("select one shadow policy with B, Phase 2 diagnostics and a boundary")
-            policy = _new_replica(prod, SplitShadow if split else None)
+            policy = _new_replica(prod, replica_cls)
         prod._p1_seq = getattr(prod, "_p1_seq", -1) + 1
         # Keep replicas out of the model's registered modules and byte totals.
         prod._p1_audit = (_new_replica(prod), [{} for _ in range(prod.n_groups)],
@@ -928,7 +934,7 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
             policy_assign, perm, sizes = policy._semantic_attach_decide(k, pos, host, counts, reserve_last=held or not cut)
             if not np.array_equal(perm, order) or not np.array_equal(sizes, counts):
                 raise ValueError("reservation token order mismatch")
-        elif cut:
+        elif balance and cut:
             # Independent decisions on B's raw inputs. Never write the proposal to B.
             plan = {}
             provisional, perm, sizes = policy._semantic_attach_decide(k, pos, host, counts, lb_plan=plan)
@@ -940,15 +946,18 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
             hashes = dict(provisional_sha256=sha256(provisional.tobytes()).hexdigest(),
                           assignment_sha256=sha256(policy_assign.tobytes()).hexdigest())
         observer = SplitCounts(policy, cut, policy_assign) if split else None
+        if direct:
+            observer = DirectCounts(policy, cut, assign)
         policy_merges = _commit_replica(policy, policy_assign, *args, cut, observer=observer)
         policy_bytes = _cache_bytes(policy)
         if policy_bytes != cache_bytes:
             raise ValueError("shadow policy cache budget mismatch")
         if balance and not cut:
             _check_replica(prod, policy)
-            for field in ("centroid", "n_eff", "p_hi_c", "s_h"):
+        if direct or (balance and not cut):
+            for field in ("centroid", "n_eff", "p_hi_c", "s_h", "n_total", "alive"):
                 if not torch.equal(getattr(prod, field), getattr(policy, field)):
-                    raise ValueError(f"LB prefix mismatch: {field}")
+                    raise ValueError(f"shadow routing state mismatch: {field}")
         policy_cpu = _cpu_state(policy)
 
     _check_replica(prod, shadow)
@@ -997,6 +1006,13 @@ def _shadow_run(prod, assign, order, counts, k, v, pos, host):
                 counts=load.tolist(), opened=np.flatnonzero(~before[g] & (load > 0)).tolist(),
                 active=int(sum(policy._semantic_alive[0][g])), changed=int((ids != assign[0, g]).sum()),
                 assignment_sha256=sha256(ids.tobytes()).hexdigest()))
+        elif direct:
+            cohort = observer.cohort(g, owners[g], index, raw[g], a, alt, prod.B)
+            emit("bplus", dict(**row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
+                               cohort=cohort, physical=policy_cpu.level_count[0, g, :, :-1].tolist(),
+                               assignment_sha256=sha256(policy_assign.tobytes()).hexdigest(),
+                               counts=np.bincount(policy_assign[0, g], minlength=prod.K_max).tolist(),
+                               changed=int((policy_assign[0, g] != assign[0, g]).sum())))
         elif balance and cut:
             emit("lb", dict(**row(alt, policy_cpu), merges=policy_merges[g], cache_bytes=policy_bytes,
                             load=plan["loads"][g], changed=int((policy_assign[0, g] != assign[0, g]).sum()), **hashes))

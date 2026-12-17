@@ -1,4 +1,4 @@
-"""Phase 3.4b only. Keep G's logical attach commits and split one ordered run at the storage boundary."""
+"""The J storage shadow and counters shared by the J and B+ experiments."""
 import math
 
 import numpy as np
@@ -67,16 +67,34 @@ class SplitShadow(LogStructuredKVCache):
         return n, free-n
 
 
-class SplitCounts(MergeCounts):
-    """Prepare the split before a J commit and count actual private outputs and tier insertions."""
+class StorageCounts(MergeCounts):
+    """Count actual private outputs and tier insertions on an independent storage shadow."""
 
-    def __init__(self, cache, boundary, assign):
+    def __init__(self, cache, boundary):
         if (not cache._is_prod_shadow or cache.batch_size != 1 or not cache.shared_tier
                 or not cache.real_int8 or cache.L_alloc != 3 or cache.allocate_second_order
                 or cache.seg_gap_max != math.inf or cache.seg_block_level or cache.alpha_exact_tokens):
-            raise ValueError("J needs an independent unsegmented two-private-level direct INT8 shadow")
+            raise ValueError("expected an independent unsegmented two-private-level direct INT8 shadow")
         super().__init__(cache, boundary)
-        self.info = []
+        self.info = [dict(beta_rows=0, tier_in=0) for _ in range(cache.n_groups)]
+
+    def beta(self, compact, stage, layout, cuts, lanes, lengths):
+        super().beta(compact, stage, layout, cuts, lanes, lengths)
+        for (_, g, _), n in zip(lanes, lengths):
+            self.info[g]["beta_rows"] += int(n)//2
+
+    def finish(self, cache):
+        for lanes, lengths, _, _ in self.jobs:
+            for (_, g, _), n in zip(lanes, lengths):
+                self.info[g]["tier_in"] += int(n)
+        return super().finish(cache)
+
+
+class SplitCounts(StorageCounts):
+    """Prepare the split before a J commit."""
+
+    def __init__(self, cache, boundary, assign):
+        super().__init__(cache, boundary)
         last = cache.K_max - 1
         for g, ids in enumerate(assign[0]):
             alive = cache._semantic_alive[0][g]
@@ -89,15 +107,4 @@ class SplitCounts(MergeCounts):
             moved, margin = 0, None
             if not alive[last] and last in ids:
                 moved, margin = cache.promote(g, owner, self.tags[g], self.ages[g])
-            self.info.append(dict(owner=owner, moved=moved, margin=margin, beta_rows=0, tier_in=moved))
-
-    def beta(self, compact, stage, layout, cuts, lanes, lengths):
-        super().beta(compact, stage, layout, cuts, lanes, lengths)
-        for (_, g, _), n in zip(lanes, lengths):
-            self.info[g]["beta_rows"] += int(n)//2
-
-    def finish(self, cache):
-        for lanes, lengths, _, _ in self.jobs:
-            for (_, g, _), n in zip(lanes, lengths):
-                self.info[g]["tier_in"] += int(n)
-        return super().finish(cache)
+            self.info[g].update(owner=owner, moved=moved, margin=margin, tier_in=moved)
