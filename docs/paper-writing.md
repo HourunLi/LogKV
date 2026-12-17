@@ -4,7 +4,7 @@ Method 先介绍语义簇的建立与维护，再介绍簇内层级压缩，最�
 
 ## Logarithmic-Space Intra-Cluster Compression
 
-英文初稿，正文 529 词（不计标题与数学表达式），保留六组公式。主文档需加载 `amsmath` 并定义 `\method`。
+正文保留六组公式，分层定容与合并实现见附录。主文档需加载 `amsmath` 并定义 `\method`。
 
 ```latex
 \subsubsection{Logarithmic-Space Intra-Cluster Compression.}
@@ -22,7 +22,7 @@ Entry $i$ represents $w_i$ tokens. Splitting a block after entry $t$ gives the p
  w_S=\sum_{i\in S}w_i,\qquad
  \bar{\mathbf{x}}_S=\frac{1}{w_S}\sum_{i\in S}w_i\mathbf{x}_i,
 \end{equation}
-where $\mathbf{x}_i$ denotes the post-RoPE key $\mathbf{k}_i$ or the value $\mathbf{v}_i$. We retain the minimum, maximum, and sum of the original token positions. Before softmax, we add $\log w_S$ to the summary's attention logit to account for its token multiplicity.
+where $\mathbf{x}_i$ denotes the post-RoPE key $\mathbf{k}_i$ or the value $\mathbf{v}_i$. Before softmax, we add $\log w_S$ to the summary's attention logit to account for its token multiplicity.
 
 To balance key and value scales, we score splits by normalized reconstruction error
 \begin{equation}
@@ -31,7 +31,7 @@ To balance key and value scales, we score splits by normalized reconstruction er
  \sum_{S\in\mathcal{P}_t}\sum_{i\in S}
  w_i\|\mathbf{x}_i-\bar{\mathbf{x}}_S\|_2^2.
 \end{equation}
-Here $E_x$ is the mass-weighted mean squared norm of the four inputs of type $x$, floored at $10^{-12}$.
+Here $E_x$ is the mass-weighted mean squared norm of the four inputs of type $x$, with a small positive floor $\varepsilon$.
 
 Level~$0$ entries have unit mass. At each private level $\ell$, we enforce $w_i\leq 2^{\ell+1}$. Any pair then has mass at most $2^{\ell+2}$, the limit at level $\ell+1$. We minimize distortion over feasible splits,
 \begin{equation}
@@ -39,7 +39,7 @@ Level~$0$ entries have unit mass. At each private level $\ell$, we enforce $w_i\
  \max_{S\in\mathcal{P}_t}w_S\leq 2^{\ell+2}}}
  \mathcal{D}(t).
 \end{equation}
-Fixed pairwise merging ($2{\mid}2$) is always feasible, so $\mathcal{D}(t^\star)\leq\mathcal{D}(2)$ for each four-entry block. Local optimality guarantees neither a globally optimal partition nor lower attention error for every future query. We break ties in the order $t=2,1,3$ and merge any trailing pair directly. By induction, each entry at level $L-1$ represents at most $2^L$ tokens.
+Fixed pairwise merging ($2{\mid}2$) is always feasible, so $\mathcal{D}(t^\star)\leq\mathcal{D}(2)$ for each four-entry block. Local optimality guarantees neither a globally optimal partition nor lower attention error for every future query. By induction, each entry at level $L-1$ represents at most $2^L$ tokens.
 
 \paragraph{Shared top level.}
 To accommodate uneven cluster growth, all clusters in a KV group share $KB$ slots. Entries retain their cluster identities. When the pool fills, we order each cluster's $n_c$ entries by their earliest token position. Let $w_{c,j}$ denote the mass at rank $j$ in cluster $c$. Across all clusters, we select the adjacent same-cluster pair of least combined mass,
@@ -48,7 +48,7 @@ To accommodate uneven cluster growth, all clusters in a KV group share $KB$ slot
  \arg\min_{\substack{1\leq c\leq K\\1\leq j<n_c}}
  \bigl(w_{c,j}+w_{c,j+1}\bigr).
 \end{equation}
-Since $KB>K$, a pair always exists. Ties favor the earliest pair. We replace the pair with its mass-weighted summary and reuse the freed slot for an entry from any cluster. Shared-level merges preserve total mass without capping individual summaries.
+Since $KB>K$, a pair always exists. We replace the pair with its mass-weighted summary and reuse the freed slot even when the incoming entry belongs to a different cluster. Shared-level merges preserve total mass without capping individual summaries.
 
 \paragraph{Storage bound.}
 We fix $L$ before inference for a context limit $N$. With $W$ recent-window slots and $P$ exact-pool slots, the logical budget per layer and KV group is
@@ -64,10 +64,7 @@ Private compaction preserves mass and halves the entry count, doubling the mean 
 \end{equation}
 We choose the smallest integer $L\geq1$ satisfying $C(L)\geq N-W-P$. Since $C(L+1)=2C(L)+KB$, doubling the target requires at most one additional level. Thus $L$ and $M(N)$ are $O(\log N)$ when $K,B,W,P$ are bounded independently of $N$.
 
-In practice, we cap $L$ at six, limiting private summaries to 64 tokens. Shared-level merges absorb further overflow without additional slots.
-
-\paragraph{Implementation.}
-On CUDA, one Triton kernel fuses split selection and merging at each private level. Another parallelizes shared-level updates across KV groups, with one program per group per sequence. Within a group, insertions proceed sequentially because each can change the minimum-mass pair. Each search scans $KB$ slots in parallel.
+The nominal coverage $C(L)$ guides allocation. If the required depth exceeds the implementation cap, shared-level merges absorb further overflow without additional slots. Appendix~\ref{app:budget} reports the resulting allocations.
 ```
 
 ### 正文与实现的对应关系
@@ -78,15 +75,141 @@ On CUDA, one Triton kernel fuses split selection and merging at each private lev
 | Adaptive merging | 路由和中心用 pre-RoPE key。启用 `post_rope_mean` 时，压缩与读出用 post-RoPE key。$\log w$ 补偿一个摘要代表的 token 数。 | [键的写入与读出](../litgpt/log_kv_cache.py) · [注意力打包](../litgpt/log_kv_pack.py) |
 | 局部误差保证 | 质量上限使固定两两合并始终可行。误差比较限于同一四元组的可行切分，不外推到全局切分或未来查询。 | [select_cuts / apply_cuts](../litgpt/beta_log_kv.py) |
 | Shared top level | 从整个 KV 组的同簇相邻对中选出质量和最小的一对。腾出的槽可给另一簇。共享层不限制单条摘要的质量。 | [_tier_plan](../litgpt/log_kv_shared.py) |
-| Storage bound | $M(N)$ 计算每层每组的逻辑槽数。$C(L)$ 用于推理前定容，不保证实际覆盖量。先按未截断规则推导对数界，再说明实现限制 $L\leq 6$。常驻字节与临时工作区另计。 | [shared_tier_levels](../litgpt/log_kv_int8.py) · [v2 预算](logkv-v2.md) |
-| Implementation | 私有层融合切分与合并。共享层跨组并行，组内依次插入，每次需要合并时并行搜索候选。开销数字需引用同配置的实测结果。 | [Triton 更新](../litgpt/log_kv_updates_triton.py) |
+| Storage bound | $M(N)$ 计算每层每组的逻辑槽数。$C(L)$ 用于推理前定容，不保证实际覆盖量。正文按未截断规则推导对数界，附录说明 $L\leq 6$ 的实现上限。 | [shared_tier_levels](../litgpt/log_kv_int8.py) |
 
-## 下一节 · Dynamic Exact Span Pool（待写）
+## Dynamic Exact Span Pool
 
-从合并后无法还原单个 token 的 K/V 引出精确池。沿用上节的 $P$ 表示精确池的 token 预算。
+正文保留三组公式，采用 [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 的 `novelty_tok` 评分与 `full` 整段置换。每层共享选位，$P=2{,}048$，片段最长 32 个 token，无固定前缀。
 
-1. **划分片段**时说明自然边界和长度上限，交代跨 flush 的未闭合尾段及启用的固定前缀如何占用 $P$。
-2. **片段评分**按主实验配置选用 `cache` 或 `novelty_tok`，说明如何比较新旧片段。当前实现只用其中一种评分。
-3. **维护与替换**按 token 计费、按整段置换。说明旧段保留偏好和换出成本。选中片段逐 token 存入精确池，未选中的新片段和被换出的旧片段才参与归档。Alpha 保持每个 token 的唯一归属，`copy_pool` 则在合并时额外保留副本。
+```latex
+\subsubsection{Dynamic Exact Span Pool.}
 
-从 [Alpha 算法说明](alpha-logkv.md) 核对策略，在 [cut_spans、score_spans、choose_spans](../litgpt/alpha_log_kv.py) 查看分段、评分与置换，在 [_alpha_route_flush](../litgpt/log_kv_cache.py) 核对分流顺序。
+Adaptive merging minimizes local reconstruction error, yet small key perturbations aligned with a future query can substantially alter attention weights. Once tokens are merged, their individual KV pairs cannot be recovered from the resulting summary. \method{} therefore selects spans for exact retention before semantic routing and compression. At inference, each layer reserves $P$ slots for this pool (Appendix~\ref{app:setup}). All KV groups in the layer retain the same positions and store their own KV pairs at cache precision.
+
+\paragraph{Span formation.}
+Token-level selection can separate a number from its unit. We therefore retain contiguous spans as units. At each flush, we split tokens leaving the recent window at natural boundaries, position gaps, or a fixed length limit. An unfinished tail counts toward $P$ and continues across flushes while positions remain contiguous.
+
+\paragraph{Span scoring.}
+Cluster centroids summarize previously archived keys. A key far from every centroid may lose distinctive features when merged. Since a span average can obscure such keys, we use token-level key novelty as a proxy for retention value.
+
+At the start of each flush, we score new and resident spans against the active centroids $\mathcal{C}_g$ of KV group $g$, skipping groups with $\mathcal{C}_g=\emptyset$. For a $d$-dimensional pre-RoPE key $\mathbf{u}_{ig}$, let $E_{ig}=\max(\|\mathbf{u}_{ig}\|_2^2,d\varepsilon)$. Token $i$'s novelty is its normalized squared distance to the nearest centroid,
+\begin{equation}
+ \nu_{ig}=\min_{\mathbf{c}\in\mathcal{C}_g}
+ \frac{[E_{ig}-2\mathbf{u}_{ig}^{\top}\mathbf{c}+\|\mathbf{c}\|_2^2]_+}{E_{ig}},
+\end{equation}
+where $[x]_+=\max(x,0)$ guards against roundoff.
+
+Within each group, averaging the top quarter of token scores highlights distinctive keys while limiting the influence of outliers in longer spans. We then average the two highest group scores to capture novelty concentrated in a few groups. Let $T_m$ average the $m$ largest scores, or all scores if fewer are available. With $m_s=\max(1,\lfloor |s|/4\rfloor)$, we compute
+\begin{equation}
+\begin{aligned}
+ q_g(s)&=T_{m_s}\bigl(\nu_{ig}:i\in s\bigr),\\
+ q(s)&=T_2\bigl(q_g(s):\mathcal{C}_g\ne\emptyset\bigr).
+\end{aligned}
+\end{equation}
+Without active centroids, $q(s)=0$.
+
+\paragraph{Pool maintenance and replacement.}
+We interpret $q(s)$ as estimated value per slot. To reduce turnover as centroids shift, we set $\rho(s)=\gamma q(s)$ with $\gamma>1$ for resident spans that were already closed at the start of the flush. We use $\rho(s)=q(s)$ for all others, including newly completed spans.
+
+We reserve space for any unfinished tail, removing the lowest-scoring closed residents as needed. We then consider each unselected span $s$ once in descending order of $\rho$, admitting it if it fits. Otherwise, we collect closed residents $\mathcal{R}$ in ascending order of $\rho$ until their removal would make room for $s$.
+
+Each span $s$ contributes $|s|\rho(s)$ to the pool's estimated value $U$. Since we evict whole spans, we replace $\mathcal{R}$ with $s$ exactly when
+\begin{equation}
+ \Delta U=|s|\rho(s)-\sum_{r\in\mathcal{R}}|r|\rho(r)>0.
+\end{equation}
+Each accepted swap strictly increases $U$ under the current flush's fixed scores without guaranteeing global optimality.
+
+Only rejected and displaced spans enter the hierarchy. Retained tokens participate in attention with unit mass and RoPE applied at their original positions. Appendix~\ref{app:implementation} specifies the boundary rules, scoring parameters, and reinsertion procedure.
+```
+
+### 正文与实现的对应关系
+
+| 正文 | 修改时需保持的约定 | 源码 |
+| --- | --- | --- |
+| 压缩前分流 | 每层独立决定保留位置。池中每个 token 在缓存精度下保留独立的 K/V，按原位置读出。仅其余 token 进入语义路由，避免重复计入摘要。 | [_alpha_route_flush](../litgpt/log_kv_cache.py) · [read_exact_attention](../litgpt/log_kv_int8.py) |
+| Span formation | 边界由 token 末尾的标点、换行或 EOS 标记。位置中断、长度上限也会闭合片段。未闭合尾段占用同一个 $P$。 | [边界表](../litgpt/tokenizer.py) · [cut_spans](../litgpt/alpha_log_kv.py) |
+| Span scoring | 新旧片段使用更新前的簇中心。先在各组内对片段中新颖度最高的四分之一 token 求均值，再对得分最高的两个有效组求均值。无有效组时得分为零。 | [novelty_tok_scores](../litgpt/alpha_log_kv.py) |
+| Pool maintenance and replacement | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段总分严格比较，换出时多腾出的槽位不折价。固定本次 flush 的得分时，每次接受置换都使 $U$ 严格增加。 | [choose_spans](../litgpt/alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
+
+## Appendix
+
+附录包含实验设置、六档缓存分配表和实现细节。下文已含 `\appendix`，合入主文档时只保留一次声明，并保留正文引用的标签。
+
+```latex
+\appendix
+\section{Appendix}
+\label{app:details}
+
+\subsection{Experimental Setup}
+\label{app:setup}
+
+\paragraph{Continued pretraining.}
+We adapt Qwen3-8B-Base to the compressed cache with $K=12$, $B=740$, and no exact pool ($P=0$). We use packed 256K-token sequences from ProLong with a YaRN scaling factor of eight. Each sequence has a $0.3$ probability of receiving synthetic facts and retrieval questions.
+
+We train for $2{,}000$ AdamW steps with weight decay $0.1$. Each step processes eight sequences, one per eight-GPU Ulysses group. The learning rate increases linearly to $5\times10^{-6}$ over 100 steps, then follows a cosine schedule with a minimum of $3\times10^{-6}$.
+
+\paragraph{Inference.}
+With the adapted weights frozen, we raise the cluster limit to $K=24$ and enable the exact pool with $P=2{,}048$ slots per layer. Both stages use a recent window of $W=2{,}048$ tokens and flush every $2{,}048$ tokens. At evaluation, the YaRN factor is the target length divided by 32K. We reserve $1{,}024$ additional positions for generation.
+
+\subsection{Cache Allocation}
+\label{app:budget}
+
+At each evaluation length, a reference cache with $K=24$, $P=1{,}024$, and $B=364$ sets the resident KV byte limit. We double the pool size and choose the largest integer width $B$ that fits this limit (Table~\ref{tab:cache-allocation}). We recompute the depth for each candidate width because narrower levels can increase the required depth.
+
+\begin{table}[!ht]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\hline
+Length & $N$ & $B$ & $L_{\mathrm{req}}$ & $L$ & $C(L)$ \\
+\hline
+32K  &    33,792 & 350 & 2 & 2 &  42,000 \\
+64K  &    66,560 & 354 & 3 & 3 &  93,456 \\
+128K &   132,096 & 356 & 4 & 4 & 196,512 \\
+256K &   263,168 & 357 & 5 & 5 & 402,696 \\
+512K &   525,312 & 358 & 6 & 6 & 816,240 \\
+1M   & 1,049,600 & 358 & 7 & 6 & 816,240 \\
+\hline
+\end{tabular}
+\caption{Cache allocation and nominal coverage for $K=24$ and $W=P=2{,}048$. The context limit $N$ includes the generation margin. $L_{\mathrm{req}}$ is the smallest depth satisfying $C(L)\geq N-W-P$. We allocate $L=\min(L_{\mathrm{req}},6)$ private levels and one shared level.}
+\label{tab:cache-allocation}
+\end{table}
+
+The six-level cap limits each private summary to $2^6=64$ tokens. Only at 1M does the target $N-W-P=1{,}045{,}504$ exceed the allocated hierarchy's nominal coverage of $816{,}240$ tokens. The shared level accommodates this excess by merging entries while preserving total mass.
+
+\paragraph{Byte accounting.}
+We simulate INT8 quantization during training. At inference, we store 128-dimensional keys and values in both the hierarchy and the pool using one INT8 code per component and one BF16 scale per 32 components. Each KV pair thus occupies 272 bytes per group. Exact retention preserves individual pairs at this precision. The recent window stays at activation precision.
+
+For one sequence and one layer with $G=8$ KV groups, the resident byte counts are
+\[
+\begin{aligned}
+ A_{\mathrm{hier}} &= GK\big[(L+1)(297B+2)+2B\big],\\
+ A_{\mathrm{pool}} &= P(272G+9).
+\end{aligned}
+\]
+The 297 bytes per hierarchy entry include 25 bytes of metadata. Each cluster has a two-byte count per level, and each shared slot has a two-byte cluster tag. All groups share an eight-byte position and a validity byte per pool slot. Fixed buffers cancel in the comparison. Temporary workspaces contribute separately to peak memory.
+
+\subsection{Implementation Details}
+\label{app:implementation}
+
+\paragraph{Hierarchical merging.}
+We set $\varepsilon=10^{-12}$ for both error normalization and novelty scoring. We break ties between splits in the order $t=2,1,3$. At the shared level, ties favor the pair with the earliest starting position. Each summary stores the minimum, maximum, and sum of its original token positions.
+
+One Triton kernel fuses split selection and merging, with one program per block. A second kernel parallelizes shared-level updates across KV groups, with one program per group per sequence. Insertions within a group proceed sequentially because each update can change the lightest pair. Each search scans the $KB$ slots in parallel.
+
+\paragraph{Exact span retention.}
+We close spans at 32 tokens or earlier at sentence-final punctuation, semicolons, newlines, or end-of-sequence markers. We precompute boundary token IDs after stripping trailing spaces, tabs, carriage returns, quotation marks, and closing brackets from each decoded token. A position gap closes the preceding span. No slots are reserved for a fixed prefix.
+
+We set the retention multiplier to $\gamma=1.1$. Ties in $\rho$ favor earlier spans for admission and later spans for eviction. When all scores are zero, candidates can only fill free slots. Displaced tokens can predate entries already in their destination cluster. We restore position order at level~$0$ of each affected cluster and update higher levels only through ordinary promotions.
+```
+
+### 附录与实现的对应关系
+
+| 附录 | 修改时需保持的约定 | 配置与源码 |
+| --- | --- | --- |
+| Experimental Setup | 继续预训练用 $K=12$、$B=740$、$P=0$。Alpha F 在冻结权重上启用 $K=24$、$P=2{,}048$。 | [继续预训练](../exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml) · [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) |
+| Cache Allocation | $N$ 包含 1,024 个生成位置。每档以同长度 $P=1{,}024$、$B=364$ 的常驻字节数为上限，重算深度后取能容纳的最大整数宽度。 | [评测长度](../long_eval_plan.py) · [参考预算](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml) · [逐档宽度](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_cache.yaml) |
+| Byte accounting | 按单序列、单层计算层级缓存和精确池的常驻字节。固定缓冲区在比较中抵消，临时工作区另计入峰值。 | [shared_ladder_bytes](../litgpt/log_kv_int8.py) · [缓存分配](../litgpt/log_kv_cache.py) · [INT8 存储布局](logkv-v2.md) |
+| Hierarchical merging | 私有层融合切分与合并。共享层跨组并行，组内依次插入，每次需要合并时并行搜索候选。开销数字需引用同配置的实测结果。 | [Triton 更新](../litgpt/log_kv_updates_triton.py) |
+| Exact span retention | 同分时优先接纳较早片段、换出较晚片段。延迟归档时仅重排受影响簇的第 0 层，上层按正常进位更新。 | [choose_spans](../litgpt/alpha_log_kv.py) · [_alpha_commit_joins](../litgpt/log_kv_cache.py) |
