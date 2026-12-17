@@ -10,15 +10,15 @@ from pathlib import Path
 import logkv_phase3 as phase3
 import logkv_phase33 as phase33
 import phase34a
-from logkv_phase2 import ORDERS, SOURCES, arm_configs, bg, gate, p1, pair_inputs, require
+from logkv_phase2 import ORDERS, SOURCES, arm_configs, bg, gate, p1, pair_prompts, require
 from logkv_phase26 import METRICS, WIDTH, occupancy
 
 
-def check_replay(folder, data):
+def check_replay(folder, data, prefix="phase34a"):
     """Require both supplied CSVs to match the complete replay, including all layer sums."""
     lanes, totals = phase34a.replay_all(data)
     for name, rows in (("lanes", lanes), ("paired", totals)):
-        with (folder / f"phase34a_{name}.csv").open(encoding="utf-8-sig", newline="") as fp:
+        with (folder / f"{prefix}_{name}.csv").open(encoding="utf-8-sig", newline="") as fp:
             actual = list(csv.DictReader(fp))
         require(len(actual) == len(rows), f"incomplete Phase 3.4a {name}")
         for i, (row, recorded) in enumerate(zip(rows, actual)):
@@ -33,7 +33,7 @@ def prepare(ref, replay, root, tokenizer):
     data = phase34a.reference(ref)
     check_replay(replay, data)
     old = p1.read(ref / "boundaries.json")
-    prompts, _ = pair_inputs(old, tokenizer)
+    prompts = pair_prompts(old, tokenizer, 1)
     cfg = arm_configs(old["config"], root / "winner.json")["B"]
     common = {k: old[k] for k in ("checkpoint_dir", "tokenizer_dir", "arch_name", "config_overrides",
                                   "eval_prefill_chunk")}
@@ -45,7 +45,7 @@ def prepare(ref, replay, root, tokenizer):
     # Phase 3 checks cover B/G. Pin the additional H reference for offline report regeneration.
     p1.write(root / "boundaries.json", dict(old, phase="3.4b", config=cfg, reference=str(ref),
              replay=str(replay), held_sha256=sha256((ref / "held.jsonl").read_bytes()).hexdigest()))
-    return prompts[:4], dict(common, **cfg)
+    return prompts, dict(common, **cfg)
 
 
 def worker(seq, root, prompts, model_args):
@@ -134,11 +134,12 @@ def passes(row):
     return all(row["W_J-B_total_"+q] < 0 and row["M_J-B_total_"+q] <= 0 for q in "kv")
 
 
-def summary(by_key, means):
+def summary(by_key, means, pair=1):
     def kv(r, prefix):
         return "/".join(f"{r[prefix+q]*1e6:+.1f}" for q in "kv")
 
-    lines = ["Phase 3.4b | Pair 1 | B matched 36 layers | J matched G routing and 3.4a counts on 5 layers",
+    phase = "3.4b" if pair == 1 else "3.5"
+    lines = [f"Phase {phase} | Pair {pair} | B matched 36 layers | J matched G routing and 3.4a counts on 5 layers",
              "Cumulative NMSE delta x1e6 K/V on B inputs, negative favors J",
              "f7 prefix J-G J-B | " + " | ".join(
                  f"{doc} " + " ".join(kv(by_key[s, 'ALL5', -1], a+"_total_") for a in ("J-G", "J-B"))
@@ -155,7 +156,13 @@ def summary(by_key, means):
         merges = "->".join(f"{r[a+'_beta_prefix']}/{r[a+'_tier_prefix']}" for a in ("G", "J"))
         lines.append(f"{doc} | {deltas} | {kv(r, 'J-G_prefix_')} {kv(r, 'J-G_suffix_')} | "
                      f"{r['gain']:+d} | {merges} | {r['J_cache_bytes']}")
-    lines.append("Pair 1 d6 J-B, both switch < 0 and both mixed <= 0 | " + ("PASS" if passes(means[-1]) else "FAIL"))
+    if pair == 2:
+        lines.append("d6 K/V | G-B J-G J-B total")
+        for key, label in (("W", "switch"), ("C", "control"), ("M", "mixed")):
+            lines.append(label + " | " + " ".join(kv(means[-1], key+"_"+arm+"_total_")
+                                                  for arm in ("G-B", "J-G", "J-B")))
+    verdict = "PASS" if passes(means[-1]) else "FAIL"
+    lines.append(f"Pair {pair} d6 J-B, both switch < 0 and both mixed <= 0 | {verdict}")
     return "\n".join(lines)+"\n"
 
 
@@ -165,21 +172,30 @@ def report(root):
             == meta["held_sha256"], "wrong phase or changed H reference")
     data = phase33.validate(root, phase34b=True)
     replay = check_replay(root, data)
+    write_report(root, data, replay, pair=1)
+
+
+def write_report(root, data, replay, pair):
+    prefix = "phase34b" if pair == 1 else "phase35"
+    deltas = ("G-B", "J-G", "J-B")
+    if data[3] is not None:
+        deltas = ("H-B", "G-H", *deltas)
     split = phase3.policy_rows(root, data[1], "split")
     by_key, contrasts = {}, []
     for s in range(4):
         layers = [paired(data, split, replay, s, layer) for layer in p1.LAYERS]
         for rows in zip(*layers):
             for row in (*rows, phase33.aggregate(rows)):
+                row["pair"] = pair
                 by_key[s, row["layer"], row["d"]] = row
     for layer in (*p1.LAYERS, "ALL5"):
         for d in range(7):
             rows = [by_key[s, layer, d] for s in range(4)]
-            contrasts.extend(phase33.contrasts(rows, ("H-B", "G-H", "G-B", "J-G", "J-B")))
-    text = summary(by_key, [r for r in contrasts if r["layer"] == "ALL5" and r["order"] == "mean"])
-    gate.save(root, "phase34b_paired.csv", list(by_key.values()))
-    gate.save(root, "phase34b_contrasts.csv", contrasts)
-    (root / "phase34b_report.txt").write_text(text, encoding="utf-8")
+            contrasts.extend(phase33.contrasts(rows, deltas))
+    text = summary(by_key, [r for r in contrasts if r["layer"] == "ALL5" and r["order"] == "mean"], pair)
+    gate.save(root, f"{prefix}_paired.csv", list(by_key.values()))
+    gate.save(root, f"{prefix}_contrasts.csv", contrasts)
+    (root / f"{prefix}_report.txt").write_text(text, encoding="utf-8")
     print(text, end="")
 
 

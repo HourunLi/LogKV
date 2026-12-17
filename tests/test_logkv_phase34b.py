@@ -78,10 +78,10 @@ def test_ordered_transfer_and_shared_overflow():
     assert tier_merges == 99
 
 
-def split_worker(ref, root, s):
+def split_worker(ref, root, s, *, offset=0):
     dst = root / f"gpu{s}"
-    shutil.copytree(ref / f"gpu{s}", dst, ignore=shutil.ignore_patterns("held.jsonl"))
-    rows = [r for r in p1.records(ref, "delayed") if r["seq"] == s]
+    shutil.copytree(ref / f"gpu{s+offset}", dst, ignore=shutil.ignore_patterns("held.jsonl", "delayed.jsonl"))
+    rows = [r for r in p1.records(root, "delayed") if r["seq"] == s]
     for r in rows:  # Saved in sequence, layer, group, flush order.
         f = r["flush"]
         if not f:

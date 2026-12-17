@@ -100,13 +100,13 @@ def analyze(root):
 
 
 def replay_all(data):
-    """Reuse the same reference arithmetic when checking the real Phase 3.4b ladder."""
+    """Replay one pair on local sequence IDs. Only Pair 1 has a recorded H arm."""
     _, prod, delayed, _ = data
     lanes, totals = [], []
     for s, doc in enumerate(ORDERS):
         by_flush = [[] for _ in range(15)]
         for layer in p1.LAYERS:
-            # Reuse Phase 3.3 schedule, mass, energy and tier checks on all three recorded arms.
+            # Check schedule, mass, energy and tier counts on all available arms.
             list(phase33.paired(*data, s, layer))
             groups = []
             for group in range(8):

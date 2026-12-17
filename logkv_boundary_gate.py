@@ -247,7 +247,7 @@ def prefill(root, jobs, model_args):
         for seq, ids in jobs:
             label = f"pair{seq // 4 + 1}"
             if os.getenv("LOGKV_P1_PHASE34B") == "1":
-                label += "_B+J"
+                label = f"pair{os.getenv('LOGKV_P1_J_PAIR', '1')}_B+J"
             elif os.getenv("LOGKV_P1_PHASE33") == "1":
                 label += "_B+H"
             elif os.getenv("LOGKV_P1_PHASE3") == "1":
@@ -302,15 +302,15 @@ def storage(r):
     return result
 
 
-def load(root, *, phase2=False, phase26=False, phase3=False, phase33=False, phase34b=False):
+def load(root, *, phase2=False, phase26=False, phase3=False, phase33=False, phase34b=False, phase35=False):
     meta = p1.read(root / "boundaries.json")
-    nseq = 4 if phase26 or phase33 or phase34b else 8
+    nseq = 4 if phase26 or phase33 or phase34b or phase35 else 8
     expected = 3.3 if phase33 else 3 if phase3 else 2.6 if phase26 else 2 if phase2 else None
-    if phase34b:
-        expected = "3.4b"
+    if phase34b or phase35:
+        expected = 3.5 if phase35 else "3.4b"
     require(meta.get("phase") == expected, "wrong report entry point")
     phase2 = phase2 or phase26
-    phase3 = phase3 or phase33 or phase34b
+    phase3 = phase3 or phase33 or phase34b or phase35
     seqs = meta["sequences"]
     require(len(seqs) == nseq and meta["flush_tokens"] == FLUSH, "invalid crossed sequences")
     require(
@@ -318,8 +318,9 @@ def load(root, *, phase2=False, phase26=False, phase3=False, phase33=False, phas
         "prompt hash or order mismatch",
     )
     for i, s in enumerate(seqs):
+        pair = 2 if phase35 else 1 if phase2 else 1 + i // 4
         require(
-            (s["seq"], s["pair"], s["order"], s["boundaries"]) == (i, 1 if phase2 else 1 + i // 4, ORDERS[i % 4], [CUT]),
+            (s["seq"], s["pair"], s["order"], s["boundaries"]) == (i, pair, ORDERS[i % 4], [CUT]),
             f"invalid boundary/order seq={i}",
         )
     scales = p1.read(root / "winner.json")["s_h"]

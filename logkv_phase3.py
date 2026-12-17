@@ -64,8 +64,8 @@ def collect(args):
     bg.merge_workers(root, phase3=True)
 
 
-def validate(root, *, phase33=False, phase34b=False):
-    events, ladder = bg.load(root, phase3=not (phase33 or phase34b), phase33=phase33, phase34b=phase34b)
+def validate(root, *, phase33=False, phase34b=False, phase35=False):
+    events, ladder = bg.load(root, phase3=True, phase33=phase33, phase34b=phase34b, phase35=phase35)
     hashes = p1.read(root / "reference.json")
     for layer in range(36):
         for i, e in enumerate(events[layer]):

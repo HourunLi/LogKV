@@ -27,26 +27,36 @@ def source_tokens(doc, tokenizer):
     return tokenizer.encode(text, bos=False, eos=False, max_length=LENGTH).tolist()
 
 
-def pair_inputs(reference, tokenizer):
+def pair_prompts(reference, tokenizer, pair):
     """Resolve only the two originally selected documents, never repeat selection."""
     halves = {}
-    for name in ("1A", "1B"):
+    for name in (f"{pair}A", f"{pair}B"):
         doc = reference["sources"][name]
         ids = source_tokens(doc, tokenizer)
         halves[name] = ids[:CUT], ids[CUT:]
         require(len(ids) == LENGTH and list(map(bg.digest, halves[name])) == doc["hashes"],
                 f"source span hash mismatch {name}")
-    prompts, seqs = [], []
+    prompts = []
+    for i, order in enumerate(ORDERS, start=4*(pair-1)):
+        s = reference["sequences"][i]
+        a, b = (f"{pair}{x}" for x in order)
+        ids = halves[a][0] + halves[b][1]
+        require((s["seq"], s["pair"], s["order"], s["boundaries"], s["sha256"])
+                == (i, pair, order, [CUT], bg.digest(ids))
+                and s["documents"] == [{"id": a, "start": 0}, {"id": b, "start": CUT}],
+                f"reference prompt mismatch {order}")
+        prompts.append(ids)
+    return prompts
+
+
+def pair_inputs(reference, tokenizer):
+    prompts = pair_prompts(reference, tokenizer, 1)
+    seqs = []
     for arm in ARMS:
         for i, order in enumerate(ORDERS):
             s = reference["sequences"][i]
-            a, b = ["1" + x for x in order]
-            ids = halves[a][0] + halves[b][1]
-            require((s["seq"], s["pair"], s["order"], s["boundaries"], s["sha256"])
-                    == (i, 1, order, [CUT], bg.digest(ids)), f"reference prompt mismatch {order}")
             seqs.append(dict(s, seq=len(seqs), arm=arm, label=f"pair1_{arm}_{order}"))
-            prompts.append(ids)
-    return prompts, seqs
+    return prompts * len(ARMS), seqs
 
 
 def arm_configs(config, table):

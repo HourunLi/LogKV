@@ -3,11 +3,12 @@ import argparse
 import json
 import os
 from hashlib import sha256
+from itertools import repeat
 from pathlib import Path
 from statistics import mean
 
 import logkv_phase3 as phase3
-from logkv_phase2 import FLUSH, LENGTH, ORDERS, SOURCES, arm_configs, bg, gate, p1, pair_inputs, require
+from logkv_phase2 import FLUSH, LENGTH, ORDERS, SOURCES, arm_configs, bg, gate, p1, pair_prompts, require
 from logkv_phase26 import METRICS
 
 
@@ -20,8 +21,8 @@ def fingerprint(row):
     return sha256(json.dumps(row, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def prepare(ref, root, tokenizer):
-    """Validate the source before spawning. Keep just Pair 1 so report works offline."""
+def read_pair(ref, root, tokenizer, pair):
+    """Select one Phase 3 pair. Only the worker-local sequence number changes."""
     require(not root.exists() and not root.is_relative_to(ref), "choose a new directory outside the Phase 3 input")
     old = p1.read(ref / "boundaries.json")
     require(old.get("phase") == 3 and old["eval_prefill_chunk"] == LENGTH, "expected Phase 3 32K reference")
@@ -31,28 +32,44 @@ def prepare(ref, root, tokenizer):
     require(cfg["log_kv_B_prime"] == 370 and not cfg.get("log_kv_alpha_exact_tokens")
             and cfg.get("log_kv_seg_gap_max") is None and common["config_overrides"]["block_size"] == 33792,
             "expected unsegmented Phase 3 K24/P1024")
-    prompts, _ = pair_inputs(old, tokenizer)
+    prompts = pair_prompts(old, tokenizer, pair)
     events, prod, delayed = phase3.validate(ref)
-    for s in range(4):
-        for layer in p1.LAYERS:
-            # Check both schedules and per-tier occupancy before paying for another forward.
-            list(phase3.trajectory(events, prod, delayed, s, layer))
-    hashes = [[e["assignment_sha256"] for e in events[l][:60]] for l in range(36)]
+    start = 4*(pair-1)
+    sequences = [dict(old["sequences"][start+s], seq=s) for s in range(4)]
+    meta = dict(reference=str(ref), gpus=4, config=cfg, flush_tokens=FLUSH, sequences=sequences,
+                sources={k: old["sources"][k] for k in (f"{pair}A", f"{pair}B")}, **common)
+    events = {l: rows[start*15:(start+4)*15] for l, rows in events.items()}
+
+    def local(rows):
+        return {(s-start, l, g, f): dict(row, seq=s-start)
+                for (s, l, g, f), row in rows.items() if start <= s < start+4}
+
+    return prompts, dict(common, **cfg), meta, (events, local(prod), local(delayed))
+
+
+def save_pair(root, meta, data):
+    """Keep B hashes and actual G records so reporting needs no model or source directory."""
+    events, prod, delayed = data
     root.mkdir(parents=True)
-    p1.write(root / "winner.json", p1.read(ref / "winner.json"))
-    p1.write(root / "reference.json", hashes)
-    p1.write(root / "boundaries.json", dict(phase=3.3, reference=str(ref), gpus=4, config=cfg,
-             flush_tokens=FLUSH, sequences=old["sequences"][:4],
-             sources={k: old["sources"][k] for k in ("1A", "1B")}, **common))
-    # B is replayed by the model. G is reused directly, with no extra G replica.
+    p1.write(root / "winner.json", p1.read(Path(meta["reference"]) / "winner.json"))
+    p1.write(root / "reference.json", [[e["assignment_sha256"] for e in events[l]] for l in range(36)])
+    p1.write(root / "boundaries.json", meta)
     checks = []
     with (root / "delayed.jsonl").open("x") as out:
         for key in sorted(prod):
-            if key[0] < 4:
-                print(json.dumps(delayed[key], allow_nan=False), file=out)
-                checks.append([fingerprint(prod[key]), fingerprint(delayed[key])])
+            print(json.dumps(delayed[key], allow_nan=False), file=out)
+            checks.append([fingerprint(prod[key]), fingerprint(delayed[key])])
     p1.write(root / "phase3_checks.json", checks)
-    return prompts[:4], dict(common, **cfg)
+
+
+def prepare(ref, root, tokenizer):
+    prompts, model_args, meta, data = read_pair(ref, root, tokenizer, 1)
+    for s in range(4):
+        for layer in p1.LAYERS:
+            # Check both schedules and per-tier occupancy before paying for another forward.
+            list(phase3.trajectory(*data, s, layer))
+    save_pair(root, dict(meta, phase=3.3), data)
+    return prompts, model_args
 
 
 def collect(args):
@@ -73,15 +90,19 @@ def collect(args):
     bg.merge_workers(root, phase33=True)
 
 
-def validate(root, *, phase34b=False):
-    events, prod, delayed = phase3.validate(root, phase33=not phase34b, phase34b=phase34b)
-    held = phase3.policy_rows(root, prod, "held")
+def check_reference(root, prod, delayed):
     checks = p1.read(root / "phase3_checks.json")
     require(len(checks) == len(prod), "incomplete Phase 3 checks")
     for key, (b, g) in zip(sorted(prod), checks):
         require(fingerprint(prod[key]) == b, f"B ladder differs from Phase 3 {key}")
         require(fingerprint(delayed[key]) == g, f"saved G differs from Phase 3 {key}")
-        h = held[key]
+
+
+def validate(root, *, phase34b=False):
+    events, prod, delayed = phase3.validate(root, phase33=not phase34b, phase34b=phase34b)
+    check_reference(root, prod, delayed)
+    held = phase3.policy_rows(root, prod, "held")
+    for key, h in held.items():
         if key[3] < 8:
             require(h == delayed[key], f"H/G prefix mismatch {key}")
         require(h["active"] == 23 and h["counts"][23] == 0
@@ -91,14 +112,16 @@ def validate(root, *, phase34b=False):
 
 def paired(events, prod, delayed, held, seq, layer):
     g_rows = phase3.trajectory(events, prod, delayed, seq, layer)
-    h_rows = phase3.trajectory(events, prod, held, seq, layer, held=True)
+    h_rows = phase3.trajectory(events, prod, held, seq, layer, held=True) if held is not None else repeat(None)
     for g, h in zip(g_rows, h_rows):
         row = {k: v for k, v in g.items() if not k.startswith("delta_") and k != "changed"}
-        row.update({k: v for k, v in h.items() if k.startswith("H_")})
-        row.update(G_changed=g["changed"], H_changed=h["changed"])
+        row["G_changed"] = g["changed"]
+        if h is not None:
+            row.update({k: v for k, v in h.items() if k.startswith("H_")})
+            row["H_changed"] = h["changed"]
         for name in METRICS:
             if "B_"+name in row:
-                for a, b in ("HB", "GH", "GB"):
+                for a, b in (("HB", "GH", "GB") if h is not None else ("GB",)):
                     row[a+"-"+b+"_"+name] = row[a+"_"+name] - row[b+"_"+name]
         yield row
 
