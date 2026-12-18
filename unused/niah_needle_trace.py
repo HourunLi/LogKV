@@ -46,6 +46,8 @@ on all 64 D19 prompts. Only the top sequence by mean log probability is scored.
 per task, excluding both D13 and D19 by prompt hash.
 --d26-from D23.jsonl replays all 64 prompts under P3, comparing standard
 beam 2 with a greedy path reserved within the same two live slots.
+--d28b-from D26.jsonl traces only anchored P3 on the 16 changed prompts
+and two Multivalue controls, using archived standard Beam as the reference.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -1198,7 +1200,7 @@ def admission_archive(args):
         return sources[0]
     for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
                  "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from", "d21_from", "d22b_from",
-                 "d26_from"):
+                 "d26_from", "d28b_from"):
         if path := getattr(args, name, None):
             return path
     return None
@@ -1209,7 +1211,7 @@ def build_lm(args):
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
         ev._load_yaml_config(os.path.join(os.getcwd(), args.config), args.checkpoint or "") or {}))
     d19 = getattr(args, "d19_from", None)
-    replay = any(getattr(args, key, None) for key in ("d21_from", "d22b_from", "d23_from", "d26_from"))
+    replay = any(getattr(args, key, None) for key in ("d21_from", "d22b_from", "d23_from", "d26_from", "d28b_from"))
     ruler_report = getattr(args, "d15_from", None) or d19
     if ruler_report:
         cfg["tokenizer_dir"] = args.hf_tokenizer or args.d15_tokenizer or cfg.get("tokenizer_dir")
@@ -2591,6 +2593,8 @@ def main():
     p.add_argument("--max-new", type=int, default=None)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d28b-from", metavar="D26.jsonl",
+                      help="trace Greedy interventions and original Beam paths on 18 archived P3 prompts")
     mode.add_argument("--d26-from", metavar="D23.jsonl",
                       help="all 64 D23 prompts, P3 only, standard beam 2 vs greedy-anchored beam 2")
     mode.add_argument("--d23-from", nargs=2, metavar=("D19.jsonl", "P3_REPORT_OR_DIRECTORY"),
@@ -2638,7 +2642,7 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
-    replay_multi = args.d21_from or args.d22b_from or args.d26_from
+    replay_multi = args.d21_from or args.d22b_from or args.d26_from or args.d28b_from
     fresh_multi = args.d19_from or args.d23_from
     if args.length is None:
         args.length = 131072 if fresh_multi or replay_multi else 32768

@@ -75,20 +75,24 @@ def load_d19(path):
 
 def load_d23(path):
     """Check P3 references for reproducibility. D26 never selects prompts by their scores."""
-    rows = _load_archive(path, "D23")
+    return load_p3_archive(path, "D23", ("beam2", "greedy"))
+
+
+def load_p3_archive(path, label, methods):
+    rows = _load_archive(path, label)
     for r in rows:
         key = (r["task"], r["index"])
         if r["P3"]["swap_policy"] != POLICIES["P3"] or r.get("beam_width") != 2 or r.get("length_penalty") != 1.0:
-            raise ValueError(f"{key}: expected D23 P3, width 2 and length penalty 1")
+            raise ValueError(f"{key}: expected {label} P3, width 2 and length penalty 1")
         if r.get("seed") is None or not 0.9 * r["length"] <= r["tokens"] <= r["length"]:
-            raise ValueError(f"{key}: expected a D23 seed and a full-length prompt")
+            raise ValueError(f"{key}: expected a {label} seed and a full-length prompt")
         if not all(v and v in r["prompt"] for v in r["target"]):
-            raise ValueError(f"{key}: missing D23 target in prompt")
-        for name in ("beam2", "greedy"):
+            raise ValueError(f"{key}: missing {label} target in prompt")
+        for name in methods:
             out = r["P3"][name]
             if (not 1 <= len(out["token_ids"]) == out["generated_tokens"] <= r["max_new"]
                     or out["hits"] != [v for v in r["target"] if v in out["generated"]]):
-                raise ValueError(f"{key}: D23 P3 {name} length/hits mismatch")
+                raise ValueError(f"{key}: {label} P3 {name} length/hits mismatch")
     return rows
 
 
@@ -504,17 +508,24 @@ def run(args, rank, world_size, build_lm):
     out = Path(args.out)
     tmp = out.with_suffix(".partial")
     path = out.with_suffix(".summary.json")
+    d28b = getattr(args, "d28b_from", None)
     d26 = getattr(args, "d26_from", None)
     d22b = getattr(args, "d22b_from", None)
-    if d26 or d22b:
+    if d28b:
+        from unused import niah_d28b
+
+        label, load = "D28-B", niah_d28b.select_prompts
+    elif d26 or d22b:
         from unused import niah_d22b
-    label = "D26" if d26 else "D22-B" if d22b else "D21"
-    source_path = d26 or d22b or args.d21_from
+
+        label, load = ("D26", load_d23) if d26 else ("D22-B", load_d19)
+    else:
+        label, load = "D21", select_prompts
+    source_path = d28b or d26 or d22b or args.d21_from
     if Path(source_path).resolve() in {f.resolve() for f in (out, tmp, path)} or out in (tmp, path):
         raise ValueError(f"{label} must not overwrite its source or summary")
     shards = None
     if rank == 0:
-        load = load_d23 if d26 else load_d19 if d22b else select_prompts
         selected = load(source_path)
         print(label, Counter(r["task" if d26 or d22b else "cohort"] for r in selected), flush=True)
         # Empty ranks still participate in checkpoint and tokenizer resolution.
@@ -532,7 +543,9 @@ def run(args, rank, world_size, build_lm):
     results = []
     for i, source in enumerate(local):
         print(f"{label} rank {rank} {source.get('cohort', '')} {source['task']} #{source['index']}", flush=True)
-        if d26 or d22b:
+        if d28b:
+            results.append(niah_d28b.replay(lm, source, rank))
+        elif d26 or d22b:
             results.append(niah_d22b.replay(lm, source, rank, i, d26=bool(d26)))
         else:
             results.append(replay(lm, source))
@@ -553,10 +566,14 @@ def run(args, rank, world_size, build_lm):
         for row in rows:
             f.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
     tmp.replace(out)
-    summary = niah_d22b.summarize(rows, label) if d26 or d22b else summarize(rows)
-    if d26:
-        summary.update(
-            d23_from=str(source_path), checkpoint=rows[0]["checkpoint"], beam_width=2, length_penalty=1.0, **SETTINGS
-        )
+    if d28b:
+        summary = niah_d28b.summarize(rows)
+    elif d26 or d22b:
+        summary = niah_d22b.summarize(rows, label)
+    else:
+        summary = summarize(rows)
+    if d26 or d28b:
+        summary["d26_from" if d28b else "d23_from"] = str(source_path)
+        summary.update(checkpoint=rows[0]["checkpoint"], beam_width=2, length_penalty=1.0, **SETTINGS)
     path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf8")
     print(f"Saved {out} and {path}")

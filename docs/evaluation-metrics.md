@@ -244,6 +244,32 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
   `forwards` 逐路径累计实际单 token 解码前向，首 token 来自 prefill，每题每组最多 254 次。
   `prefill_runs` 与 `total_prefill_s` 按实际执行计，共用的 prefill 只计一次。两组分别报告解码耗时及配对差值。
 
+### D28-B 追踪 P3 强制保留 Greedy 的代价
+
+从完整 D26 JSONL 校验 64 个 prompt 的哈希、任务、配置和 checkpoint，按命中数变化选出 10 题改善、
+6 题退化，另取 Multivalue #12、#30 作为错值对照。每题只做一次 prefill，重放同一套保留 Greedy 的 Beam 2。
+标准 Beam 第一名直接读取 D26 的生成 token。样本按结果筛选，只用于解释路径变化。
+
+```bash
+bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
+  --master_addr=127.0.0.1 --master_port=29628 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml \
+  --d28b-from d26_p3_beam2_vs_anchored_beam2_8b_k24_p2048_128k_64.jsonl \
+  --out d28b_p3_interventions_8b_k24_p2048_128k_18.jsonl
+```
+
+- 生成步从 1 开始。`interventions` 逐次记录受保护前缀、父路径累计对数概率和当前 token 条件对数概率。
+  `live` 的 `cost` 为同一步被挤出路径减去 Greedy 路径的累计对数概率，单位为 nat。补交 `eos` 时没有活跃路径被挤出，
+  `cost` 留空，`eos_cutoff_gap` 单列当步全局第二名与 EOS 的分差。
+- `reference_path.first_missing_step` 追踪标准 Beam 获胜序列首次离开活跃及完成候选的步数。
+  `direct_swap` 表示当步直接挤掉该前缀，`ordinary_prune` 表示强制干预前已落选。另列早停、完成候选被挤出和保留到最后的情况。
+- `winner_ancestor` 和 `runner_up_ancestor` 按完整 token 前缀判断，可以同时为真。`first_absent_step` 为首次没有任何后代的步数。
+  `targets` 每题每目标只记一次，按最终第一名相对标准第一名判定救回和退化。两名候选分别记录目标首次出现时及之前、
+  属于该候选祖先的首次和末次干预。`new_wrong7` 对第一名新增的非目标七位数逐题去重，保留出现次数。
+  前缀关系只表示关联，无法证明移除一次干预后的结果。
+- 同名 `.summary.json` 按三组和总计汇总。两名候选、Greedy 路径、干预步或前向次数未复现 D26 的题保留明细，
+  列入 `mismatches`，不计入汇总。代价按活跃置换次数统计，目标贡献按题和目标去重。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

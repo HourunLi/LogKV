@@ -25,7 +25,7 @@ def greedy(lm, first, pos, limit):
     return dict(token_ids=ids, forwards=len(ids) - 1)
 
 
-def beam_search(first, eos, limit, advance, *, keep_greedy=False):
+def beam_search(first, eos, limit, advance, *, keep_greedy=False, observer=None):
     """Expand by cumulative log probability. Finalize by its mean over generated tokens (including EOS)."""
     live = [([], 0.0)]
     logits = [first]
@@ -54,6 +54,8 @@ def beam_search(first, eos, limit, advance, *, keep_greedy=False):
                 continuing.append((ids, score))
                 if len(children) == 2:
                     break
+        if observer is not None:
+            observer.proposed(continuing, finished)
         if anchor is not None:
             token = greedy_token.item()
             greedy_ids.append(token)
@@ -62,6 +64,8 @@ def beam_search(first, eos, limit, advance, *, keep_greedy=False):
                 # and resume ordinary search. At the cap a lower-ranked child cannot win.
                 if step + 1 < limit and anchor * scores.size(1) + token not in indices[:2]:
                     score = scores[anchor, token].item()
+                    if observer is not None:
+                        observer.forced("eos", live, logp, scores, (anchor, token), divmod(indices[1], scores.size(1)))
                     finished.append(dict(token_ids=greedy_ids, logprob=score, mean_logprob=score / len(greedy_ids)))
                     forced_steps.append(step + 1)
                 anchor = None
@@ -69,15 +73,21 @@ def beam_search(first, eos, limit, advance, *, keep_greedy=False):
         del finished[2:]
         # Even a suffix of probability one cannot beat this bound at the length cap.
         if not children or (len(finished) == 2 and continuing[0][1] / limit <= finished[-1]["mean_logprob"]):
+            if observer is not None:
+                observer.selected([], finished)
             break
         if anchor is not None:
             child = (anchor, greedy_ids[-1])
             if child not in children:
                 # The best continuation stays first, so the same stopping bound applies.
+                if observer is not None:
+                    observer.forced("live", live, logp, scores, child, children[-1])
                 children[-1] = child
                 continuing[-1] = (greedy_ids.copy(), scores[child].item())
                 forced_steps.append(step + 1)
             anchor = children.index(child)
+        if observer is not None:
+            observer.selected(continuing, finished)
         live = continuing
         logits = advance(children)
         forwards += len(children)
@@ -169,10 +179,10 @@ class BeamCache:
         return logits
 
 
-def beam2(lm, first, pos, limit, *, keep_greedy=False):
+def beam2(lm, first, pos, limit, *, keep_greedy=False, observer=None):
     branches = BeamCache(lm, pos)
     try:
-        return beam_search(first, lm.tokenizer.eos_id, limit, branches, keep_greedy=keep_greedy)
+        return beam_search(first, lm.tokenizer.eos_id, limit, branches, keep_greedy=keep_greedy, observer=observer)
     finally:
         # Rewind/reset must see the original buffers, including any real flush.
         for a, c in zip(branches.layers, branches.original):
