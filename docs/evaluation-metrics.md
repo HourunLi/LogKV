@@ -221,6 +221,29 @@ Multivalue 和 Multiquery 分别使用种子 2301、2302，各生成 32 条 128K
 同名 `.summary.json` 记录排除数和重合数，按任务与总体汇总目标总召回、四目标全中率、救回与退化、
 错误数字、重复次数、prefill 和解码时间、显存峰值与增量。新题没有 D19 的 Greedy 参照，不计算 `d19_mismatches`。
 
+### D26 固定两条活跃路径的 P3 解码对照
+
+读取 D23 原始 JSONL，按哈希核对 Multivalue、Multiquery 各 32 题和同一 checkpoint。
+沿用 P3 的 128K、K24、B′356、P2048、`novelty_tok`、span32 和 2K Recent。
+每题在同一张卡上实测两组，交替先后顺序。沿用 D22-B 的 prefill 复用和缓存隔离方式。
+
+```bash
+bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
+  --master_addr=127.0.0.1 --master_port=29626 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml \
+  --d26-from d23_p3_vs_d18_greedy_vs_beam2_8b_k24_p2048_128k_64.jsonl \
+  --out d26_p3_beam2_vs_anchored_beam2_8b_k24_p2048_128k_64.jsonl
+```
+
+- `P3.beam2` 运行标准 Beam 2。`P3.anchored_beam2` 用当前 Greedy 路径的 logits 取 argmax。
+  若该延续落选，用它替换第二条活跃路径，保留累计对数概率最高的另一条。Greedy 生成 EOS 后进入完成候选排序，
+  释放的槽位恢复常规搜索。两组均按含 EOS 的平均生成 token 对数概率选一条，最多 128 步，沿用原早停上界。
+- `forced_steps` 记录干预步（从 1 开始，含补交的 EOS）。`greedy_complete` 为假时，搜索提前结束，
+  只比对已走过的 Greedy 前缀。D23 归档输出仅供复现检查，汇总单列标准 Beam 与 Greedy 的不匹配题号。
+- 同名 `.summary.json` 按任务及合计报告目标召回率、全中率、救回与退化、错误数字、重复及显存。
+  `forwards` 逐路径累计实际单 token 解码前向，首 token 来自 prefill，每题每组最多 254 次。
+  `prefill_runs` 与 `total_prefill_s` 按实际执行计，共用的 prefill 只计一次。两组分别报告解码耗时及配对差值。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

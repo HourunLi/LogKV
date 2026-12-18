@@ -1,9 +1,10 @@
-"""Paired greedy and width-two decoding on D19 prompts (D22-B) or fresh prompts (D23)."""
+"""Paired decoding on D19 prompts (D22-B), fresh prompts (D23) or archived D23 prompts (D26)."""
 
 from __future__ import annotations
 
 import time
 from copy import deepcopy
+from functools import partial
 from statistics import mean, median
 
 import torch
@@ -24,19 +25,25 @@ def greedy(lm, first, pos, limit):
     return dict(token_ids=ids, forwards=len(ids) - 1)
 
 
-def beam_search(first, eos, limit, advance):
+def beam_search(first, eos, limit, advance, *, keep_greedy=False):
     """Expand by cumulative log probability. Finalize by its mean over generated tokens (including EOS)."""
     live = [([], 0.0)]
     logits = [first]
     finished = []
     forwards = 0
+    anchor = 0 if keep_greedy else None
+    greedy_ids, forced_steps = [], []
     for step in range(limit):
         logp = torch.stack(logits).float().log_softmax(-1)
         scores = logp + logp.new_tensor([score for _, score in live])[:, None]
         # Two EOS candidates can occupy the top two ranks. Keep enough non-EOS continuations.
         values, indices = scores.flatten().topk(min(4, scores.numel()))
+        if anchor is not None:
+            # Use greedy's argmax tie rule, even when this child is outside the global top four.
+            greedy_token = logits[anchor].argmax()
+        indices = indices.tolist()
         children, continuing = [], []
-        for rank, (score, index) in enumerate(zip(values.tolist(), indices.tolist())):
+        for rank, (score, index) in enumerate(zip(values.tolist(), indices)):
             parent, token = divmod(index, scores.size(1))
             ids = live[parent][0] + [token]
             if token == eos or step + 1 == limit:
@@ -47,15 +54,37 @@ def beam_search(first, eos, limit, advance):
                 continuing.append((ids, score))
                 if len(children) == 2:
                     break
+        if anchor is not None:
+            token = greedy_token.item()
+            greedy_ids.append(token)
+            if token == eos or step + 1 == limit:
+                # Submit a protected EOS even if it missed the usual top two. Release the slot
+                # and resume ordinary search. At the cap a lower-ranked child cannot win.
+                if step + 1 < limit and anchor * scores.size(1) + token not in indices[:2]:
+                    score = scores[anchor, token].item()
+                    finished.append(dict(token_ids=greedy_ids, logprob=score, mean_logprob=score / len(greedy_ids)))
+                    forced_steps.append(step + 1)
+                anchor = None
         finished.sort(key=lambda x: x["mean_logprob"], reverse=True)
         del finished[2:]
         # Even a suffix of probability one cannot beat this bound at the length cap.
         if not children or (len(finished) == 2 and continuing[0][1] / limit <= finished[-1]["mean_logprob"]):
             break
+        if anchor is not None:
+            child = (anchor, greedy_ids[-1])
+            if child not in children:
+                # The best continuation stays first, so the same stopping bound applies.
+                children[-1] = child
+                continuing[-1] = (greedy_ids.copy(), scores[child].item())
+                forced_steps.append(step + 1)
+            anchor = children.index(child)
         live = continuing
         logits = advance(children)
         forwards += len(children)
-    return dict(finished[0], runner_up=finished[1], forwards=forwards)
+    result = dict(finished[0], runner_up=finished[1], forwards=forwards)
+    if keep_greedy:
+        result.update(greedy_token_ids=greedy_ids, greedy_complete=anchor is None, forced_steps=forced_steps)
+    return result
 
 
 def _tail(c, start):
@@ -140,10 +169,10 @@ class BeamCache:
         return logits
 
 
-def beam2(lm, first, pos, limit):
+def beam2(lm, first, pos, limit, *, keep_greedy=False):
     branches = BeamCache(lm, pos)
     try:
-        return beam_search(first, lm.tokenizer.eos_id, limit, branches)
+        return beam_search(first, lm.tokenizer.eos_id, limit, branches, keep_greedy=keep_greedy)
     finally:
         # Rewind/reset must see the original buffers, including any real flush.
         for a, c in zip(branches.layers, branches.original):
@@ -170,9 +199,10 @@ def measure(device, fn, *args):
 
 
 DECODERS = {"greedy": greedy, "beam2": beam2}
+D26_DECODERS = {"beam2": beam2, "anchored_beam2": partial(beam2, keep_greedy=True)}
 
 
-def run_arm(lm, ids, source, arm, order):
+def run_arm(lm, ids, source, arm, order, decoders=DECODERS):
     n = len(ids)
     blocks = lm.model.transformer.h
     result = dict(swap_policy=POLICIES[arm], prefills=[])
@@ -184,15 +214,15 @@ def run_arm(lm, ids, source, arm, order):
                 if any(
                     getattr(lm.model, f"log_kv_{s}_stream", None) is not None for s in ("cue", "literal", "surprisal")
                 ):
-                    raise ValueError("D22-B/D23 require the D19 settings without stateful scoring streams")
+                    raise ValueError("Paired decoding requires D19 settings without stateful scoring streams")
                 first, prefill = measure(ids.device, lm._forward, ids, 0, n - 1)
                 marks = mark(blocks)
                 result["prefills"].append(prefill)
-            out, cost = measure(ids.device, DECODERS[name], lm, first[0, -1], n, source["max_new"])
+            out, cost = measure(ids.device, decoders[name], lm, first[0, -1], n, source["max_new"])
             # Decode and score only after the model has selected its single winning sequence.
             tokens = out["token_ids"]
             text = lm.tokenizer.decode(ids.new_tensor(tokens))
-            if name == "beam2":
+            if "runner_up" in out:
                 second = out["runner_up"]
                 second["generated"] = lm.tokenizer.decode(ids.new_tensor(second["token_ids"]))
             elif arm in source:
@@ -214,7 +244,7 @@ def run_arm(lm, ids, source, arm, order):
 
 
 @torch.inference_mode()
-def replay(lm, source, rank, local_index, *, fresh=False):
+def replay(lm, source, rank, local_index, *, fresh=False, d26=False):
     ids = lm.tokenizer.encode(source["prompt"]).to(lm._device)
     if fresh:
         if not 0.9 * source["length"] <= len(ids) <= source["length"]:
@@ -227,34 +257,48 @@ def replay(lm, source, rank, local_index, *, fresh=False):
         select_arm(lm, "P3")
         chunk = ids[: lm._prefill_chunk() - 8]
         first = lm._forward(chunk, 0, len(chunk) - 1)[0, -1]
-        beam2(lm, first, len(chunk), 4)
+        beam2(lm, first, len(chunk), 4, keep_greedy=d26)
         del first
         lm._reset_eval_cache()
 
     row = {k: source[k] for k in (*SETTINGS, "task", "index", "prompt_hash", "tokens", "target")}
     # Balance both orders within a GPU and across GPUs. Each prompt stays on a single GPU.
-    order = list(POLICIES)
+    order = ["P3"] if d26 else list(POLICIES)
+    methods = D26_DECODERS if d26 else DECODERS
     if (local_index + rank) % 2:
         order.reverse()
     row.update(rank=rank, checkpoint=str(lm.checkpoint_dir), order=order, beam_width=2, length_penalty=1.0)
     for arm in order:
-        decoders = list(DECODERS)
-        if (local_index // 2 + rank // 2 + (arm == "D18")) % 2:
+        decoders = list(methods)
+        parity = local_index + rank if d26 else local_index // 2 + rank // 2 + (arm == "D18")
+        if parity % 2:
             decoders.reverse()
-        row[arm] = run_arm(lm, ids, source, arm, decoders)
+        row[arm] = run_arm(lm, ids, source, arm, decoders, methods)
         row[arm]["order"] = decoders
-        a, b = row[arm]["greedy"], row[arm]["beam2"]
+        left, right = methods
+        a, b = row[arm][left], row[arm][right]
         before, after = set(a["hits"]), set(b["hits"])
-        row[arm]["beam_vs_greedy"] = dict(
+        pair = "anchored_vs_beam2" if d26 else "beam_vs_greedy"
+        row[arm][pair] = dict(
             rescued=sorted(after - before),
             regressed=sorted(before - after),
             net=len(after) - len(before),
             decode_delta_s=b["decode"]["time_s"] - a["decode"]["time_s"],
             peak_delta_bytes=b["decode"]["peak_bytes"] - a["decode"]["peak_bytes"] if ids.is_cuda else None,
         )
-        check = "" if fresh else f" greedy_matches_d19={a['matches_d19']}"
+        if d26:
+            # Historical outputs are consulted only after both decoders have finished.
+            ref = source["P3"]
+            a["matches_d23"] = all(a[k] == ref["beam2"][k] for k in ("token_ids", "generated"))
+            trace = b["greedy_token_ids"]
+            expected = ref["greedy"]["token_ids"]
+            b["matches_d23_greedy"] = trace == (expected if b["greedy_complete"] else expected[: len(trace)])
+            row[arm][pair]["forwards_delta"] = b["forwards"] - a["forwards"]
+            check = f" matches_d23={a['matches_d23']} greedy_prefix={b['matches_d23_greedy']}"
+        else:
+            check = "" if fresh else f" greedy_matches_d19={a['matches_d19']}"
         print(
-            f"  rank {rank} {source['task']} #{source['index']} {arm} greedy -> beam2 "
+            f"  rank {rank} {source['task']} #{source['index']} {arm} {left} -> {right} "
             f"hits={len(a['hits'])}->{len(b['hits'])} decode={a['decode']['time_s']:.3f}->{b['decode']['time_s']:.3f}s{check}",
             flush=True,
         )
@@ -335,27 +379,69 @@ def _compare(group, before, after):
 
 def summarize(rows, experiment="D22-B"):
     summary = {}
+    d26 = experiment == "D26"
+    policies = ("P3",) if d26 else tuple(POLICIES)
+    methods = D26_DECODERS if d26 else DECODERS
+    left_name, right_name = methods
+    pairs = [((p, left_name), (p, right_name)) for p in policies]
+    if not d26:
+        pairs += [(("P3", d), ("D18", d)) for d in methods]
     for task in (*TASKS, "all"):
         group = [r for r in rows if task == "all" or r["task"] == task]
         result = dict(prompts=len(group), targets=4 * len(group))
         summary[task] = result
         print(f"{experiment} {task} n={len(group)}")
-        for arm in POLICIES:
-            for name in DECODERS:
+        if d26:
+            prefills = [p for r in group for p in r["P3"]["prefills"]]
+            result.update(
+                prefill_runs=len(prefills),
+                total_prefill_s=sum(p["time_s"] for p in prefills),
+                d23_beam_mismatches=[[r["task"], r["index"]] for r in group if not r["P3"]["beam2"]["matches_d23"]],
+                d23_greedy_mismatches=[
+                    [r["task"], r["index"]] for r in group if not r["P3"]["anchored_beam2"]["matches_d23_greedy"]
+                ],
+            )
+            anchors = [r["P3"]["anchored_beam2"] for r in group]
+            result.update(
+                forced_prompts=sum(bool(a["forced_steps"]) for a in anchors),
+                forced_steps=sum(len(a["forced_steps"]) for a in anchors),
+                greedy_completed=sum(a["greedy_complete"] for a in anchors),
+            )
+            print(
+                f"  prefill runs={len(prefills)} forced prompts={result['forced_prompts']} "
+                f"steps={result['forced_steps']} greedy completed={result['greedy_completed']} "
+                f"D23 mismatches: beam={len(result['d23_beam_mismatches'])} "
+                f"greedy prefix={len(result['d23_greedy_mismatches'])}"
+            )
+        for arm in policies:
+            for name in methods:
                 label = f"{arm}_{name}"
                 m = result[label] = _metrics(group, arm, name)
+                if d26:
+                    m["all_four_count"] = m["hits_0_to_4"][4]
+                    m["mean_forwards"] = m["forwards"] / len(group)
+                    m["total_decode_s"] = sum(r[arm][name]["decode"]["time_s"] for r in group)
                 print(
                     f"  {label} hits={m['hits']}/{result['targets']} recall={m['recall']:.2%} "
                     f"0-4={m['hits_0_to_4']} full={m['all_four']:.2%} "
                     f"wrong7={m['wrong_7digit']} wrong={m['wrong_numbers']} repeats={m['repeats']} "
-                    f"mean prefill={m['mean_prefill_s']:.3f}s decode={m['mean_decode_s']:.3f}s"
+                    f"mean prefill={m['mean_prefill_s']:.3f}s decode={m['mean_decode_s']:.3f}s "
+                    f"decode forwards={m['forwards']}"
                 )
                 if m.get("d19_mismatches"):
                     print(f"  WARNING {label} differs from D19 on {len(m['d19_mismatches'])} prompts. See summary.")
-        pairs = [((p, "greedy"), (p, "beam2")) for p in POLICIES] + [(("P3", d), ("D18", d)) for d in DECODERS]
         for left, right in pairs:
             key = "_".join(left) + "_to_" + "_".join(right)
             s = result[key] = _compare(group, left, right)
+            if d26:
+                a, b = result["_".join(left)], result["_".join(right)]
+                for field in ("recall", "all_four", "forwards", "wrong_7digit", "wrong_numbers", "repeats"):
+                    s[f"{field}_delta"] = b[field] - a[field]
+                print(
+                    f"  recall {100*s['recall_delta']:+.2f} pp, full {100*s['all_four_delta']:+.2f} pp, "
+                    f"wrong7 {s['wrong_7digit_delta']:+d} wrong {s['wrong_numbers_delta']:+d} "
+                    f"repeats {s['repeats_delta']:+d} forwards {s['forwards_delta']:+d}"
+                )
             mem = s["mean_decode_peak_delta_bytes"]
             peak = f"{mem / 2**20:+.1f} MiB" if mem is not None else "n/a"
             extra = s["mean_decode_extra_delta_bytes"]

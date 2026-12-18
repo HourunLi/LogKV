@@ -37,7 +37,7 @@ SETTINGS = dict(
 )
 
 
-def load_d19(path):
+def _load_archive(path, label):
     """Validate the entire paired archive before distributing any prompts."""
     keys, hashes, checkpoints, rows = set(), set(), set(), []
     with open(path, encoding="utf8") as src:
@@ -48,7 +48,7 @@ def load_d19(path):
             key = (r["task"], r["index"])
             h = fingerprint(r["prompt"])
             if key in keys or h in hashes or h != r["prompt_hash"]:
-                raise ValueError(f"D19 duplicate or prompt_hash mismatch: {key}")
+                raise ValueError(f"{label} duplicate or prompt_hash mismatch: {key}")
             keys.add(key)
             hashes.add(h)
             checkpoints.add(r["checkpoint"])
@@ -57,13 +57,38 @@ def load_d19(path):
                     raise ValueError(f"{key}: expected {k}={v}, got {r[k]}")
             if len(r["target"]) != 4 or len(set(r["target"])) != 4:
                 raise ValueError(f"{key}: expected four distinct targets")
-            for arm, policy in POLICIES.items():
-                hits = [v for v in r["target"] if v in r[arm]["generated"]]
-                if r[arm]["swap_policy"] != policy or hits != r[arm]["hits"]:
-                    raise ValueError(f"{key}: D19 {arm} policy/hits mismatch")
             rows.append(r)
     if keys != {(t, i) for t in TASKS for i in range(32)} or len(checkpoints) != 1 or not all(checkpoints):
-        raise ValueError("Expected both complete 32-prompt tasks and a single D19 checkpoint")
+        raise ValueError(f"Expected both complete 32-prompt tasks and a single {label} checkpoint")
+    return rows
+
+
+def load_d19(path):
+    rows = _load_archive(path, "D19")
+    for r in rows:
+        for arm, policy in POLICIES.items():
+            hits = [v for v in r["target"] if v in r[arm]["generated"]]
+            if r[arm]["swap_policy"] != policy or hits != r[arm]["hits"]:
+                raise ValueError(f"{r['task']} #{r['index']}: D19 {arm} policy/hits mismatch")
+    return rows
+
+
+def load_d23(path):
+    """Check P3 references for reproducibility. D26 never selects prompts by their scores."""
+    rows = _load_archive(path, "D23")
+    for r in rows:
+        key = (r["task"], r["index"])
+        if r["P3"]["swap_policy"] != POLICIES["P3"] or r.get("beam_width") != 2 or r.get("length_penalty") != 1.0:
+            raise ValueError(f"{key}: expected D23 P3, width 2 and length penalty 1")
+        if r.get("seed") is None or not 0.9 * r["length"] <= r["tokens"] <= r["length"]:
+            raise ValueError(f"{key}: expected a D23 seed and a full-length prompt")
+        if not all(v and v in r["prompt"] for v in r["target"]):
+            raise ValueError(f"{key}: missing D23 target in prompt")
+        for name in ("beam2", "greedy"):
+            out = r["P3"][name]
+            if (not 1 <= len(out["token_ids"]) == out["generated_tokens"] <= r["max_new"]
+                    or out["hits"] != [v for v in r["target"] if v in out["generated"]]):
+                raise ValueError(f"{key}: D23 P3 {name} length/hits mismatch")
     return rows
 
 
@@ -479,16 +504,19 @@ def run(args, rank, world_size, build_lm):
     out = Path(args.out)
     tmp = out.with_suffix(".partial")
     path = out.with_suffix(".summary.json")
+    d26 = getattr(args, "d26_from", None)
     d22b = getattr(args, "d22b_from", None)
-    if d22b:
+    if d26 or d22b:
         from unused import niah_d22b
-    label = "D22-B" if d22b else "D21"
-    if Path(d22b or args.d21_from).resolve() in {f.resolve() for f in (out, tmp, path)} or out in (tmp, path):
+    label = "D26" if d26 else "D22-B" if d22b else "D21"
+    source_path = d26 or d22b or args.d21_from
+    if Path(source_path).resolve() in {f.resolve() for f in (out, tmp, path)} or out in (tmp, path):
         raise ValueError(f"{label} must not overwrite its source or summary")
     shards = None
     if rank == 0:
-        selected = load_d19(d22b) if d22b else select_prompts(args.d21_from)
-        print(label, Counter(r["task" if d22b else "cohort"] for r in selected), flush=True)
+        load = load_d23 if d26 else load_d19 if d22b else select_prompts
+        selected = load(source_path)
+        print(label, Counter(r["task" if d26 or d22b else "cohort"] for r in selected), flush=True)
         # Empty ranks still participate in checkpoint and tokenizer resolution.
         shards = [(selected[0]["checkpoint"], selected[i::world_size]) for i in range(world_size)]
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -500,11 +528,14 @@ def run(args, rank, world_size, build_lm):
         args.checkpoint, local = shards[0]
     _, lm = build_lm(args)
     if lm._prefill_chunk() != SETTINGS["prefill_chunk"]:
-        raise ValueError(f"D19/{label} prefill chunk mismatch")
+        raise ValueError(f"{label} prefill chunk mismatch")
     results = []
     for i, source in enumerate(local):
         print(f"{label} rank {rank} {source.get('cohort', '')} {source['task']} #{source['index']}", flush=True)
-        results.append(niah_d22b.replay(lm, source, rank, i) if d22b else replay(lm, source))
+        if d26 or d22b:
+            results.append(niah_d22b.replay(lm, source, rank, i, d26=bool(d26)))
+        else:
+            results.append(replay(lm, source))
     if world_size > 1:
         gathered = [None] * world_size if rank == 0 else None
         dist.gather_object(results, gathered, dst=0)
@@ -515,10 +546,17 @@ def run(args, rank, world_size, build_lm):
     if len(results) != len(selected) or keyed.keys() != {r["prompt_hash"] for r in selected}:
         raise RuntimeError(f"Missing or duplicate {label} prompts")
     rows = [keyed[r["prompt_hash"]] for r in selected]
+    if d26:
+        for row, source in zip(rows, selected):
+            row.update(prompt=source["prompt"], seed=source["seed"])
     with tmp.open("w", encoding="utf8") as f:
         for row in rows:
             f.write(json.dumps(row, allow_nan=False, separators=(",", ":")) + "\n")
     tmp.replace(out)
-    summary = niah_d22b.summarize(rows) if d22b else summarize(rows)
+    summary = niah_d22b.summarize(rows, label) if d26 or d22b else summarize(rows)
+    if d26:
+        summary.update(
+            d23_from=str(source_path), checkpoint=rows[0]["checkpoint"], beam_width=2, length_penalty=1.0, **SETTINGS
+        )
     path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf8")
     print(f"Saved {out} and {path}")

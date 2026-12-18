@@ -44,6 +44,8 @@ losses. Both live policies score all four targets at every fixed D19 prefix.
 on all 64 D19 prompts. Only the top sequence by mean log probability is scored.
 --d23-from D19.jsonl P3_REPORT_OR_DIRECTORY repeats D22-B on 32 fresh prompts
 per task, excluding both D13 and D19 by prompt hash.
+--d26-from D23.jsonl replays all 64 prompts under P3, comparing standard
+beam 2 with a greedy path reserved within the same two live slots.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -1195,7 +1197,8 @@ def admission_archive(args):
     if sources := getattr(args, "d15_from", None) or getattr(args, "d23_from", None):
         return sources[0]
     for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
-                 "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from", "d21_from", "d22b_from"):
+                 "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from", "d21_from", "d22b_from",
+                 "d26_from"):
         if path := getattr(args, name, None):
             return path
     return None
@@ -1206,7 +1209,7 @@ def build_lm(args):
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
         ev._load_yaml_config(os.path.join(os.getcwd(), args.config), args.checkpoint or "") or {}))
     d19 = getattr(args, "d19_from", None)
-    replay = getattr(args, "d21_from", None) or getattr(args, "d22b_from", None) or getattr(args, "d23_from", None)
+    replay = any(getattr(args, key, None) for key in ("d21_from", "d22b_from", "d23_from", "d26_from"))
     ruler_report = getattr(args, "d15_from", None) or d19
     if ruler_report:
         cfg["tokenizer_dir"] = args.hf_tokenizer or args.d15_tokenizer or cfg.get("tokenizer_dir")
@@ -2570,7 +2573,7 @@ def run_d19(args, rank, world_size):
     niah_d19.run(args, rank, world_size, build_lm, ruler_samples, render_prompt)
 
 
-def run_d19_archive(args, rank, world_size):
+def run_multitarget_archive(args, rank, world_size):
     from unused import niah_d21
 
     niah_d21.run(args, rank, world_size, build_lm)
@@ -2588,6 +2591,8 @@ def main():
     p.add_argument("--max-new", type=int, default=None)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d26-from", metavar="D23.jsonl",
+                      help="all 64 D23 prompts, P3 only, standard beam 2 vs greedy-anchored beam 2")
     mode.add_argument("--d23-from", nargs=2, metavar=("D19.jsonl", "P3_REPORT_OR_DIRECTORY"),
                       help="D22-B on 32 new prompts per task, excluding D19 and the D13 128K P3 RULER report(s)")
     mode.add_argument("--d22b-from", metavar="D19.jsonl",
@@ -2633,16 +2638,16 @@ def main():
     p.add_argument("--device", default="cuda", help="torchrun assigns CUDA devices using LOCAL_RANK")
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
-    replay_d19 = args.d21_from or args.d22b_from
+    replay_multi = args.d21_from or args.d22b_from or args.d26_from
     fresh_multi = args.d19_from or args.d23_from
     if args.length is None:
-        args.length = 131072 if fresh_multi or replay_d19 else 32768
-    if replay_d19 and (args.length != 131072 or args.samples is not None or args.max_new is not None
-                          or args.ab_input or args.oracle != "none" or args.admission_score != "cache"
-                          or args.task != "niah_single_2" or args.seed is not None):
-        p.error("D19 replay fixes prompts, length, generation budget and policies from the archive")
+        args.length = 131072 if fresh_multi or replay_multi else 32768
+    if replay_multi and (args.length != 131072 or args.samples is not None or args.max_new is not None
+                         or args.ab_input or args.oracle != "none" or args.admission_score != "cache"
+                         or args.task != "niah_single_2" or args.seed is not None):
+        p.error("Multi-target replay fixes prompts, length, generation budget and policies from the archive")
     if args.max_new is None:
-        args.max_new = 128 if fresh_multi or replay_d19 else 32
+        args.max_new = 128 if fresh_multi or replay_multi else 32
     if fresh_multi:
         if (args.length != 131072 or args.max_new != 128 or args.ab_input or args.oracle != "none"
                 or args.admission_score != "cache" or args.task != "niah_single_2"):
@@ -2733,8 +2738,8 @@ def main():
     run = run_d15 if args.d15_from else run_f_study if f_archive else run_d7 if args.d7_from else run_trace
     if fresh_multi:
         run = run_d19
-    if replay_d19:
-        run = run_d19_archive
+    if replay_multi:
+        run = run_multitarget_archive
     if world_size == 1:
         # Direct launches can inherit a parent job's rank without its process group.
         os.environ["RANK"] = "0"
