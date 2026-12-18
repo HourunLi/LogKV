@@ -201,6 +201,26 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
   prefill 单独计时，文本转换不计时。`peak_bytes` 为本阶段 PyTorch 已分配显存峰值，`extra_bytes` 为该峰值减去
   阶段开始时的已分配量。汇总分别给出两者的逐题配对差值，并单列含 prefill 的全程最大峰值。
 
+### D23 独立样本验证
+
+沿用 D19 的 checkpoint 和 D22-B 的四组解码、计分与成本口径。`--d23-from` 依次读取 D19 JSONL 和
+D13 的 128K P3 报告或目录，无需 D19 汇总文件。目录下若有多份同时包含两个任务的 RULER 报告，
+逐份校验配置、checkpoint 和每个任务的 100 条 prompt，合并排除哈希。D19 另排除 64 条。
+
+```bash
+bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
+  --master_addr=127.0.0.1 --master_port=29623 unused/niah_needle_trace.py \
+  --config exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml \
+  --d23-from d19_p3_vs_d18_8b_k24_p2048_128k_64.jsonl \
+    /data/lihourun/ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k/evaluate/ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3/long128k \
+  --seed 2301 --out d23_p3_vs_d18_greedy_vs_beam2_8b_k24_p2048_128k_64.jsonl
+```
+
+Multivalue 和 Multiquery 分别使用种子 2301、2302，各生成 32 条 128K 新题。遇到旧题或重复哈希就停止。
+每卡运行 4 条 Multivalue 和 4 条 Multiquery，每题四组在同一卡上配对。主 JSONL 保存原始 prompt、哈希、种子和四组结果。
+同名 `.summary.json` 记录排除数和重合数，按任务与总体汇总目标总召回、四目标全中率、救回与退化、
+错误数字、重复次数、prefill 和解码时间、显存峰值与增量。新题没有 D19 的 Greedy 参照，不计算 `d19_mismatches`。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

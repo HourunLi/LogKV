@@ -1,4 +1,4 @@
-"""D22-B. Paired greedy and width-two decoding on every original D19 prompt."""
+"""Paired greedy and width-two decoding on D19 prompts (D22-B) or fresh prompts (D23)."""
 
 from __future__ import annotations
 
@@ -184,7 +184,7 @@ def run_arm(lm, ids, source, arm, order):
                 if any(
                     getattr(lm.model, f"log_kv_{s}_stream", None) is not None for s in ("cue", "literal", "surprisal")
                 ):
-                    raise ValueError("D22-B requires the D19 settings without stateful scoring streams")
+                    raise ValueError("D22-B/D23 require the D19 settings without stateful scoring streams")
                 first, prefill = measure(ids.device, lm._forward, ids, 0, n - 1)
                 marks = mark(blocks)
                 result["prefills"].append(prefill)
@@ -192,11 +192,11 @@ def run_arm(lm, ids, source, arm, order):
             # Decode and score only after the model has selected its single winning sequence.
             tokens = out["token_ids"]
             text = lm.tokenizer.decode(ids.new_tensor(tokens))
-            if name == "greedy":
-                out["matches_d19"] = text == source[arm]["generated"] and len(tokens) == source[arm]["generated_tokens"]
-            else:
+            if name == "beam2":
                 second = out["runner_up"]
                 second["generated"] = lm.tokenizer.decode(ids.new_tensor(second["token_ids"]))
+            elif arm in source:
+                out["matches_d19"] = text == source[arm]["generated"] and len(tokens) == source[arm]["generated_tokens"]
             result[name] = dict(
                 out,
                 **score_generation(text, source["target"]),
@@ -214,10 +214,14 @@ def run_arm(lm, ids, source, arm, order):
 
 
 @torch.inference_mode()
-def replay(lm, source, rank, local_index):
+def replay(lm, source, rank, local_index, *, fresh=False):
     ids = lm.tokenizer.encode(source["prompt"]).to(lm._device)
+    if fresh:
+        if not 0.9 * source["length"] <= len(ids) <= source["length"]:
+            raise ValueError(f"Unexpected D23 prompt length {len(ids)}: {source['prompt_hash']}")
+        source = dict(source, tokens=len(ids))
     if len(ids) != source["tokens"] or len(ids) + source["max_new"] > lm.model.max_seq_length:
-        raise ValueError(f"D19 token count mismatch or prompt would be truncated: {source['prompt_hash']}")
+        raise ValueError(f"Token count mismatch or prompt would be truncated: {source['prompt_hash']}")
     if local_index == 0 and ids.is_cuda:
         # Warm the model and search kernels outside the measurements.
         select_arm(lm, "P3")
@@ -248,10 +252,10 @@ def replay(lm, source, rank, local_index):
             decode_delta_s=b["decode"]["time_s"] - a["decode"]["time_s"],
             peak_delta_bytes=b["decode"]["peak_bytes"] - a["decode"]["peak_bytes"] if ids.is_cuda else None,
         )
+        check = "" if fresh else f" greedy_matches_d19={a['matches_d19']}"
         print(
             f"  rank {rank} {source['task']} #{source['index']} {arm} greedy -> beam2 "
-            f"hits={len(a['hits'])}->{len(b['hits'])} decode={a['decode']['time_s']:.3f}->{b['decode']['time_s']:.3f}s "
-            f"greedy_matches_d19={a['matches_d19']}",
+            f"hits={len(a['hits'])}->{len(b['hits'])} decode={a['decode']['time_s']:.3f}->{b['decode']['time_s']:.3f}s{check}",
             flush=True,
         )
     return row
@@ -291,7 +295,7 @@ def _metrics(group, arm, name):
             )
         },
     )
-    if name == "greedy":
+    if "matches_d19" in outputs[0]:
         result["d19_mismatches"] = [[r["task"], r["index"]] for r, o in zip(group, outputs) if not o["matches_d19"]]
     return result
 
@@ -329,20 +333,22 @@ def _compare(group, before, after):
     )
 
 
-def summarize(rows):
+def summarize(rows, experiment="D22-B"):
     summary = {}
     for task in (*TASKS, "all"):
         group = [r for r in rows if task == "all" or r["task"] == task]
         result = dict(prompts=len(group), targets=4 * len(group))
         summary[task] = result
-        print(f"D22-B {task} n={len(group)}")
+        print(f"{experiment} {task} n={len(group)}")
         for arm in POLICIES:
             for name in DECODERS:
                 label = f"{arm}_{name}"
                 m = result[label] = _metrics(group, arm, name)
                 print(
                     f"  {label} hits={m['hits']}/{result['targets']} recall={m['recall']:.2%} "
-                    f"0-4={m['hits_0_to_4']} full={m['all_four']:.2%} mean decode={m['mean_decode_s']:.3f}s"
+                    f"0-4={m['hits_0_to_4']} full={m['all_four']:.2%} "
+                    f"wrong7={m['wrong_7digit']} wrong={m['wrong_numbers']} repeats={m['repeats']} "
+                    f"mean prefill={m['mean_prefill_s']:.3f}s decode={m['mean_decode_s']:.3f}s"
                 )
                 if m.get("d19_mismatches"):
                     print(f"  WARNING {label} differs from D19 on {len(m['d19_mismatches'])} prompts. See summary.")

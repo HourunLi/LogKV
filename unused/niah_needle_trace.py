@@ -42,6 +42,8 @@ prompts. Use the P3 YAML. --samples is per task (default 32).
 losses. Both live policies score all four targets at every fixed D19 prefix.
 --d22b-from D19.jsonl runs both policies with greedy and width-2 beam search
 on all 64 D19 prompts. Only the top sequence by mean log probability is scored.
+--d23-from D19.jsonl P3_REPORT_OR_DIRECTORY repeats D22-B on 32 fresh prompts
+per task, excluding both D13 and D19 by prompt hash.
 With --admission-ab, each prompt runs with the native selector and the selected second arm.
 With --admission-score oracle, protect only native spans touching the needle's key or value
 at every flush, inside the same budget. Both arms also score the gold answer under teacher
@@ -1190,8 +1192,8 @@ def _probe_model_paths(ev, cfg, checkpoint):
 
 def admission_archive(args):
     # Other diagnostics also call build_lm without the admission flags.
-    if getattr(args, "d15_from", None):
-        return args.d15_from[0]
+    if sources := getattr(args, "d15_from", None) or getattr(args, "d23_from", None):
+        return sources[0]
     for name in ("replay_ab", "ab_input", "replay_cache_gains", "replay_d3", "held_out_from",
                  "d7_from", "d8_from", "d9_from", "d11_from", "d12_from", "d19_from", "d21_from", "d22b_from"):
         if path := getattr(args, name, None):
@@ -1204,7 +1206,7 @@ def build_lm(args):
     cfg = ev._coerce_yaml_sci_floats(ev.expand_env_vars(
         ev._load_yaml_config(os.path.join(os.getcwd(), args.config), args.checkpoint or "") or {}))
     d19 = getattr(args, "d19_from", None)
-    replay = getattr(args, "d21_from", None) or getattr(args, "d22b_from", None)
+    replay = getattr(args, "d21_from", None) or getattr(args, "d22b_from", None) or getattr(args, "d23_from", None)
     ruler_report = getattr(args, "d15_from", None) or d19
     if ruler_report:
         cfg["tokenizer_dir"] = args.hf_tokenizer or args.d15_tokenizer or cfg.get("tokenizer_dir")
@@ -2562,6 +2564,9 @@ def run_d15(args, rank, world_size):
 def run_d19(args, rank, world_size):
     from unused import niah_d19
 
+    if args.d23_from and rank == 0:
+        candidates = _mount_candidates(args.d23_from[1])
+        args.d23_from[1] = next((p for p in candidates if p.exists()), candidates[0])
     niah_d19.run(args, rank, world_size, build_lm, ruler_samples, render_prompt)
 
 
@@ -2583,6 +2588,8 @@ def main():
     p.add_argument("--max-new", type=int, default=None)
     p.add_argument("--oracle", default="none", help="none | all | from:<layer> | layers:<a,b,...>")
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--d23-from", nargs=2, metavar=("D19.jsonl", "P3_REPORT_OR_DIRECTORY"),
+                      help="D22-B on 32 new prompts per task, excluding D19 and the D13 128K P3 RULER report(s)")
     mode.add_argument("--d22b-from", metavar="D19.jsonl",
                       help="all 64 D19 prompts, P3 and D18 x greedy and beam search (width 2, length penalty 1)")
     mode.add_argument("--d21-from", metavar="D19.jsonl",
@@ -2627,22 +2634,28 @@ def main():
     p.add_argument("--out", default="niah_needle_trace.jsonl")
     args = p.parse_args()
     replay_d19 = args.d21_from or args.d22b_from
+    fresh_multi = args.d19_from or args.d23_from
     if args.length is None:
-        args.length = 131072 if args.d19_from or replay_d19 else 32768
+        args.length = 131072 if fresh_multi or replay_d19 else 32768
     if replay_d19 and (args.length != 131072 or args.samples is not None or args.max_new is not None
                           or args.ab_input or args.oracle != "none" or args.admission_score != "cache"
                           or args.task != "niah_single_2" or args.seed is not None):
         p.error("D19 replay fixes prompts, length, generation budget and policies from the archive")
     if args.max_new is None:
-        args.max_new = 128 if args.d19_from or replay_d19 else 32
-    if args.d19_from:
+        args.max_new = 128 if fresh_multi or replay_d19 else 32
+    if fresh_multi:
         if (args.length != 131072 or args.max_new != 128 or args.ab_input or args.oracle != "none"
                 or args.admission_score != "cache" or args.task != "niah_single_2"):
-            p.error("D19 controls both tasks and policies and uses the 128K RULER generation settings")
+            p.error("D19/D23 control both tasks and policies and use the 128K RULER generation settings")
         if args.samples is None:
             args.samples = 32
+        if args.d23_from:
+            if args.samples != 32:
+                p.error("D23 requires exactly 32 prompts per task")
+            if args.seed is None:
+                args.seed = 2301
         if args.samples < 1 or args.seed is None:
-            p.error("D19 requires --seed and positive --samples per task")
+            p.error("D19/D23 require --seed and positive --samples per task")
     if args.d15_from:
         if args.samples not in (None, 8) or args.ab_input or args.oracle != "none" or args.admission_score != "cache":
             p.error("D15 selects 8 per task and controls both policies from the F and P3 reports")
@@ -2718,7 +2731,7 @@ def main():
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     run = run_d15 if args.d15_from else run_f_study if f_archive else run_d7 if args.d7_from else run_trace
-    if args.d19_from:
+    if fresh_multi:
         run = run_d19
     if replay_d19:
         run = run_d19_archive

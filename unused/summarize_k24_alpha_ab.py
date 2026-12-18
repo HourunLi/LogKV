@@ -18,8 +18,7 @@ SETTINGS = ("checkpoint_dir", "metadata", "log_kv_cluster_k_max", "log_kv_alpha_
             "log_kv_B_prime", "log_kv_copy_pool_tokens", "log_kv_alpha_hybrid")
 
 
-def latest_reports(directory, run):
-    reports = {}
+def iter_reports(directory, run=None):
     pattern = f"{run}_*.json" if run else "eval_results_*.json"
     for path in sorted(directory.glob(pattern)):
         fields = {}
@@ -42,8 +41,11 @@ def latest_reports(directory, run):
         tasks = fields["benchmark"].split(",")
         ruler = all(task.startswith(("ruler_", "niah_")) and not task.startswith("niah_turns_")
                     for task in tasks)
-        reports["ruler" if ruler else "long_tasks"] = (path, fields)
-    return reports
+        yield "ruler" if ruler else "long_tasks", (path, fields)
+
+
+def latest_reports(directory, run):
+    return dict(iter_reports(directory, run))
 
 
 def sample_rows(path, counts_only):

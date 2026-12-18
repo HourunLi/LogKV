@@ -1,4 +1,4 @@
-"""D19. Fresh, paired 128K four-target generation, sharded by prompt across local GPUs.
+"""D19 and D23. Fresh, paired 128K four-target generation, sharded by prompt across local GPUs.
 
 P3 and P3 + D18 share one model and the same tokenized prompt, with independent cache
 lifetimes. The D13 report contributes only checkpoint/settings and excluded prompt hashes.
@@ -18,7 +18,7 @@ import torch
 import torch.distributed as dist
 
 from unused.niah_d15 import TASKS, report_header
-from unused.summarize_k24_alpha_ab import latest_reports, sample_rows
+from unused.summarize_k24_alpha_ab import iter_reports, latest_reports, sample_rows
 
 POLICIES = {"P3": "p3", "D18": "p3_joint"}
 
@@ -47,6 +47,42 @@ def archive(source):
     if counts != {task: 100 for task in TASKS}:
         raise ValueError(f"Expected 100 archived prompts per task, got {counts}")
     return path, config, hashes
+
+
+def d23_inputs(d19, d13, out):
+    """Use the D19 checkpoint and exclude all historical prompts, independent of their scores."""
+    from unused.niah_d21 import load_d19
+
+    old = load_d19(d19)
+    checkpoint = old[0]["checkpoint"]
+    previous = {r["prompt_hash"] for r in old}
+    # A newer evaluation in the same directory must not hide the original D13 run.
+    d13 = Path(d13)
+    if d13.is_dir():
+        reports = [
+            path
+            for stage, (path, fields) in iter_reports(d13)
+            if stage == "ruler" and set(TASKS).issubset(fields["benchmark"].split(","))
+        ]
+        if not reports:
+            raise FileNotFoundError(f"No D13 RULER eval_results_*.json with both tasks in {d13}")
+    else:
+        reports = [d13]
+    outputs = {p.resolve() for p in (out, out.with_suffix(".partial"), out.with_suffix(".summary.json"))}
+    if len(outputs) != 3 or outputs.intersection(p.resolve() for p in [Path(d19), *reports]):
+        raise ValueError("D23 output, temporary file and summary must be distinct from the inputs")
+    official = set()
+    for path in reports:
+        _, (original, _, _), hashes = archive(path)
+        if Path(original.split("/ckpt-logKV/")[-1]) != Path(checkpoint.split("/ckpt-logKV/")[-1]):
+            raise ValueError(f"D13 and D19 checkpoint mismatch: {original} vs {checkpoint}")
+        official.update(hashes)
+    if official & previous:
+        raise ValueError("D13 and D19 contain overlapping prompts")
+    sources = dict(
+        d19_from=str(d19), d13_reports=list(map(str, reports)), excluded_d13=len(official), excluded_d19=len(previous)
+    )
+    return checkpoint, official | previous, sources
 
 
 def fresh_samples(args, tokenizer, excluded, ruler_samples, render_prompt):
@@ -172,17 +208,43 @@ def summarize(rows):
 
 def run(args, rank, world_size, build_lm, ruler_samples, render_prompt):
     out = Path(args.out)
+    d23 = getattr(args, "d23_from", None)
+    label = "D23" if d23 else "D19"
+    if d23:
+        from unused import niah_d22b
+
     setup = [None]
     if rank == 0:
-        report, config, excluded = archive(args.d19_from)
-        if report.resolve() in (out.resolve(), out.with_suffix(".summary.json").resolve()):
-            raise ValueError("D19 output must differ from the P3 report")
-        setup[0] = (report, config)
-        print(f"D19: excluded {len(excluded)} D13 prompts from {report}", flush=True)
+        if d23:
+            checkpoint, excluded, sources = d23_inputs(*d23, out)
+            setup[0] = (checkpoint, {}, None)
+            print(f"D23: excluded D13={sources['excluded_d13']} D19={sources['excluded_d19']}", flush=True)
+        else:
+            report, setup[0], excluded = archive(args.d19_from)
+            if report.resolve() in (out.resolve(), out.with_suffix(".summary.json").resolve()):
+                raise ValueError("D19 output must differ from the P3 report")
+            sources = dict(report=str(report))
+            print(f"D19: excluded {len(excluded)} D13 prompts from {report}", flush=True)
     if world_size > 1:
         dist.broadcast_object_list(setup, src=0)
-    report, (args.checkpoint, args.d15_settings, args.d15_tokenizer) = setup[0]
+    args.checkpoint, args.d15_settings, args.d15_tokenizer = setup[0]
     _, lm = build_lm(args)
+    settings = dict(
+        checkpoint=str(lm.checkpoint_dir),
+        cluster_k_max=lm.log_kv_cluster_k_max,
+        B_prime=lm.log_kv_B_prime,
+        alpha_exact_tokens=lm.log_kv_alpha_exact_tokens,
+        alpha_score=lm.log_kv_alpha_score,
+        span_max_tokens=lm.log_kv_alpha_span_max_tokens,
+        recent_size=lm.log_kv_recent_size,
+        flush_size=lm.log_kv_semantic_flush_granularity,
+        prefill_chunk=lm._prefill_chunk(),
+    )
+    if d23:
+        settings.update(length=args.length, max_new=args.max_new)
+        for key, value in niah_d22b.SETTINGS.items():
+            if settings[key] != value:
+                raise ValueError(f"D23 requires D22-B {key}={value}, got {settings[key]}")
 
     shards = None
     if rank == 0:
@@ -191,7 +253,7 @@ def run(args, rank, world_size, build_lm, ruler_samples, render_prompt):
         tokenizer = AutoTokenizer.from_pretrained(lm.tokenizer_dir)
         samples = fresh_samples(args, tokenizer, excluded, ruler_samples, render_prompt)
         shards = [samples[i::world_size] for i in range(world_size)]
-        print(f"D19: {len(samples)} unique fresh prompts, overlap=0. {lm.checkpoint_dir}", flush=True)
+        print(f"{label}: {len(samples)} unique fresh prompts, overlap=0. {lm.checkpoint_dir}", flush=True)
     if world_size > 1:
         dest = [None]
         dist.scatter_object_list(dest, shards, src=0)
@@ -200,6 +262,9 @@ def run(args, rank, world_size, build_lm, ruler_samples, render_prompt):
         local = samples
     results = []
     for j, sample in enumerate(local):
+        if d23:
+            results.append(niah_d22b.replay(lm, settings | sample, rank, j, fresh=True))
+            continue
         row = paired(lm, sample, args.max_new, rank, j)
         results.append(row)
         print(
@@ -218,18 +283,7 @@ def run(args, rank, world_size, build_lm, ruler_samples, render_prompt):
         results = [r for shard in gathered for r in shard]
     by_hash = {r["prompt_hash"]: r for r in results}
     if len(results) != len(samples) or by_hash.keys() != {s["prompt_hash"] for s in samples}:
-        raise ValueError("Missing or duplicate D19 pairs")
-    settings = dict(
-        checkpoint=str(lm.checkpoint_dir),
-        cluster_k_max=lm.log_kv_cluster_k_max,
-        B_prime=lm.log_kv_B_prime,
-        alpha_exact_tokens=lm.log_kv_alpha_exact_tokens,
-        alpha_score=lm.log_kv_alpha_score,
-        span_max_tokens=lm.log_kv_alpha_span_max_tokens,
-        recent_size=lm.log_kv_recent_size,
-        flush_size=lm.log_kv_semantic_flush_granularity,
-        prefill_chunk=lm._prefill_chunk(),
-    )
+        raise ValueError(f"Missing or duplicate {label} pairs")
     rows = [s | settings | by_hash[s["prompt_hash"]] for s in samples]
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".partial")
@@ -237,7 +291,19 @@ def run(args, rank, world_size, build_lm, ruler_samples, render_prompt):
         for r in rows:
             f.write(json.dumps(r, ensure_ascii=False, allow_nan=False) + "\n")
     tmp.replace(out)
-    summary = dict(report=str(report), excluded=len(excluded), overlap=0, **settings)
+    summary = dict(**sources, excluded=len(excluded), overlap=len(by_hash.keys() & excluded), **settings)
+    if d23:
+        summary.update(seeds={s["task"]: s["seed"] for s in samples}, beam_width=2, length_penalty=1.0)
+        summary.update(niah_d22b.summarize(rows, label))
+    else:
+        summary.update(summarize_tasks(rows))
+    summary_path = out.with_suffix(".summary.json")
+    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf8")
+    print(f"{label} saved {out} and {summary_path}")
+
+
+def summarize_tasks(rows):
+    summary = {}
     for task in (*TASKS, "all"):
         s = summarize([r for r in rows if task == "all" or r["task"] == task])
         summary[task] = s
@@ -254,6 +320,4 @@ def run(args, rank, world_size, build_lm, ruler_samples, render_prompt):
                 f"prefill mean/median={a['mean_prefill_s']:.3f}/{a['median_prefill_s']:.3f}s"
             )
         print(f"  prefill change={s['prefill_change']:+.2%} paired median={s['median_paired_delta_s']:+.3f}s")
-    summary_path = out.with_suffix(".summary.json")
-    summary_path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf8")
-    print(f"D19 saved {out} and {summary_path}")
+    return summary
