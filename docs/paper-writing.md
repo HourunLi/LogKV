@@ -54,17 +54,17 @@ At the end of every flush, we update $p_c^{\max}$ and maintain each centroid as 
 We next describe how \method{} compresses each cluster's KV pairs in logarithmic space.
 
 \paragraph{Private cache levels.}
-Each KV group supports up to $K$ clusters, each with $L$ private levels of $B\geq 2$ slots. KV pairs enter level~$0$ in position order. On overflow at level $\ell<L-1$, we compact the shortest even-length prefix that restores capacity. Each successive block of four yields two summaries for level $\ell+1$, and any trailing pair yields one. Level $L-1$ forwards overflow unchanged to the shared top level. Nominal coverage doubles with each promotion, so recent arrivals typically retain finer detail.
+Each KV group supports up to $K$ clusters, each with $L$ private levels of $B\geq 2$ slots. KV pairs enter level~$0$ in position order. On overflow at level $\ell<L-1$, we compact the shortest even-length prefix that restores capacity. Each successive block of four yields two summaries for level $\ell+1$, and any trailing pair yields one. Level $L-1$ forwards overflow unchanged to the shared top level. Nominal coverage doubles with each promotion, so recent arrivals typically retain finer detail. At readout, each entry $i$ contributes a single attention logit. We add $\log w_i$ to this logit before softmax to account for the $w_i$ tokens it represents.
 
 \paragraph{Adaptive merging.}
 Entries with similar pre-RoPE keys can differ sharply in the post-RoPE keys or values used by attention. We therefore split each block adaptively. Four is the smallest block size allowing multiple contiguous splits at a $2{:}1$ ratio. A $1{\mid}3$ or $3{\mid}1$ split can isolate an outlier at either end.
 
-Entry $i$ represents $w_i$ tokens. Splitting a block after entry $t$ gives the partition $\mathcal{P}_t$. For each part $S\in\mathcal{P}_t$, we compute its mass and weighted means
+Splitting a block after entry $t$ gives the partition $\mathcal{P}_t$. For each part $S\in\mathcal{P}_t$, we compute its mass and weighted means
 \begin{equation}
  w_S=\sum_{i\in S}w_i,\qquad
  \bar{\mathbf{x}}_S=\frac{1}{w_S}\sum_{i\in S}w_i\mathbf{x}_i,
 \end{equation}
-where $\mathbf{x}_i$ denotes the post-RoPE key $\mathbf{k}_i$ or the value $\mathbf{v}_i$. Before softmax, we add $\log w_S$ to the summary's attention logit to account for its token multiplicity.
+where $\mathbf{x}_i$ denotes the post-RoPE key $\mathbf{k}_i$ or the value $\mathbf{v}_i$.
 
 To balance key and value scales, we score splits by normalized reconstruction error
 \begin{equation}
@@ -114,34 +114,36 @@ The nominal coverage $C(L)$ guides allocation. If the required depth exceeds the
 | 正文 | 修改时需保持的约定 | 源码 |
 | --- | --- | --- |
 | Private cache levels | $B$ 是每簇每私有层的有效槽数 `B_prime`。$L$ 只计私有层，`L_alloc` 还包含一层共享槽。最高私有层溢出时原样转入共享层。 | [append_shared](../litgpt/log_kv_shared.py) |
-| Adaptive merging | 路由和中心用 pre-RoPE key。启用 `post_rope_mean` 时，压缩与读出用 post-RoPE key。$\log w$ 补偿一个摘要代表的 token 数。 | [键的写入与读出](../litgpt/log_kv_cache.py) · [注意力打包](../litgpt/log_kv_pack.py) |
+| Adaptive merging | 路由和中心用 pre-RoPE key。Alpha F 用 `post_rope_mean`，以 post-RoPE key 合并和读出。每条摘要读出一次，补偿 $\log w_i$。兼容路径 `multi` 的每个锚点补偿为 $\log w_i-\log M_i$。 | [键的写入与读出](../litgpt/log_kv_cache.py) · [注意力打包](../litgpt/log_kv_pack.py) · [多锚点补偿](../litgpt/log_kv_position.py) |
 | 局部误差保证 | 质量上限使固定两两合并始终可行。误差比较限于同一四元组的可行切分，不外推到全局切分或未来查询。 | [select_cuts / apply_cuts](../litgpt/beta_log_kv.py) |
 | Shared top level | 从整个 KV 组的同簇相邻对中选出质量和最小的一对。腾出的槽可给另一簇。共享层不限制单条摘要的质量。 | [_tier_plan](../litgpt/log_kv_shared.py) |
 | Storage bound | $M(N)$ 计算每层每组的逻辑槽数。$C(L)$ 用于推理前定容，不保证实际覆盖量。正文按未截断规则推导对数界，附录说明 $L\leq 6$ 的实现上限。 | [shared_tier_levels](../litgpt/log_kv_int8.py) |
 
-## Dynamic Exact Span Pool
+## Dynamic Exact Pool
 
 正文保留三组公式，采用 [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 的 `novelty_tok` 评分与 `full` 整段置换。每层共享选位，$P=2{,}048$，片段最长 32 个 token，无固定前缀。
 
 ```latex
-\subsubsection{Dynamic Exact Span Pool.}
+\subsubsection{Dynamic Exact Pool.}
 
-Adaptive merging minimizes local reconstruction error, yet small key perturbations aligned with a future query can substantially alter attention weights. Once tokens are merged, their individual KV pairs cannot be recovered from the resulting summary. \method{} therefore selects spans for exact retention before semantic routing and compression. At inference, each layer reserves $P$ slots for this pool (Appendix~\ref{app:setup}). All KV groups in the layer retain the same positions and store their own KV pairs at cache precision.
+Although adaptive merging minimizes local mass-weighted distortion, compression can irreversibly
+discard token-level distinctions essential for the exact
+retrieval of names, identifiers, and numerical values. Therefore, \method{} retains selected spans in a dynamic exact pool before semantic routing and compression.
 
-\paragraph{Span formation.}
-Token-level selection can separate a number from its unit. We therefore retain contiguous spans as units. At each flush, we split tokens leaving the recent window at natural boundaries, position gaps, or a fixed length limit. An unfinished tail counts toward $P$ and continues across flushes while positions remain contiguous.
+\paragraph{Span formation and scoring.}
+To preserve local context, we retain contiguous spans. At each flush, we split tokens leaving the recent window at natural boundaries, position gaps, or a fixed length limit.
 
-\paragraph{Span scoring.}
-Cluster centroids summarize previously archived keys. A key far from every centroid may lose distinctive features when merged. Since a span average can obscure such keys, we use token-level key novelty as a proxy for retention value.
+To decide which spans to retain in the exact pool, we estimate the \emph{incompressibility} of both new and resident spans.
 
-At the start of each flush, we score new and resident spans against the active centroids $\mathcal{C}_g$ of KV group $g$, skipping groups with $\mathcal{C}_g=\emptyset$. For a $d$-dimensional pre-RoPE key $\mathbf{u}_{ig}$, let $E_{ig}=\max(\|\mathbf{u}_{ig}\|_2^2,d\varepsilon)$. Token $i$'s novelty is its normalized squared distance to the nearest centroid,
+For each KV group $g$, let $\mathcal{C}_g$ denote the set of centroids active at the start of the flush. We skip groups with $\mathcal{C}_g=\emptyset$.
+For a $d$-dimensional pre-RoPE key $\mathbf{u}_{ig}$, let $E_{ig}=\max(\|\mathbf{u}_{ig}\|_2^2,d\varepsilon)$. We score token $i$ by its normalized squared distance to the nearest centroid,
 \begin{equation}
  \nu_{ig}=\min_{\mathbf{c}\in\mathcal{C}_g}
  \frac{[E_{ig}-2\mathbf{u}_{ig}^{\top}\mathbf{c}+\|\mathbf{c}\|_2^2]_+}{E_{ig}},
 \end{equation}
 where $[x]_+=\max(x,0)$ guards against roundoff.
 
-Within each group, averaging the top quarter of token scores highlights distinctive keys while limiting the influence of outliers in longer spans. We then average the two highest group scores to capture novelty concentrated in a few groups. Let $T_m$ average the $m$ largest scores, or all scores if fewer are available. With $m_s=\max(1,\lfloor |s|/4\rfloor)$, we compute
+Within each group, we average the top quarter of token scores to emphasize hard-to-compress tokens while reducing reliance on a single maximum in longer spans. Since all KV groups in a layer retain the same positions, we average the two highest group scores to capture spans that are difficult to compress in only a few groups. Let $T_m$ average the $m$ largest scores, or all scores if fewer are available. With $m_s=\max(1,\lfloor |s|/4\rfloor)$, we compute the span's incompressibility score
 \begin{equation}
 \begin{aligned}
  q_g(s)&=T_{m_s}\bigl(\nu_{ig}:i\in s\bigr),\\
@@ -150,10 +152,10 @@ Within each group, averaging the top quarter of token scores highlights distinct
 \end{equation}
 Without active centroids, $q(s)=0$.
 
-\paragraph{Pool maintenance and replacement.}
-We interpret $q(s)$ as estimated value per slot. To reduce turnover as centroids shift, we set $\rho(s)=\gamma q(s)$ with $\gamma>1$ for resident spans that were already closed at the start of the flush. We use $\rho(s)=q(s)$ for all others, including newly completed spans.
+\paragraph{Pool maintenance.}
+At inference, each layer allocates $P$ token slots to the exact pool (Appendix~\ref{app:setup}). A span $s$ occupies $|s|$ slots, and we use its incompressibility score $q(s)$ as its estimated value per slot. To reduce turnover as centroids shift, we set $\rho(s)=\gamma q(s)$ with $\gamma>1$ for resident spans that were already closed at the start of the flush. We use $\rho(s)=q(s)$ for all others, including newly completed spans.
 
-We reserve space for any unfinished tail, removing the lowest-scoring closed residents as needed. We then consider each unselected span $s$ once in descending order of $\rho$, admitting it if it fits. Otherwise, we collect closed residents $\mathcal{R}$ in ascending order of $\rho$ until their removal would make room for $s$.
+We keep any unfinished span in the pool until the next flush, evicting the lowest-scoring closed spans as needed. We then consider each unselected span $s$ once in descending order of $\rho$, admitting it if it fits. Otherwise, we collect closed residents $\mathcal{R}$ in ascending order of $\rho$ until their removal would make room for $s$.
 
 Each span $s$ contributes $|s|\rho(s)$ to the pool's estimated value $U$. Since we evict whole spans, we replace $\mathcal{R}$ with $s$ exactly when
 \begin{equation}
@@ -161,7 +163,7 @@ Each span $s$ contributes $|s|\rho(s)$ to the pool's estimated value $U$. Since 
 \end{equation}
 Each accepted swap strictly increases $U$ under the current flush's fixed scores without guaranteeing global optimality.
 
-Only rejected and displaced spans enter the hierarchy. Retained tokens participate in attention with unit mass and RoPE applied at their original positions. Appendix~\ref{app:implementation} specifies the boundary rules, scoring parameters, and reinsertion procedure.
+Only rejected and displaced spans enter the hierarchy. Each group stores its own KV pairs for retained tokens at cache precision. These tokens participate in attention with unit mass and RoPE applied at their original positions. Appendix~\ref{app:implementation} specifies the boundary rules, scoring parameters, and reinsertion procedure.
 ```
 
 ### 正文与实现的对应关系
@@ -169,9 +171,9 @@ Only rejected and displaced spans enter the hierarchy. Retained tokens participa
 | 正文 | 修改时需保持的约定 | 源码 |
 | --- | --- | --- |
 | 压缩前分流 | 每层独立决定保留位置。池中每个 token 在缓存精度下保留独立的 K/V，按原位置读出。仅其余 token 进入语义路由，避免重复计入摘要。 | [_alpha_route_flush](../litgpt/log_kv_cache.py) · [read_exact_attention](../litgpt/log_kv_int8.py) |
-| Span formation | 边界由 token 末尾的标点、换行或 EOS 标记。位置中断、长度上限也会闭合片段。未闭合尾段占用同一个 $P$。 | [边界表](../litgpt/tokenizer.py) · [cut_spans](../litgpt/alpha_log_kv.py) |
-| Span scoring | 新旧片段使用更新前的簇中心。先在各组内对片段中新颖度最高的四分之一 token 求均值，再对得分最高的两个有效组求均值。无有效组时得分为零。 | [novelty_tok_scores](../litgpt/alpha_log_kv.py) |
-| Pool maintenance and replacement | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段总分严格比较，换出时多腾出的槽位不折价。固定本次 flush 的得分时，每次接受置换都使 $U$ 严格增加。 | [choose_spans](../litgpt/alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
+| Span formation | 边界包括 `.!?;。！？；`、换行和 EOS。冒号、连字符和 `．` 不触发切分。位置中断、长度上限也会闭合片段。未闭合尾段占用同一个 $P$。 | [边界表](../litgpt/tokenizer.py) · [cut_spans](../litgpt/alpha_log_kv.py) |
+| Span scoring | 用 flush 开始时的活跃簇中心估计新旧片段的不可压缩性。各组以 pre-RoPE key 到最近中心的归一化平方距离为 token 得分，取片段内最高四分之一的均值，再对得分最高的两个有效组求均值。无有效组时得分为零。 | [novelty_tok_scores](../litgpt/alpha_log_kv.py) |
+| Pool maintenance | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段总分严格比较，换出时多腾出的槽位不折价。固定本次 flush 的得分时，每次接受置换都使 $U$ 严格增加。 | [choose_spans](../litgpt/alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
 
 ## Appendix
 
