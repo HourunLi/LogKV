@@ -2,6 +2,48 @@
 
 Method 先介绍语义簇的建立与维护，再介绍簇内层级压缩，最后介绍 Alpha 精确池。启用 Alpha 时，精确池在分簇与压缩之前决定哪些片段需要保留。
 
+## Online Semantic Clustering
+
+正文保留旧簇匹配和最远点采样两组公式。审稿时按[写作规则](paper-writing-rules.md) W19、W20 核对候选选择、直接接纳和满簇后的更新。
+
+```latex
+\subsubsection{Online Semantic Clustering.}
+
+Averaging unrelated KV pairs can obscure distinctions that matter to future queries. \method{} therefore clusters tokens by semantic similarity before compression. Since rotary position encoding (RoPE) can separate identical keys at different positions, we estimate similarity from pre-RoPE key distances. At each flush, we cluster the tokens selected for compression independently within each layer and KV group.
+
+\paragraph{Matching existing clusters.}
+Nearby tokens often share context, so we favor recent clusters when ranking candidates with comparable key distances. Since topics can recur after long gaps, we keep the acceptance radius $R$ independent of position.
+
+We hold each active cluster's centroid $\boldsymbol{\mu}_c$ and latest member position $p_c^{\max}$ fixed throughout the flush. For token $i$ at position $p_i$ with pre-RoPE key $\mathbf{u}_i$, let $d_{ic}=\|\mathbf{u}_i-\boldsymbol{\mu}_c\|_2^2$ and $\delta_{ic}=\max(p_i-p_c^{\max},0)$. If $a>0$ clusters are active, we select
+\begin{equation}
+ c_i^\star=\arg\min_{1\leq c\leq a}
+ \left(d_{ic}+\eta\frac{\delta_{ic}}{\delta_{ic}+\tau}\right).
+\end{equation}
+Here $\eta$ bounds the position penalty and $\tau$ sets the gap scale (Appendix~\ref{app:implementation}). We test only the selected cluster $c_i^\star$ and assign $i$ directly when $d_{i c_i^\star}\leq R^2$.
+
+\paragraph{Opening new clusters.}
+Tokens far from their candidate centroids may still be close to one another. To reduce redundancy among the $K$ clusters available per group, we select seeds by farthest-point sampling.
+
+Let $\mathcal{U}$ denote the unassigned tokens (all tokens submitted for compression if $a=0$). We select $m=\min(K-a,|\mathcal{U}|)$ seeds from $\mathcal{U}$, each starting a new cluster. If $m>0$, the first seed maximizes the squared distance $d_{i c_i^\star}$ to its candidate centroid, or the squared key norm $\|\mathbf{u}_i\|_2^2$ when $a=0$.
+
+For the current seed set $\mathcal{S}$, with $1\leq|\mathcal{S}|<m$, we select
+\begin{equation}
+ i^\star=\arg\max_{i\in\mathcal{U}\setminus\mathcal{S}}
+ \min_{j\in\mathcal{S}}\|\mathbf{u}_i-\mathbf{u}_j\|_2^2.
+\end{equation}
+Once all $K$ clusters are active, each remaining token joins the nearest centroid or new seed without a position penalty or radius test. The cluster count remains fixed thereafter.
+
+At the end of every flush, we update $p_c^{\max}$ and maintain each centroid as the running mean of its members' pre-RoPE keys. Newly assigned KV pairs enter each cluster's compression hierarchy in position order.
+```
+
+### 正文与实现的对应关系
+
+| 正文 | 修改时需保持的约定 | 源码 |
+| --- | --- | --- |
+| Matching existing clusters | 每个样本、层和 KV 组独立路由。一次 flush 内固定旧簇中心与最大位置。位置间隔影响候选排序，直接接纳只检验所选中心的 pre-RoPE 键距离。 | [候选与接纳](../litgpt/log_kv_cache.py#L3170) · [满簇路由](../litgpt/log_kv_route_triton.py#L882) |
+| Opening new clusters | 首个种子取候选中心距离最大的未分配 token，冷启动时取键范数最大者。后续仅与本次已选种子比较。当前关闭 `semantic_seed_stop`，可用簇位和未分配 token 数共同决定开簇数。 | [选种与分配](../litgpt/log_kv_cache.py#L5558) · [相同键的冷启动测试](../tests/test_log_kv_orphans.py#L205) |
+| Online updates | 簇位用满后，未直接接纳的 token 按键距离分给最近的旧中心或新种子。簇数固定，成员均值和最大位置继续更新。每簇按原位置顺序写入新成员。 | [按簇提交](../litgpt/log_kv_cache.py#L5644) · [增量均值](../litgpt/log_kv_cache.py#L5180) · [延迟归档](../litgpt/log_kv_cache.py#L4309) |
+
 ## Logarithmic-Space Intra-Cluster Compression
 
 正文保留六组公式，分层定容与合并实现见附录。主文档需加载 `amsmath` 并定义 `\method`。
@@ -149,7 +191,7 @@ We adapt Qwen3-8B-Base to the compressed cache with $K=12$, $B=740$, and no exac
 We train for $2{,}000$ AdamW steps with weight decay $0.1$. Each step processes eight sequences, one per eight-GPU Ulysses group. The learning rate increases linearly to $5\times10^{-6}$ over 100 steps, then follows a cosine schedule with a minimum of $3\times10^{-6}$.
 
 \paragraph{Inference.}
-With the adapted weights frozen, we raise the cluster limit to $K=24$ and enable the exact pool with $P=2{,}048$ slots per layer. Both stages use a recent window of $W=2{,}048$ tokens and flush every $2{,}048$ tokens. At evaluation, the YaRN factor is the target length divided by 32K. We reserve $1{,}024$ additional positions for generation.
+With the adapted weights frozen, we raise the cluster limit to $K=24$ and enable the exact pool with $P=2{,}048$ slots per layer. Both stages use a recent window of $W=2{,}048$ tokens and flush every $2{,}048$ tokens. In the default evaluation schedule, we disable YaRN at 32K. For longer contexts, we set the scaling factor to the target length divided by 32K, excluding the $1{,}024$ positions reserved for generation.
 
 \subsection{Cache Allocation}
 \label{app:budget}
@@ -193,13 +235,16 @@ The 297 bytes per hierarchy entry include 25 bytes of metadata. Each cluster has
 \subsection{Implementation Details}
 \label{app:implementation}
 
+\paragraph{Semantic clustering.}
+We set the maximum position penalty $\eta=1$, the gap scale $\tau=2{,}048$ tokens, and the direct assignment radius $R=1$. Ties favor the earliest token when selecting seeds and the lowest cluster index when assigning tokens.
+
 \paragraph{Hierarchical merging.}
-We set $\varepsilon=10^{-12}$ for both error normalization and novelty scoring. We break ties between splits in the order $t=2,1,3$. At the shared level, ties favor the pair with the earliest starting position. Each summary stores the minimum, maximum, and sum of its original token positions.
+We set $\varepsilon=10^{-12}$ for both error normalization and span scoring. We break ties between splits in the order $t=2,1,3$. At the shared level, ties favor the pair with the earliest starting position. Each summary stores the minimum, maximum, and sum of its original token positions.
 
 One Triton kernel fuses split selection and merging, with one program per block. A second kernel parallelizes shared-level updates across KV groups, with one program per group per sequence. Insertions within a group proceed sequentially because each update can change the lightest pair. Each search scans the $KB$ slots in parallel.
 
 \paragraph{Exact span retention.}
-We close spans at 32 tokens or earlier at sentence-final punctuation, semicolons, newlines, or end-of-sequence markers. We precompute boundary token IDs after stripping trailing spaces, tabs, carriage returns, quotation marks, and closing brackets from each decoded token. A position gap closes the preceding span. No slots are reserved for a fixed prefix.
+We cap spans at 32 tokens and split before position gaps. Newlines and end-of-sequence markers close a span, as do ASCII periods, the ideographic full stop, and both ASCII and fullwidth exclamation marks, question marks, and semicolons. Colons and hyphens do not trigger a split. We precompute boundary token IDs after stripping trailing spaces, tabs, carriage returns, quotation marks, and closing brackets from each decoded token. No slots are reserved for a fixed prefix.
 
 We set the retention multiplier to $\gamma=1.1$. Ties in $\rho$ favor earlier spans for admission and later spans for eviction. When all scores are zero, candidates can only fill free slots. Displaced tokens can predate entries already in their destination cluster. We restore position order at level~$0$ of each affected cluster and update higher levels only through ordinary promotions.
 ```
@@ -209,7 +254,9 @@ We set the retention multiplier to $\gamma=1.1$. Ties in $\rho$ favor earlier sp
 | 附录 | 修改时需保持的约定 | 配置与源码 |
 | --- | --- | --- |
 | Experimental Setup | 继续预训练用 $K=12$、$B=740$、$P=0$。Alpha F 在冻结权重上启用 $K=24$、$P=2{,}048$。 | [继续预训练](../exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml) · [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) |
+| YaRN | 默认 `per_length` 在 32K 保留 `rope_adjustments: null`，64K 至 1M 依次使用 2、4、8、16、32 倍缩放，计算时不含生成余量。 | [评测入口](../eval.sh) · [overrides_for](../long_eval_plan.py) |
 | Cache Allocation | $N$ 包含 1,024 个生成位置。每档以同长度 $P=1{,}024$、$B=364$ 的常驻字节数为上限，重算深度后取能容纳的最大整数宽度。 | [评测长度](../long_eval_plan.py) · [参考预算](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml) · [逐档宽度](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_cache.yaml) |
 | Byte accounting | 按单序列、单层计算层级缓存和精确池的常驻字节。固定缓冲区在比较中抵消，临时工作区另计入峰值。 | [shared_ladder_bytes](../litgpt/log_kv_int8.py) · [缓存分配](../litgpt/log_kv_cache.py) · [INT8 存储布局](logkv-v2.md) |
+| Semantic clustering | $\eta=1$，$\tau=2{,}048$，$R=1$。选种同分时取位置最早的 token，分配同分时取编号最小的候选簇。 | [基础配置](../exp/qwen8b-32k/arc_gamma_k12_b128_p1024_2k.yaml#L39) · [位置排序](../litgpt/log_kv_cache.py#L5443) · [距离比较](../litgpt/log_kv_cache.py#L5589) |
 | Hierarchical merging | 私有层融合切分与合并。共享层跨组并行，组内依次插入，每次需要合并时并行搜索候选。开销数字需引用同配置的实测结果。 | [Triton 更新](../litgpt/log_kv_updates_triton.py) |
 | Exact span retention | 同分时优先接纳较早片段、换出较晚片段。延迟归档时仅重排受影响簇的第 0 层，上层按正常进位更新。 | [choose_spans](../litgpt/alpha_log_kv.py) · [_alpha_commit_joins](../litgpt/log_kv_cache.py) |
