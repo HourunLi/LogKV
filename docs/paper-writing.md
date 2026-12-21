@@ -184,7 +184,7 @@ Only rejected and displaced spans enter the hierarchy. Each group stores its own
 | 压缩前分流 | 每层独立决定保留位置。池中每个 token 在缓存精度下保留独立的 K/V，按原位置读出。仅其余 token 进入语义路由，避免重复计入摘要。 | [_alpha_route_flush](../litgpt/log_kv_cache.py) · [read_exact_attention](../litgpt/log_kv_int8.py) |
 | Span formation | 边界包括 `.!?;。！？；`、换行和 EOS。冒号、连字符和 `．` 不触发切分。位置中断、长度上限也会闭合片段。未闭合尾段占用同一个 $P$。 | [边界表](../litgpt/tokenizer.py) · [cut_spans](../litgpt/alpha_log_kv.py) |
 | Span scoring | 用 flush 开始时的活跃簇中心估计新旧片段的不可压缩性。各组以 pre-RoPE key 到最近中心的归一化平方距离为 token 得分，取片段内最高四分之一的均值，再对得分最高的两个有效组求均值。无有效组时得分为零。 | [novelty_tok_scores](../litgpt/alpha_log_kv.py) |
-| Pool maintenance | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段严格比较。$\lambda$ 对应 `log_kv_alpha_swap_policy`：`full` 为 $\lambda=0$（Alpha F，换出不折价，$U$ 严格增加），`p3` 为 $\lambda=1$（正文配置，只折价最后一个换出段多腾出的槽位）。$\sigma$ 取空位与整段换出共同多腾出的容量，$\sigma<\lvert r_k\rvert$ 由收集的最小性给出。`p3_guard`（D11）只在新段密度严格高于所有换出段时折价，仍不恢复 $U$ 单调。 | [choose_spans](../litgpt/alpha_log_kv.py) · [consumed_swap_cost](../litgpt/alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
+| Pool maintenance | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段严格比较。$\lambda$ 对应 `log_kv_alpha_swap_policy`：`full` 为 $\lambda=0$（Alpha F，换出不折价，$U$ 严格增加），`p3` 为 $\lambda=1$（正文配置，只折价最后一个换出段多腾出的槽位）。$\sigma$ 取空位与整段换出共同多腾出的容量，$\sigma<\lvert r_k\rvert$ 由收集的最小性给出。`p3_guard`（D11）只在新段密度严格高于所有换出段时折价，仍不恢复 $U$ 单调。 | [choose_spans](../litgpt/alpha_log_kv.py) · [consumed_swap_cost](../litgpt/alpha_log_kv.py) · [界的回归测试](../tests/test_alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
 
 ## Appendix
 

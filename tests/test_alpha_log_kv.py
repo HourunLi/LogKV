@@ -929,3 +929,117 @@ def test_post_rope_mean_matches_independently_rotated_values(device, beta):
     for backend in (("torch", "triton") if device == "cuda" else ("torch",)):
         k, v = pack_mid_kv(c, c._semantic_attention_plan(), chunk, chunk, 16, backend=backend)
         torch.testing.assert_close(k[..., :8], v[..., :8])
+
+
+def _pool_and_flush(rng, max_span):
+    """One row of `cut_spans` inputs: closed residents, an optional pending tail, and a flush."""
+    sizes = [int(rng.integers(1, max_span + 1)) for _ in range(int(rng.integers(0, 4)))]
+    closed = [True] * len(sizes)
+    if sizes and rng.random() < .3:
+        closed[-1] = False  # Only the last pool span may be unfinished.
+    count = int(rng.integers(1, 2 * max_span))
+    start = sum(sizes) + int(rng.integers(0, 3))
+    return (list(zip(sizes, closed)), list(range(sum(sizes))),
+            list(range(start, start + count)), (rng.random(count) < .25).tolist())
+
+
+def _accepted_swaps(cut, trace):
+    """Rebuild the surplus and the true utility change of every accepted replacement
+    from the recorded eviction decisions alone, without repricing them."""
+    for lengths, row in zip(cut.length_rows, trace):
+        size, density = lengths.tolist(), row["densities"]
+        for i, attempt in row["attempts"].items():
+            if not (attempt["accepted"] and attempt["victims"]):
+                continue
+            victims = attempt["victims"]
+            assert attempt["cost"] == pytest.approx(sum(density[j] * size[j] for j in victims))
+            freed = attempt["room"] + sum(size[j] for j in victims)
+            assert attempt["available"] == freed
+            yield dict(surplus=freed - size[i], delta=density[i] * size[i] - attempt["cost"],
+                       marginal=density[victims[-1]], last_span=size[victims[-1]])
+
+
+@pytest.mark.parametrize("policy", ["full", "p3"])
+def test_pool_swaps_bound_the_one_step_utility_loss(policy):
+    """Alpha F never lowers the pool's value; P3 lowers it by at most the surplus
+    capacity priced at the marginal evicted span. See docs/paper-writing.md."""
+    import numpy as np
+
+    from litgpt.alpha_log_kv import choose_spans, cut_spans
+
+    rng, swaps = np.random.default_rng(20241221), 0
+    for _ in range(200):
+        max_span = int(rng.integers(2, 33))
+        rows = [_pool_and_flush(rng, max_span) for _ in range(int(rng.integers(1, 4)))]
+        old_spans, old_positions, new_positions, ends = map(list, zip(*rows))
+        width = max(len(positions) for positions in old_positions)
+        cut = cut_spans(old_spans, old_positions, new_positions, ends, width, max_span)
+        if cut is None:
+            continue
+        scores = rng.random(sum(len(lengths) for lengths in cut.length_rows)).tolist()
+        widest = max(int(lengths.sum()) for lengths in cut.length_rows)
+        budget = max(1, int(rng.integers(20, 80)) * widest // 100)  # Keep the pool contended.
+        trace = []
+        selection = choose_spans(cut, scores, budget, swap_policy=policy, diagnostics=trace)
+        assert selection.keep == choose_spans(cut, scores, budget, swap_policy=policy).keep
+        for swap in _accepted_swaps(cut, trace):
+            swaps += 1
+            # Free slots and whole-span eviction together never release more
+            # capacity than the marginal span holds, whatever the free room was.
+            assert 0 <= swap["surplus"] < swap["last_span"]
+            bound = -swap["surplus"] * swap["marginal"] if policy == "p3" else 0.
+            assert swap["delta"] > bound - 1e-9 * max(1., abs(bound))
+    assert swaps > 80, "the trials must exercise replacements, not only free admissions"
+
+
+def test_p3_swap_reaches_the_surplus_bound_that_alpha_f_refuses():
+    from litgpt.alpha_log_kv import choose_spans, cut_spans
+
+    # A one-token candidate just above the retention bonus evicts a full-length
+    # resident: 31 of the 32 freed slots are surplus, and P3 charges none of them.
+    cut = cut_spans([[(32, True)]], [list(range(32))], [[100]], [[True]], 32, 32)
+    scores = [1., 1.1 + 1e-6]
+    trace = []
+    selection = choose_spans(cut, scores, 32, swap_policy="p3", diagnostics=trace)
+    swap, = _accepted_swaps(cut, trace)
+    assert (swap["surplus"], swap["last_span"], swap["marginal"]) == (31, 32, pytest.approx(1.1))
+    assert swap["delta"] == pytest.approx(-swap["surplus"] * swap["marginal"] + 1e-6)
+    assert swap["delta"] < 0 and selection.spans == [[(1, True)]]
+    # Alpha F prices the whole resident, so the same input keeps the resident.
+    full = []
+    assert choose_spans(cut, scores, 32, swap_policy="full", diagnostics=full).spans == [[(32, True)]]
+    assert not list(_accepted_swaps(cut, full))
+
+
+def test_mandatory_trimming_falls_outside_the_swap_guarantee():
+    from litgpt.alpha_log_kv import choose_spans, cut_spans
+
+    # The unfinished tail must stay, so the resident leaves with no acceptance
+    # test: the pool's value falls with no recorded swap to account for it.
+    cut = cut_spans([[(6, True)]], [list(range(6))], [[10, 11]], [[False, False]], 6, 64)
+    trace = []
+    selection = choose_spans(cut, [1., .1], 6, swap_policy="p3", diagnostics=trace)
+    assert selection.spans == [[(2, False)]]
+    assert not list(_accepted_swaps(cut, trace))
+    assert 2 * .1 < 6 * 1.1, "the trimmed resident was worth more than what the pool keeps"
+
+
+def test_p3_prices_the_surplus_at_the_marginal_span_only():
+    from litgpt.alpha_log_kv import choose_spans, cut_spans
+
+    # Two residents of unequal density are evicted for one six-token span. The
+    # four surplus slots are credited at the marginal (strongest) resident, so
+    # the swap passes; crediting the weakest, the mean, or only the marginal
+    # span's own slots would all price it out.
+    cut = cut_spans([[(4, True), (5, True)]], [list(range(9))], [list(range(100, 106))],
+                    [[False] * 5 + [True]], 9, 6)
+    trace = []
+    selection = choose_spans(cut, [.5, .9, .6], 10, swap_policy="p3", diagnostics=trace)
+    attempt = trace[0]["attempts"][2]
+    assert attempt["victims"] == [0, 1] and attempt["cost"] == pytest.approx(.55 * 4 + .99 * 5)
+    assert attempt["threshold"] == pytest.approx(attempt["cost"] - 4 * .99)
+    swap, = _accepted_swaps(cut, trace)
+    assert (swap["surplus"], swap["marginal"]) == (4, pytest.approx(.99))
+    assert swap["delta"] == pytest.approx(.6 * 6 - attempt["cost"])
+    assert swap["delta"] > -swap["surplus"] * swap["marginal"]
+    assert selection.spans == [[(6, True)]]
