@@ -1,0 +1,4 @@
+config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+eval_tag: ulysses_k12_checkpoint_a3_fixed_pairs
+eval_lengths: [32k, 64k, 128k]
+log_kv_ablation: fixed_pairs

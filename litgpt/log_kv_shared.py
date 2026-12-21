@@ -15,16 +15,32 @@ def _take(block, idx):
     return tuple(x[idx] if x is not None else None for x in block)
 
 
-def _tier_plan(tags, weights, ages, cluster, new_weights, new_ages):
+def tier_stats(caches):
+    """Snapshot after a request, outside the timed forward. Each merge frees exactly one slot."""
+    first = caches[0]
+    tags = torch.stack([cache.tier_cluster for cache in caches]).flatten(0, -2).cpu().numpy()
+    # Slot owner -1 denotes unused space. Physical slot indices need not match the owner.
+    rows = np.stack([np.bincount(row + 1, minlength=first.K_max + 1)[1:] for row in tags])
+    inserted = sum(cache.tier_insertions for cache in caches)
+    return dict(requests=1, clusters=rows.size, over_quota=int((rows > first.B).sum()),
+                insertions=inserted, merges=inserted - int(rows.sum()))
+
+
+def _tier_plan(tags, weights, ages, cluster, new_weights, new_ages, *, quota=None):
     """Choose same-cluster neighbours in age order, keeping physical slots stable."""
     steps = []
     free = [i for i in reversed(range(len(tags))) if tags[i] < 0]
+    if quota is not None:
+        # Keep the same physical free-slot order until this owner exhausts its quota.
+        room = quota - tags.count(cluster)
+        free = free[-room:] if room > 0 else []
     for w, age in zip(new_weights, new_ages):
         left = -1
         if free:
             slot = free.pop()
         else:
-            ordered = sorted(range(len(tags)), key=lambda i: (tags[i], ages[i], i))
+            candidates = range(len(tags)) if quota is None else (i for i, tag in enumerate(tags) if tag == cluster)
+            ordered = sorted(candidates, key=lambda i: (tags[i], ages[i], i))
             _, _, left, slot = min((weights[a] + weights[b], ages[a], a, b)
                                    for a, b in zip(ordered, ordered[1:]) if tags[a] == tags[b])
             if weights[left] == 0:
@@ -48,7 +64,8 @@ def _tier(cache, lane, rows, plans, replay, *, observe_merge=None):
         tags = cache.tier_cluster[b, g].tolist()
         weights = cache.level_w[b, g, :, top].flatten().tolist()
         ages = cache.level_p_lo[b, g, :, top].flatten().tolist()
-        steps = _tier_plan(tags, weights, ages, c, rows[2].tolist(), rows[8].tolist())
+        steps = _tier_plan(tags, weights, ages, c, rows[2].tolist(), rows[8].tolist(),
+                           quota=cache.B if cache.ablation == "fixed_top" else None)
         plans.append(steps)
         if getattr(cache, "_phase2_merges", None) is not None:
             cache._phase2_merges.jobs.append(([lane], [len(steps)], rows[8], steps))
@@ -217,6 +234,8 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         active, lengths = active[over], compact_lengths
         if top:
             tier_lanes = [lanes[i] for i in active]
+            if cache.tier_insertions is not None:
+                cache.tier_insertions += len(compact[0])
             if fused is None:
                 offset = 0
                 for lane, size in zip(tier_lanes, lengths):
@@ -240,6 +259,9 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         stats = getattr(cache, "beta_cut_stats", None)
         limit = 2 ** (ell + 2)
         layout = metadata[order.size:].view(-1, 3)
+        if cache.ablation == "fixed_pairs" and replay is None:
+            # Use the existing cut application in both Torch and Triton. Two-row tails use sentinel 1.
+            cuts = (layout[:, 1] // 2).to(torch.uint8)
         with logkv_timed("route_beta", enabled=replay is None):
             if fused is None:
                 stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats, layout=layout)

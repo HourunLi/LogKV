@@ -288,6 +288,7 @@ bplus = value_or("log_kv_alpha_bplus", False)
 if not isinstance(bplus, bool):
     raise ValueError("log_kv_alpha_bplus must be a YAML boolean")
 emit("LOG_KV_ALPHA_BPLUS", str(bplus).lower())
+emit("LOG_KV_ABLATION", value_or("log_kv_ablation", "none"))
 emit("LOG_KV_ALPHA_HYBRID", str(bool(value_or("log_kv_alpha_hybrid", False))).lower())
 emit("LOG_KV_BETA_NOVELTY", str(bool(value_or("log_kv_beta_novelty", True))).lower())
 emit("LOG_KV_BETA_ADAPTIVE_MERGE", str(bool(value_or("log_kv_beta_adaptive_merge", True))).lower())
@@ -503,6 +504,9 @@ if [ "${LOG_KV_ALPHA_SWAP_POLICY}" != "full" ]; then
 fi
 if [ "${LOG_KV_ALPHA_BPLUS}" = "true" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_alpha_bplus true)
+fi
+if [ "${LOG_KV_ABLATION}" != "none" ]; then
+    LOG_KV_ARG_LIST+=(--log_kv_ablation "${LOG_KV_ABLATION}")
 fi
 if [ "${LOG_KV_ALPHA_HYBRID}" = "true" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_alpha_hybrid true)

@@ -283,6 +283,50 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
             assert option in row[-1]
 
 
+def test_p3_ablation_launchers_match_the_reference(tmp_path):
+    from litgpt.log_kv_int8 import shared_ladder_bytes
+
+    configs = ROOT / "exp/qwen8b-32k"
+    base = configs / "eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml"
+    done, reference = _launcher(tmp_path, base, {"EVAL_LENGTHS": "32k,64k,128k"})
+    assert done.returncode == 0 and len(reference) == 3, done.stderr
+
+    def flags(row):
+        args = row[-1].split()
+        return dict(zip(args[::2], args[1::2], strict=True))
+
+    for index, (mode, widths) in enumerate([
+        ("no_pool", (377, 373, 371)),
+        ("single_cluster", (8400, 8496, 8544)),
+        ("fixed_pairs", (350, 354, 356)),
+        ("fixed_top", (350, 354, 356)),
+    ], start=1):
+        name = f"a{index}_{mode}"
+        done, rows = _launcher(tmp_path, configs / f"eval_ablation_{name}.yaml")
+        assert done.returncode == 0 and len(rows) == 3, done.stderr
+        for ref, row, width in zip(reference, rows, widths):
+            target = Path(row[0])
+            assert target == Path(ref[0]).parents[1] / f"ulysses_k12_checkpoint_{name}" / Path(ref[0]).name
+            assert row[1:-1] == ref[1:-1]  # Includes tasks, generation margin, limit and YaRN.
+            expected = flags(ref)
+            assert "--log_kv_ablation" not in expected
+            expected["--log_kv_ablation"] = mode
+            if mode == "no_pool":
+                del expected["--log_kv_alpha_score"], expected["--log_kv_alpha_swap_policy"]
+                expected["--log_kv_alpha_exact_tokens"] = "0"
+                expected["--log_kv_beta_novelty"] = "false"
+                window = _overrides(row[1])["block_size"] - 2048
+                ceiling = shared_ladder_bytes(window - 1024, 24, 364, 8) + 1024 * (8 * 272 + 9)
+                assert shared_ladder_bytes(window, 24, width, 8) <= ceiling
+                assert shared_ladder_bytes(window, 24, width + 1, 8) > ceiling
+            elif mode == "single_cluster":
+                assert width == 24 * int(expected["--log_kv_B_prime"])
+                expected["--log_kv_cluster_k_max"] = "1"
+                expected["--log_kv_semantic_replay_updates"] = "false"
+            expected["--log_kv_B_prime"] = str(width)
+            assert flags(row) == expected
+
+
 def test_the_launcher_runs_one_pass_per_length(tmp_path):
     config = tmp_path / "long.yaml"
     config.write_text("checkpoint_dir: /ckpt\noutput_path: /out\neval_lengths: [32k, 64k, 128k, 256k]\nlimit: 100\n"

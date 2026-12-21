@@ -1,0 +1,9 @@
+config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+eval_tag: ulysses_k12_checkpoint_a2_single_cluster
+eval_lengths: [32k, 64k, 128k]
+log_kv_ablation: single_cluster
+log_kv_cluster_k_max: 1
+log_kv_semantic_replay_updates: false
+# One centroid per KV group for novelty_tok. Keep the full model's K * B' slots per level.
+log_kv_B_prime: 8400
+log_kv_B_prime_by_length: {32k: 8400, 64k: 8496, 128k: 8544}

@@ -29,6 +29,7 @@ import logging
 import time
 import inspect
 import contextlib
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1286,6 +1287,7 @@ class LogKVLM(LM):
         log_kv_alpha_score: str = "cache",
         log_kv_alpha_swap_policy: str = "full",
         log_kv_alpha_bplus: bool = False,
+        log_kv_ablation: str = "none",
     ):
         super().__init__()
         self.process_group = process_group
@@ -1347,6 +1349,13 @@ class LogKVLM(LM):
         if log_kv_alpha_bplus and log_kv_alpha_score != "novelty_tok":
             raise ValueError("B+ requires Alpha F with log_kv_alpha_score=novelty_tok")
         self.log_kv_alpha_bplus = log_kv_alpha_bplus
+        self.log_kv_ablation = log_kv_ablation
+        if log_kv_ablation != "none" and (log_kv_dense_mode or swa_window_size is not None):
+            raise ValueError("LogKV ablations cannot be combined with dense attention or SWA")
+        track_top = (log_kv_shared_tier and log_kv_alpha_swap_policy == "p3"
+                     and not log_kv_dense_mode and swa_window_size is None
+                     and (log_kv_ablation == "fixed_top" or os.environ.get("LOGKV_TIER_STATS") == "1"))
+        self.tier_stats = Counter() if track_top else None
         if log_kv_alpha_swap_policy != "full" and log_kv_alpha_score != "novelty_tok":
             raise ValueError("P3 swap policies require log_kv_alpha_score=novelty_tok")
         if log_kv_alpha_score not in ("cache", "novelty_tok"):
@@ -1570,6 +1579,7 @@ class LogKVLM(LM):
             alpha_score=self.log_kv_alpha_score,
             alpha_swap_policy=self.log_kv_alpha_swap_policy,
             alpha_bplus=self.log_kv_alpha_bplus,
+            ablation=self.log_kv_ablation,
             alpha_hybrid=self.log_kv_alpha_hybrid,
             beta_novelty=self.log_kv_beta_novelty,
             beta_adaptive_merge=self.log_kv_beta_adaptive_merge,
@@ -1613,6 +1623,9 @@ class LogKVLM(LM):
             for block in self.model.transformer.h:
                 block.attn.apply_sliding_window_attention = True
             self.model.set_kv_cache(batch_size=1, max_seq_length=max_seq_length, device=self._device, dtype=dtype)
+        if getattr(self, "tier_stats", None) is not None:
+            for block in self.model.transformer.h:
+                block.attn.kv_cache.tier_insertions = 0
         if getattr(self, "log_kv_shared_tier", False) and not self.swa_window_size and max_seq_length >= 1048576:
             for block in self.model.transformer.h:
                 block.attn.kv_cache.beta_cut_stats = torch.zeros(2, dtype=torch.int64, device=self._device)
@@ -1693,6 +1706,9 @@ class LogKVLM(LM):
             print(f"🧮 persistent cache budget (excluding shared RoPE / transient workspace): {self.cache_budget}")
 
     def _reset_eval_cache(self) -> None:
+        if getattr(self, "tier_stats", None) is not None and self.model.transformer.h[0].attn.kv_cache.token_count:
+            from litgpt.log_kv_shared import tier_stats
+            self.tier_stats.update(tier_stats([block.attn.kv_cache for block in self.model.transformer.h]))
         if (getattr(self, "log_kv_shared_tier", False) and not self.log_kv_dense_mode and not self.swa_window_size
                 and _is_main() and not getattr(self, "_reported_cluster_stats", False)):
             first = self.model.transformer.h[0].attn.kv_cache
@@ -2548,6 +2564,7 @@ def main(
     log_kv_alpha_score: str = "cache",
     log_kv_alpha_swap_policy: str = "full",
     log_kv_alpha_bplus: bool = False,
+    log_kv_ablation: str = "none",
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2607,6 +2624,7 @@ def main(
     log_kv_alpha_score = _o("log_kv_alpha_score", log_kv_alpha_score)
     log_kv_alpha_swap_policy = _o("log_kv_alpha_swap_policy", log_kv_alpha_swap_policy)
     log_kv_alpha_bplus = _o("log_kv_alpha_bplus", log_kv_alpha_bplus)
+    log_kv_ablation = _o("log_kv_ablation", log_kv_ablation)
     log_kv_alpha_hybrid = bool(_o("log_kv_alpha_hybrid", log_kv_alpha_hybrid))
     log_kv_beta_novelty = bool(_o("log_kv_beta_novelty", log_kv_beta_novelty))
     log_kv_beta_adaptive_merge = bool(_o("log_kv_beta_adaptive_merge", log_kv_beta_adaptive_merge))
@@ -2764,7 +2782,7 @@ def main(
                 f"centroid={log_kv_semantic_centroid_backend}, "
                 f"replay_updates={log_kv_semantic_replay_updates}, "
                 f"alpha_score={log_kv_alpha_score}, alpha_swap_policy={log_kv_alpha_swap_policy}, "
-                f"alpha_bplus={log_kv_alpha_bplus}, "
+                f"alpha_bplus={log_kv_alpha_bplus}, ablation={log_kv_ablation}, "
                 f"beta_novelty={log_kv_beta_novelty}, beta_adaptive_merge={log_kv_beta_adaptive_merge}, "
                 f"gamma_level0_reinsert={log_kv_gamma_level0_reinsert}, gamma_top_merge={log_kv_gamma_top_merge}, "
                 f"gamma_level_slack={log_kv_gamma_level_slack}, gamma_cue_tokens={log_kv_gamma_cue_tokens}, "
@@ -2852,6 +2870,7 @@ def main(
             log_kv_alpha_score=log_kv_alpha_score,
             log_kv_alpha_swap_policy=log_kv_alpha_swap_policy,
             log_kv_alpha_bplus=log_kv_alpha_bplus,
+            log_kv_ablation=log_kv_ablation,
             log_kv_alpha_hybrid=log_kv_alpha_hybrid,
             log_kv_beta_novelty=log_kv_beta_novelty,
             log_kv_beta_adaptive_merge=log_kv_beta_adaptive_merge,
@@ -2919,7 +2938,7 @@ def main(
             _drop_empty_lengths(results)
         speed_samples = lm_model.all_gather_results(
             [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics,
-              "cache_budget": lm_model.cache_budget}], tag="inference speed and cache budget",
+              "cache_budget": lm_model.cache_budget, "tier_stats": lm_model.tier_stats}], tag="inference speed and cache budget",
         )
 
         # 落盘阶段：只有 rank 0 写文件（建目录、写 json/csv/xlsx）。其它 rank 什么都
@@ -2937,6 +2956,12 @@ def main(
                 "generate_until": gen_metrics,
                 "loglikelihood": ppl_metrics,
             }
+            if lm_model.tier_stats is not None:
+                tier = Counter()
+                for rank in speed_samples:
+                    tier.update(rank["tier_stats"])
+                if tier["clusters"]:
+                    inference_report["top_tier"] = dict(tier, over_quota_ratio=tier["over_quota"] / tier["clusters"])
             for kind in ("generation", "scoring"):
                 if inference_summary[kind]["requests"]:
                     print(f"⏱ 推理速度（{kind}，全部 rank 样本，单设备有效吞吐）: "
@@ -3055,6 +3080,7 @@ def main(
                     "log_kv_alpha_score": log_kv_alpha_score,
                     "log_kv_alpha_swap_policy": log_kv_alpha_swap_policy,
                     "log_kv_alpha_bplus": log_kv_alpha_bplus,
+                    "log_kv_ablation": log_kv_ablation,
                     "log_kv_alpha_hybrid": log_kv_alpha_hybrid,
                     "log_kv_beta_novelty": log_kv_beta_novelty,
                     "log_kv_beta_adaptive_merge": log_kv_beta_adaptive_merge,

@@ -75,7 +75,7 @@ def test_swa_auto_budget_and_reset():
                     semantic_pack_backend="torch", semantic_centroid_backend="sequential",
                     semantic_replay_updates=False, semantic_merge_passes=1,
                     alpha_exact_tokens=0, alpha_span_max_tokens=64, beta_novelty=False, beta_adaptive_merge=False,
-                    alpha_score="cache", alpha_swap_policy="full", alpha_bplus=False, alpha_hybrid=False,
+                    alpha_score="cache", alpha_swap_policy="full", alpha_bplus=False, alpha_hybrid=False, ablation="none",
                     copy_pool_tokens=0, copy_pool_policy="per_token", copy_pool_seed=0,
                     gamma_level0_reinsert=False, gamma_top_merge="fold", gamma_level_slack=2, gamma_cue_tokens=0,
                     gamma_literals=False, gamma_cue_guard=False, gamma_query_cue=False, gamma_surprisal=None,

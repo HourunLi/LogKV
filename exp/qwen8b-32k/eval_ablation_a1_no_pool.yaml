@@ -1,0 +1,11 @@
+config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+eval_tag: ulysses_k12_checkpoint_a1_no_pool
+eval_lengths: [32k, 64k, 128k]
+log_kv_ablation: no_pool
+log_kv_alpha_exact_tokens: 0
+log_kv_alpha_score: cache
+log_kv_alpha_swap_policy: full
+log_kv_beta_novelty: false
+# Spend the released pool bytes on the ladder under the P1024 / B'=364 ceiling.
+log_kv_B_prime: 377
+log_kv_B_prime_by_length: {32k: 377, 64k: 373, 128k: 371}

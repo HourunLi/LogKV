@@ -763,6 +763,7 @@ class LogStructuredKVCache(nn.Module):
         alpha_score: str = "cache",
         alpha_swap_policy: str = "full",
         alpha_bplus: bool = False,
+        ablation: str = "none",
     ) -> None:
         super().__init__()
         self._p1_shadow_args = None
@@ -785,6 +786,21 @@ class LogStructuredKVCache(nn.Module):
         self.allocate_second_order = bool(allocate_second_order)
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
+        self.ablation = ablation
+        if ablation not in ("none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top"):
+            raise ValueError(f"unknown LogKV ablation: {ablation}")
+        if ablation != "none":
+            if not shared_tier or budget_mode != "direct_int8" or copy_pool_tokens or alpha_bplus:
+                raise ValueError("LogKV ablations require the direct_int8 shared ladder without copies or B+")
+            if ablation == "no_pool":
+                if alpha_exact_tokens:
+                    raise ValueError("no_pool requires alpha_exact_tokens=0")
+            elif alpha_swap_policy != "p3":
+                raise ValueError(f"{ablation} requires the P3 exact pool")
+            if (cluster_k_max == 1) != (ablation == "single_cluster"):
+                raise ValueError("only the single_cluster ablation requires K=1")
+            if ablation == "single_cluster" and semantic_capacity_hard_cap_mult:
+                raise ValueError("single_cluster requires uncapped attach routing")
         if alpha_score not in ("cache", "novelty_tok"):
             raise ValueError(f"unknown alpha_score: {alpha_score}")
         if alpha_score == "novelty_tok" and (
@@ -877,7 +893,7 @@ class LogStructuredKVCache(nn.Module):
             raise ValueError("alpha_exact_tokens must be >= 0")
         if self.alpha_exact_tokens:
             if not (semantic_clusters and semantic_anchor_mode in ("mid", "post_rope_mean")
-                    and not allocate_second_order and cluster_k_max > 1):
+                    and not allocate_second_order and (cluster_k_max > 1 or ablation == "single_cluster")):
                 raise ValueError("AlphaLogKV requires semantic clusters, K > 1, mid anchors and no second-order allocation")
             if semantic_legacy_route or semantic_cluster_chunk_size:
                 raise ValueError("AlphaLogKV archives through the attach or unified route; legacy/chunk-tree routing is not supported")
@@ -1178,6 +1194,7 @@ class LogStructuredKVCache(nn.Module):
         if self.shared_tier:
             self._skip_empty_shared_tier = os.environ.get("LOGKV_SKIP_EMPTY_SHARED_TIER", "1") == "1"
             self._shared_tier_started = False
+            self.tier_insertions = None  # Enabled by the evaluator for top-tier diagnostics.
             self.register_buffer("tier_cluster", torch.full((batch_size, n_groups, self.K_max * B), -1,
                                                            dtype=torch.int16, device=device), persistent=False)
         self.recent_capacity = self.recent_size * 2 if self.semantic_clusters else self.recent_size
@@ -5305,7 +5322,8 @@ class LogStructuredKVCache(nn.Module):
             for tensor in (k_raw, v, positions):
                 tensor.record_stream(main)
             stream = None
-        if self.K_max == 1:
+        # Single-cluster Alpha still needs attach's ragged commit and delayed reinsertion.
+        if self.K_max == 1 and self.ablation != "single_cluster":
             if token_counts is not None:
                 raise ValueError("ragged attach routing requires K > 1")
             self._semantic_route_k1_batch(k_raw, v, positions, positions_host, record=record)
@@ -5443,6 +5461,8 @@ class LogStructuredKVCache(nn.Module):
         # Position order per row (stable); padding sorts last.
         valid_host = np.arange(tokens)[None, :] < counts[:, None]
         order = np.argsort(np.where(valid_host, host_pos, np.iinfo(np.int64).max), axis=1, kind="stable")
+        if self.ablation == "single_cluster":
+            return np.zeros((n_batch, n_groups, tokens), dtype=np.int8), order, counts
         # Free clusters per lane in index order, padded with K_max.
         alive = lanes(np.asarray(self._semantic_alive, dtype=bool))
         n_free = (~alive).sum(-1).astype(np.int64)
@@ -6020,6 +6040,8 @@ class LogStructuredKVCache(nn.Module):
         replay = any(kwargs.get(name) is not None for name in ("replay_op_log", "replay_op_log_host"))
         if self.alpha_bplus and (self._active_updates is not None or replay or kwargs.get("record_op_log")):
             raise RuntimeError("B+ is evaluation-only and does not support recording or replaying updates")
+        if self.ablation != "none" and (self._active_updates is not None or replay or kwargs.get("record_op_log")):
+            raise RuntimeError("LogKV ablations are evaluation-only and do not support recording or replaying updates")
         phase = "replay" if replay else "route"
         diagnostics = logkv_cache_diagnostics(self)
         with logkv_timed(phase), diagnostics.warn_on_sync(phase) if diagnostics else contextlib.nullcontext():
@@ -7498,6 +7520,8 @@ class LogStructuredKVCache(nn.Module):
             self.level_imp.zero_()
         if self.shared_tier:
             self._shared_tier_started = False
+            if self.tier_insertions is not None:
+                self.tier_insertions = 0
             self.tier_cluster.fill_(-1)
             if self.alpha_bplus:
                 self._bplus_owner.clear()

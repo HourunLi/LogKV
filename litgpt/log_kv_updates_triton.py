@@ -615,7 +615,7 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
                  K: tl.constexpr, B: tl.constexpr, L: tl.constexpr,
                  CAP: tl.constexpr, WIDTH: tl.constexpr, DK: tl.constexpr, DV: tl.constexpr,
                  BD: tl.constexpr, REPLAY: tl.constexpr, INT8: tl.constexpr, TRACK: tl.constexpr, TRACE: tl.constexpr,
-                 CAPTURE: tl.constexpr, SCORE_FIELDS: tl.constexpr, RECENTER: tl.constexpr):
+                 CAPTURE: tl.constexpr, SCORE_FIELDS: tl.constexpr, RECENTER: tl.constexpr, FIXED_TOP: tl.constexpr):
     program = tl.program_id(0)
     lane = tl.load(GROUP + program).to(tl.int64)
     BASE = lane * K * L * B
@@ -648,9 +648,15 @@ def _shared_tier(F, S, SCALES, DIRTY, TAG, STEPS, GROUP, OFFSETS, ORDER, CLUSTER
             dest = tl.load(STEPS + step * 2 + 1)
         else:
             dest = tl.min(tl.where((slot < CAP) & (tag < 0), slot, WIDTH), 0)
+            if FIXED_TOP:
+                # The terms include only occupied slots (unused and padded tags are -1).
+                owned = tl.sum((tag == cluster).to(tl.int32), 0)
+                dest = tl.where(owned >= B, WIDTH, dest)
             left = -1
             if dest == WIDTH:
                 live = links < CAP
+                if FIXED_TOP:
+                    live = live & (tag == cluster)
                 right = tl.minimum(links, WIDTH - 1)
                 mass = w + tl.gather(w, right, 0)
                 smallest = tl.min(tl.where(live, mass, float("inf")), 0)
@@ -795,7 +801,7 @@ def shared_tier_batch(cache, jobs, *, trace_distortion=False, trace_gain=False):
             cache.K_max, cache.B, cache.L_alloc, cap,
             triton.next_power_of_2(cap), cache.k_dim, cache.v_dim,
             triton.next_power_of_2(max(cache.k_dim, cache.v_dim)), replay, cache.real_int8, dirty is not None,
-            trace_distortion, capture, score_fields, recenter is not None,
+            trace_distortion, capture, score_fields, recenter is not None, cache.ablation == "fixed_top",
             num_warps=8, enable_fp_fusion=False,
         )
     if recenter is not None:
