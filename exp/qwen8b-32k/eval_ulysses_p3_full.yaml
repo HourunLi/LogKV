@@ -1,0 +1,6 @@
+# Use eval.sh's complete main and NIAH lists before the six inherited P3 length passes.
+config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+eval_tag: ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3_full
+eval_main: true
+benchmark: null
+niah_benchmark: null

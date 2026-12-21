@@ -272,17 +272,22 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 
 ## P3 四组消融
 
-四组均继承 [Full P3](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml)
-的 K12 checkpoint、任务、样本上限和真实分组 INT8 存储。每组只评测 32K、64K、128K 三档，分别写入独立的 `eval_tag` 目录。
-表中每簇宽度 B′ 按这三个长度排列，P 是精确池的 token 容量。
+四组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)，复用同一 K12 checkpoint 和真实分组 INT8 存储。
+每组先跑 32K 完整主线及 1K–32K NIAH，主线不限样本数。随后依次跑 32K、64K、128K、256K、512K、1M，
+逐档每任务上限 100 条。主线结果保存在各组的 `evaluate/<eval_tag>/`，长评结果在对应的 `long<长度>/` 子目录。
+
+长评包含 RULER、BABILong、总 PPL、Books PPL、NIAH Turns、LongBench v2 和 InfiniteBench。
+按已支持的长度，RULER SQuAD 跑到 128K，InfiniteBench 跑到 256K。主线已测的 32K Books PPL、Turns
+和八项 NIAH 不重复运行，汇总 32K 时应同时读取主线和 `long32k/`。
+表中 P 是精确池的 token 容量，每簇宽度 B′ 按六档长度排列，主线使用 32K 宽度。
 
 | 配置 | K | P | B′ | 相对 Full 的改动 |
 |---|---:|---:|---|---|
-| Full | 24 | 2048 | 350 / 354 / 356 | P3，片段上限 32，自适应合并，共享顶层 |
-| A1 `no_pool` | 24 | 0 | 377 / 373 / 371 | 关闭精确池，将释放的字节用于加宽摘要层 |
-| A2 `single_cluster` | 1 | 2048 | 8400 / 8496 / 8544 | 每层每个 KV 组只维护一个中心，保留 P3 和每层级的摘要槽总数 |
-| A3 `fixed_pairs` | 24 | 2048 | 350 / 354 / 356 | 四行压成两行时固定按相邻的两对合并，尾部两行照常合并 |
-| A4 `fixed_top` | 24 | 2048 | 350 / 354 / 356 | 顶层每簇最多占 B′ 行，满额后在该簇内合并按时间相邻且合计质量最小的一对 |
+| Full | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | P3，片段上限 32，自适应合并，共享顶层 |
+| A1 `no_pool` | 24 | 0 | 377 / 373 / 371 / 370 / 369 / 369 | 关闭精确池，将释放的字节用于加宽摘要层 |
+| A2 `single_cluster` | 1 | 2048 | 8400 / 8496 / 8544 / 8568 / 8592 / 8592 | 每层每个 KV 组只维护一个中心，保留 P3 和每层级的摘要槽总数 |
+| A3 `fixed_pairs` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 四行压成两行时固定按相邻的两对合并，尾部两行照常合并 |
+| A4 `fixed_top` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 顶层每簇最多占 B′ 行，满额后在该簇内合并按时间相邻且合计质量最小的一对 |
 
 A1 按 P=1024、B′=364 的逐档阶梯与精确池字节上限取最大整数宽度。A2 的单中心也参与精确池新颖度打分，
 该对照衡量多簇机制的整体贡献。簇元数据随 K 改变，报告实际占用时使用 `cache_budget.persistent_cache_bytes`。
@@ -295,7 +300,8 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_a3_fixed_pairs.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a4_fixed_top.yaml
 ```
 
-A4 自动记录 JSON 的 `inference_metrics.top_tier`，Full 可通过 `LOGKV_TIER_STATS=1` 启用同一统计。
+若原 P3 已有六档长评，只需用 `EVAL_LENGTHS=none bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml`
+补主线。配对比较前核对 32K 重叠任务的样本范围。A4 自动记录 JSON 的 `inference_metrics.top_tier`，Full 可通过 `LOGKV_TIER_STATS=1` 启用同一统计。
 `requests` 计非空缓存重置次数。每次重置前，跨层、KV 组和簇累计全部簇数 `clusters`（含空簇），
 其中顶层占用超过 B′ 的簇数为 `over_quota`，两者相除得到 `over_quota_ratio`。该比例只反映请求结束时的占用。
 `insertions` 和 `merges` 分别累计整个请求中的顶层插入行数和合并次数。每次合并释放一行，

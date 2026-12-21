@@ -48,6 +48,7 @@ def test_new_passes_have_the_right_windows_factors_and_tasks():
 @pytest.mark.parametrize(("config", "lengths"), [
     ("eval_ulysses_copy_pool_k12_p1024_per_token.yaml", "1m"),
     ("eval_ulysses_k12_checkpoint_k24_p1024_hybrid.yaml", "512k,1m"),
+    ("eval_ablation_a2_single_cluster.yaml", "512k,1m"),
 ])
 def test_ultra_only_launch_filters_inherited_infinitebench(tmp_path, config, lengths):
     from test_long_eval_plan import _launcher
@@ -70,8 +71,13 @@ def test_both_models_have_the_same_evaluation_entries():
         return {**base, **data}
 
     folders = [ROOT / "exp" / model for model in ("qwen1.7b-32k", "qwen8b-32k")]
+    # These two 8B subsets inherit full recipes but intentionally select fewer passes.
+    subsets = {"eval_full_cpt_dense_subset.yaml": ["128k"], "eval_full_word_first_subset.yaml": ["128k", "1m"]}
     for pattern in ("eval_full_*.yaml", "eval_long_*.yaml"):
-        assert {p.name for p in folders[0].glob(pattern)} == {p.name for p in folders[1].glob(pattern)}
+        shared = {p.name for p in folders[0].glob(pattern)}
+        extra = set(subsets) if pattern == "eval_full_*.yaml" else set()
+        assert shared.isdisjoint(extra)
+        assert {p.name for p in folders[1].glob(pattern)} == shared | extra
     for folder in folders:
         assert not list(folder.glob("eval_512k_1m_*.yaml"))
         assert not list(folder.glob("eval_long[0-9]*.yaml"))
@@ -82,7 +88,12 @@ def test_both_models_have_the_same_evaluation_entries():
                 assert data["checkpoint_dir"] == source["ckpt_dir"]
             else:
                 assert data["save_path"] == source["save_path"]
-            assert bool(data.get("log_kv_dense_mode")) == (path.stem in {"eval_full_dense", "eval_full_cpt_dense"})
+            dense = path.stem.removesuffix("_subset") in {"eval_full_dense", "eval_full_cpt_dense"}
+            assert bool(data.get("log_kv_dense_mode")) == dense
+            if path.name in subsets:
+                assert data["eval_lengths"] == subsets[path.name]
+                assert data["eval_main"] is False and data["long_limit"] == 50
+                continue
             assert data["eval_lengths"] == ["32k", "64k", "128k", "256k", "512k", "1m"]
             assert data["eval_main"] is True and data["long_limit"] == 100
 

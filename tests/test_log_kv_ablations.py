@@ -3,6 +3,7 @@ import pytest
 import torch
 
 from litgpt.config import Config
+from litgpt.log_kv_cache import LogStructuredKVCache
 from litgpt.log_kv_shared import _tier_plan, tier_stats
 from litgpt.model import GPT
 from test_alpha_bplus import F, cache_for
@@ -33,6 +34,32 @@ def test_single_cluster_orders_ragged_delayed_archives_and_updates_one_center(de
             assert cache.level_p_lo[b, g, 0, 0, :len(expected)].tolist() == expected
             assert cache.p_hi_c[b, g, 0] == max(expected)
             assert cache.centroid[b, g, 0].tolist() == pytest.approx([sum(expected) / len(expected)] * 128)
+
+
+def test_single_cluster_million_token_arrival_order_bound():
+    shape = (1, 1, 1048576 + 1024, 128)
+    opts = dict(F, **P3, ablation="single_cluster", cluster_k_max=1, B_prime=8592, recent_size=2048,
+                alpha_exact_tokens=2048, alpha_span_max_tokens=32, semantic_flush_granularity=2048,
+                dtype=torch.bfloat16, allocate_second_order=False, rope_n_elem=128,
+                cos_cache=torch.ones(1, 128).expand(shape[2:]), sin_cache=torch.zeros(1, 128).expand(shape[2:]))
+    cache = LogStructuredKVCache(shape, shape, **opts)
+    assert cache.level_order.dtype == torch.int32 and cache.B == 8592
+    with pytest.raises(ValueError, match="int32 arrival order"):
+        LogStructuredKVCache(shape, shape, **(opts | {"semantic_flush_granularity": 1}))
+
+    # One delayed token would reinsert the resident row and advance the phase twice.
+    k = torch.ones(1, 1, 1, 128, dtype=torch.bfloat16)
+
+    def archive(position):
+        pos = torch.tensor([[position]])
+        cache._semantic_route_three_phase(k, k, pos, pos.tolist(), record=False, token_counts=[1])
+
+    archive(1048575)
+    cache._set_semantic_level0_phase(0, 0, 0, 2**31 - 2)
+    with pytest.raises(OverflowError, match="arrival order"):
+        archive(1048574)
+    assert cache._semantic_level0_phase[0][0][0] == 2**31 - 2
+    assert cache.level_count.sum() == 1 and cache.level_p_lo[0, 0, 0, 0, 0] == 1048575
 
 
 @pytest.mark.parametrize("device", DEVICES)

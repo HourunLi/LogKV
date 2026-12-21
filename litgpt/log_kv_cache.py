@@ -1116,7 +1116,13 @@ class LogStructuredKVCache(nn.Module):
         if self.real_int8:
             if not (shared_tier and v_dim == k_dim == 128):
                 raise ValueError("direct_int8 requires 128-dimensional entries and the shared tier")
-            if max_seq_length * (B_prime + 1) >= 2**31:
+            # A2 archives each token once. Each full recent-window flush can additionally
+            # reinsert at most B' old rows once in its sole cluster per KV group.
+            max_reinserts = max_seq_length
+            if ablation == "single_cluster":
+                granularity = self.semantic_flush_granularity
+                max_reinserts = (max_seq_length + granularity - 1) // granularity
+            if max_seq_length + max_reinserts * B_prime >= 2**31:
                 raise ValueError("int32 arrival order could overflow during level-0 reinsertion")
         self.storage_bits = storage_bits
         self.sink_tokens = sink_tokens
@@ -4257,6 +4263,13 @@ class LogStructuredKVCache(nn.Module):
         p_hi = np.fromiter((self._semantic_p_hi_c[b][g][c] for b, g, c, _ in jobs), dtype=np.int64, count=n_jobs)
         late = np.minimum.reduceat(token_pos, np.cumsum(lengths) - lengths) < p_hi
         flags = late.tolist()
+        if self.ablation == "single_cluster":
+            # Direct flushes may be shorter than the configured granularity. Check the
+            # actual orders before clearing level 0 or converting any row to int32.
+            for (b, g, c, indices), is_late in zip(jobs, flags):
+                old = self._semantic_counts[b][g][c][0] if is_late else 0
+                if self._semantic_level0_phase[b][g][c] + old + len(indices) >= 2**31:
+                    raise OverflowError("single_cluster level-0 arrival order exceeds int32")
         ordinary = [job for job, d in zip(jobs, flags) if not d]
         if not late.any():
             self._semantic_commit_joins(ordinary, k_raw, v, positions, positions_host, record=record)

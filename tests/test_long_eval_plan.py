@@ -288,25 +288,39 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
 
     configs = ROOT / "exp/qwen8b-32k"
     base = configs / "eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml"
-    done, reference = _launcher(tmp_path, base, {"EVAL_LENGTHS": "32k,64k,128k"})
-    assert done.returncode == 0 and len(reference) == 3, done.stderr
+    done, original = _launcher(tmp_path, base)
+    assert done.returncode == 0 and len(original) == 6, done.stderr
+    done, main = _launcher(tmp_path, configs / "eval_ulysses_k12.yaml", {"EVAL_LENGTHS": "none"})
+    assert done.returncode == 0 and len(main) == 1, done.stderr
+    done, reference = _launcher(tmp_path, configs / "eval_ulysses_p3_full.yaml")
+    assert done.returncode == 0 and len(reference) == 7, done.stderr
+    first = reference[0]
+    assert first[1:-1] == main[0][1:-1] and "--limit" not in first[1]
+    assert first[-1] == original[0][-1]  # Native width and P3 settings for the main line.
+    assert Path(first[0]).parent == Path(original[0][0]).parents[1]
+    for old, new in zip(original, reference[1:], strict=True):
+        assert Path(new[0]) == Path(first[0]) / Path(old[0]).name
+        assert new[1] == old[1] and new[4:] == old[4:]
+        for column in (2, 3):
+            measured = set(first[column].split(",")) if new[4] == "[32768]" else set()
+            assert new[column].split(",") == [task for task in old[column].split(",") if task not in measured]
 
     def flags(row):
         args = row[-1].split()
         return dict(zip(args[::2], args[1::2], strict=True))
 
     for index, (mode, widths) in enumerate([
-        ("no_pool", (377, 373, 371)),
-        ("single_cluster", (8400, 8496, 8544)),
-        ("fixed_pairs", (350, 354, 356)),
-        ("fixed_top", (350, 354, 356)),
+        ("no_pool", (377, 373, 371, 370, 369, 369)),
+        ("single_cluster", (8400, 8496, 8544, 8568, 8592, 8592)),
+        ("fixed_pairs", (350, 354, 356, 357, 358, 358)),
+        ("fixed_top", (350, 354, 356, 357, 358, 358)),
     ], start=1):
         name = f"a{index}_{mode}"
         done, rows = _launcher(tmp_path, configs / f"eval_ablation_{name}.yaml")
-        assert done.returncode == 0 and len(rows) == 3, done.stderr
-        for ref, row, width in zip(reference, rows, widths):
-            target = Path(row[0])
-            assert target == Path(ref[0]).parents[1] / f"ulysses_k12_checkpoint_{name}" / Path(ref[0]).name
+        assert done.returncode == 0 and len(rows) == 7, done.stderr
+        output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{name}"
+        for ref, row, width in zip(reference, rows, (widths[0], *widths), strict=True):
+            assert Path(row[0]) == output / Path(ref[0]).relative_to(first[0])
             assert row[1:-1] == ref[1:-1]  # Includes tasks, generation margin, limit and YaRN.
             expected = flags(ref)
             assert "--log_kv_ablation" not in expected
