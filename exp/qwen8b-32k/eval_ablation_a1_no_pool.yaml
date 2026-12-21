@@ -5,6 +5,6 @@ log_kv_alpha_exact_tokens: 0
 log_kv_alpha_score: cache
 log_kv_alpha_swap_policy: full
 log_kv_beta_novelty: false
-# Spend the released pool bytes on the ladder under the P1024 / B'=364 ceiling.
-log_kv_B_prime: 377
-log_kv_B_prime_by_length: {32k: 377, 64k: 373, 128k: 371, 256k: 370, 512k: 369, 1m: 369}
+# Largest integer width within Full P3's actual ladder + exact-pool bytes at each length.
+log_kv_B_prime: 376
+log_kv_B_prime_by_length: {32k: 376, 64k: 373, 128k: 371, 256k: 370, 512k: 369, 1m: 369}

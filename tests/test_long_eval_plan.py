@@ -309,8 +309,17 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         args = row[-1].split()
         return dict(zip(args[::2], args[1::2], strict=True))
 
+    def ladder_and_pool_bytes(row, *, add_width=0):
+        args = flags(row)
+        groups, dim = 8, 128  # Qwen3-8B
+        pool = int(args["--log_kv_alpha_exact_tokens"])
+        archived = _overrides(row[1])["block_size"] - int(args["--log_kv_recent_size"]) - pool
+        width = int(args["--log_kv_B_prime"]) + add_width
+        ladder = shared_ladder_bytes(archived, int(args["--log_kv_cluster_k_max"]), width, groups)
+        return ladder + pool * (groups * 2 * (dim + 2 * (dim // 32)) + 9)
+
     for index, (mode, widths) in enumerate([
-        ("no_pool", (377, 373, 371, 370, 369, 369)),
+        ("no_pool", (376, 373, 371, 370, 369, 369)),
         ("single_cluster", (8400, 8496, 8544, 8568, 8592, 8592)),
         ("fixed_pairs", (350, 354, 356, 357, 358, 358)),
         ("fixed_top", (350, 354, 356, 357, 358, 358)),
@@ -325,18 +334,20 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             expected = flags(ref)
             assert "--log_kv_ablation" not in expected
             expected["--log_kv_ablation"] = mode
+            ceiling = ladder_and_pool_bytes(ref)
+            actual = ladder_and_pool_bytes(row)
+            assert actual <= ceiling
             if mode == "no_pool":
                 del expected["--log_kv_alpha_score"], expected["--log_kv_alpha_swap_policy"]
                 expected["--log_kv_alpha_exact_tokens"] = "0"
                 expected["--log_kv_beta_novelty"] = "false"
-                window = _overrides(row[1])["block_size"] - 2048
-                ceiling = shared_ladder_bytes(window - 1024, 24, 364, 8) + 1024 * (8 * 272 + 9)
-                assert shared_ladder_bytes(window, 24, width, 8) <= ceiling
-                assert shared_ladder_bytes(window, 24, width + 1, 8) > ceiling
+                assert ladder_and_pool_bytes(row, add_width=1) > ceiling
             elif mode == "single_cluster":
                 assert width == 24 * int(expected["--log_kv_B_prime"])
                 expected["--log_kv_cluster_k_max"] = "1"
                 expected["--log_kv_semantic_replay_updates"] = "false"
+            else:
+                assert actual == ceiling
             expected["--log_kv_B_prime"] = str(width)
             assert flags(row) == expected
 
