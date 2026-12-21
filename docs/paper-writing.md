@@ -121,7 +121,9 @@ The nominal coverage $C(L)$ guides allocation. If the required depth exceeds the
 
 ## Dynamic Exact Pool
 
-正文保留三组公式，采用 [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 的 `novelty_tok` 评分与 `full` 整段置换。每层共享选位，$P=2{,}048$，片段最长 32 个 token，无固定前缀。
+正文保留三组公式，采用 [P3](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml) 的 `novelty_tok` 评分与 `p3` 消耗容量计价。每层共享选位，$P=2{,}048$，片段最长 32 个 token，无固定前缀。
+[Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 的 `full` 整段计价写成同一公式中 $\lambda=0$ 的置换策略消融。
+$\lambda=0$ 下每次接受的置换使 $U$ 严格增加；$\lambda=1$ 只保证单步有界退化，两个界都紧。
 
 ```latex
 \subsubsection{Dynamic Exact Pool.}
@@ -155,13 +157,22 @@ Without active centroids, $q(s)=0$.
 \paragraph{Pool maintenance.}
 At inference, each layer allocates $P$ token slots to the exact pool (Appendix~\ref{app:setup}). A span $s$ occupies $|s|$ slots, and we use its incompressibility score $q(s)$ as its estimated value per slot. To reduce turnover as centroids shift, we set $\rho(s)=\gamma q(s)$ with $\gamma>1$ for resident spans that were already closed at the start of the flush. We use $\rho(s)=q(s)$ for all others, including newly completed spans.
 
-We keep any unfinished span in the pool until the next flush, evicting the lowest-scoring closed spans as needed. We then consider each unselected span $s$ once in descending order of $\rho$, admitting it if it fits. Otherwise, we collect closed residents $\mathcal{R}$ in ascending order of $\rho$ until their removal would make room for $s$.
+We keep any unfinished span in the pool until the next flush, evicting the lowest-scoring closed spans as needed. We then consider each unselected span $s$ once in descending order of $\rho$. Let $f$ be the free capacity when $s$ is considered. If $f\geq|s|$, we admit $s$ outright. Otherwise we collect closed residents $\mathcal{R}=(r_1,\dots,r_k)$ in ascending order of $\rho$, stopping at the first $k$ for which $f+\sum_{j\leq k}|r_j|\geq|s|$, so that $\rho(r_k)=\max_{r\in\mathcal{R}}\rho(r)$.
 
-Each span $s$ contributes $|s|\rho(s)$ to the pool's estimated value $U$. Since we evict whole spans, we replace $\mathcal{R}$ with $s$ exactly when
+Each span $s$ contributes $|s|\rho(s)$ to the pool's estimated value $U$. Because eviction is whole-span, $\mathcal{R}$ together with the free slots generally releases more capacity than $s$ consumes. We call the excess the surplus,
 \begin{equation}
- \Delta U=|s|\rho(s)-\sum_{r\in\mathcal{R}}|r|\rho(r)>0.
+ \sigma=f+\sum_{r\in\mathcal{R}}|r|-|s|,
+ \qquad 0\leq\sigma<|r_k|,
 \end{equation}
-Each accepted swap strictly increases $U$ under the current flush's fixed scores without guaranteeing global optimality.
+where the strict bound follows from the minimality of $k$ and holds for any $f$: the surplus is always smaller than the marginal evicted span, hence at most 31 slots under our 32-token span cap. We charge $s$ only for the capacity it consumes, crediting the surplus back at the marginal span's density, and replace $\mathcal{R}$ with $s$ exactly when
+\begin{equation}
+ |s|\rho(s)>\sum_{r\in\mathcal{R}}|r|\rho(r)-\lambda\,\sigma\rho(r_k).
+\end{equation}
+With $\lambda=0$ the incoming span is charged for the whole evicted set, and every accepted swap strictly increases $U$; we report this variant as a replacement-policy ablation. \method{} uses $\lambda=1$, so a swap is accepted exactly when $s$ outvalues the $|s|$ slots it displaces, with the marginal span priced per slot. This admits swaps that lower $U$, but by a bounded amount:
+\begin{equation}
+ \Delta U=|s|\rho(s)-\sum_{r\in\mathcal{R}}|r|\rho(r)>-\lambda\,\sigma\rho(r_k).
+\end{equation}
+Both this inequality and the surplus bound are tight. The surplus returns to the free capacity of the same flush, so the decrease is recovered whenever a later candidate of density at least $\rho(r_k)$ occupies those slots. Neither setting guarantees global optimality, and the bound covers accepted replacements only: making room for a mandatory unfinished span evicts the weakest closed residents unconditionally.
 
 Only rejected and displaced spans enter the hierarchy. Each group stores its own KV pairs for retained tokens at cache precision. These tokens participate in attention with unit mass and RoPE applied at their original positions. Appendix~\ref{app:implementation} specifies the boundary rules, scoring parameters, and reinsertion procedure.
 ```
@@ -173,7 +184,7 @@ Only rejected and displaced spans enter the hierarchy. Each group stores its own
 | 压缩前分流 | 每层独立决定保留位置。池中每个 token 在缓存精度下保留独立的 K/V，按原位置读出。仅其余 token 进入语义路由，避免重复计入摘要。 | [_alpha_route_flush](../litgpt/log_kv_cache.py) · [read_exact_attention](../litgpt/log_kv_int8.py) |
 | Span formation | 边界包括 `.!?;。！？；`、换行和 EOS。冒号、连字符和 `．` 不触发切分。位置中断、长度上限也会闭合片段。未闭合尾段占用同一个 $P$。 | [边界表](../litgpt/tokenizer.py) · [cut_spans](../litgpt/alpha_log_kv.py) |
 | Span scoring | 用 flush 开始时的活跃簇中心估计新旧片段的不可压缩性。各组以 pre-RoPE key 到最近中心的归一化平方距离为 token 得分，取片段内最高四分之一的均值，再对得分最高的两个有效组求均值。无有效组时得分为零。 | [novelty_tok_scores](../litgpt/alpha_log_kv.py) |
-| Pool maintenance | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段总分严格比较，换出时多腾出的槽位不折价。固定本次 flush 的得分时，每次接受置换都使 $U$ 严格增加。 | [choose_spans](../litgpt/alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
+| Pool maintenance | 仅此前已闭合的池内片段享受 1.1 倍加成。按单位得分排序，按整段严格比较。$\lambda$ 对应 `log_kv_alpha_swap_policy`：`full` 为 $\lambda=0$（Alpha F，换出不折价，$U$ 严格增加），`p3` 为 $\lambda=1$（正文配置，只折价最后一个换出段多腾出的槽位）。$\sigma$ 取空位与整段换出共同多腾出的容量，$\sigma<\lvert r_k\rvert$ 由收集的最小性给出。`p3_guard`（D11）只在新段密度严格高于所有换出段时折价，仍不恢复 $U$ 单调。 | [choose_spans](../litgpt/alpha_log_kv.py) · [consumed_swap_cost](../litgpt/alpha_log_kv.py) · [策略对照](alpha-logkv.md) |
 
 ## Appendix
 
@@ -248,14 +259,14 @@ One Triton kernel fuses split selection and merging, with one program per block.
 \paragraph{Exact span retention.}
 We cap spans at 32 tokens and split before position gaps. Newlines and end-of-sequence markers close a span, as do ASCII periods, the ideographic full stop, and both ASCII and fullwidth exclamation marks, question marks, and semicolons. Colons and hyphens do not trigger a split. We precompute boundary token IDs after stripping trailing spaces, tabs, carriage returns, quotation marks, and closing brackets from each decoded token. No slots are reserved for a fixed prefix.
 
-We set the retention multiplier to $\gamma=1.1$. Ties in $\rho$ favor earlier spans for admission and later spans for eviction. When all scores are zero, candidates can only fill free slots. Displaced tokens can predate entries already in their destination cluster. We restore position order at level~$0$ of each affected cluster and update higher levels only through ordinary promotions.
+We set the retention multiplier to $\gamma=1.1$ and the surplus credit to $\lambda=1$. Only the last collected resident supplies surplus slots, so the credit uses a single density rather than a pro-rata share of $\mathcal{R}$. A rejected candidate leaves the eviction order unchanged. Ties in $\rho$ favor earlier spans for admission and later spans for eviction. When all scores are zero, candidates can only fill free slots. Displaced tokens can predate entries already in their destination cluster. We restore position order at level~$0$ of each affected cluster and update higher levels only through ordinary promotions.
 ```
 
 ### 附录与实现的对应关系
 
 | 附录 | 修改时需保持的约定 | 配置与源码 |
 | --- | --- | --- |
-| Experimental Setup | 继续预训练用 $K=12$、$B=740$、$P=0$。Alpha F 在冻结权重上启用 $K=24$、$P=2{,}048$。 | [继续预训练](../exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml) · [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) |
+| Experimental Setup | 继续预训练用 $K=12$、$B=740$、$P=0$。正文 P3 在冻结权重上启用 $K=24$、$P=2{,}048$、$\lambda=1$，逐档 $B'$ 为 350、354、356、357、358、358。$\lambda=0$ 的 Alpha F 共用同一组 $B'$。 | [继续预训练](../exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml) · [P3](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml) · [Alpha F](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) |
 | YaRN | 默认 `per_length` 在 32K 保留 `rope_adjustments: null`，64K 至 1M 依次使用 2、4、8、16、32 倍缩放，计算时不含生成余量。 | [评测入口](../eval.sh) · [overrides_for](../long_eval_plan.py) |
 | Cache Allocation | $N$ 包含 1,024 个生成位置。每档以同长度 $P=1{,}024$、$B=364$ 的常驻字节数为上限，重算深度后取能容纳的最大整数宽度。 | [评测长度](../long_eval_plan.py) · [参考预算](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml) · [逐档宽度](../exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_cache.yaml) |
 | Byte accounting | 按单序列、单层计算层级缓存和精确池的常驻字节。固定缓冲区在比较中抵消，临时工作区另计入峰值。 | [shared_ladder_bytes](../litgpt/log_kv_int8.py) · [缓存分配](../litgpt/log_kv_cache.py) · [INT8 存储布局](logkv-v2.md) |
