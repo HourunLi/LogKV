@@ -6,6 +6,8 @@
 # Usage:
 #   bash eval.sh <training_yaml_or_eval_yaml> [benchmark_csv|none] [niah_csv|none]
 #   (niah_csv defaults to every NIAH task: DEFAULT_NIAH_BENCHMARKS below)
+#   Main only: MAIN_ONLY=1 bash eval.sh <yaml> [benchmark_csv]
+#     Skips NIAH and all length passes. A disabled YAML main list uses the default main tasks.
 #   NIAH only: bash eval.sh <yaml> none   or   NIAH_ONLY=1 bash eval.sh <yaml>
 #   Several lengths (a YAML with eval_lengths, e.g. exp/qwen1.7b-32k/eval_long_word_first.yaml; long_eval_plan.py):
 #     [EVAL_LENGTHS=32k,128k] [EVAL_SUITES=ruler,babilong,ppl,books,turns,longbench2,infinitebench] [YARN_MODE=fixed] [NIAH_ONLY=1] \
@@ -399,6 +401,14 @@ case "$(printf '%s' "${EVAL_LENGTHS}" | tr '[:upper:]' '[:lower:]')" in
     none|off|false|0) EVAL_LENGTHS="" ;;
 esac
 EVAL_MAIN=${EVAL_MAIN:-${DEFAULT_EVAL_MAIN}}
+if [ "${MAIN_ONLY:-0}" = "1" ]; then
+    if [ "${NIAH_ONLY:-0}" = "1" ]; then
+        echo "ERROR: MAIN_ONLY=1 and NIAH_ONLY=1 cannot be combined."
+        exit 1
+    fi
+    EVAL_LENGTHS=""
+    echo "MAIN_ONLY=1: skipping the NIAH stage and all long-context passes."
+fi
 if [ -n "${EVAL_LENGTHS}" ] && { [ -n "${2:-}" ] || [ -n "${3:-}" ]; }; then
     echo "ERROR: ${CONFIG_FILE} evaluates several lengths (EVAL_LENGTHS=${EVAL_LENGTHS}): choose tasks with EVAL_SUITES or NIAH_ONLY=1, not task-list arguments."
     exit 1
@@ -725,16 +735,6 @@ DEFAULT_BENCHMARKS="${DEFAULT_BENCHMARKS},longbench_repobench-p_e,longbench_sams
 DEFAULT_OPTIONAL_BENCHMARKS="niah_turns_32k,long_ppl_books_32k"
 DEFAULT_BENCHMARKS="${DEFAULT_BENCHMARKS},${DEFAULT_OPTIONAL_BENCHMARKS}"
 
-BENCHMARKS=${2:-}
-if [ -z "${BENCHMARKS}" ]; then
-    BENCHMARKS=${CONFIG_BENCHMARKS:-}
-fi
-export EVAL_OPTIONAL_TASKS=  # tasks asked for by name must run
-if [ -z "${BENCHMARKS}" ]; then
-    BENCHMARKS=${DEFAULT_BENCHMARKS}
-    export EVAL_OPTIONAL_TASKS=${DEFAULT_OPTIONAL_BENCHMARKS}
-fi
-
 # Every needle-in-a-haystack eval: RULER single needles, lm-eval's multi-needle tasks and the
 # cue-boundary prompt variants in eval_tasks/niah_cue. Pass none to skip, or a comma list for a subset.
 DEFAULT_NIAH_BENCHMARKS="niah_single_1,niah_single_2,niah_single_3"
@@ -756,8 +756,27 @@ normalize_benchmarks() {
         *) echo "${value}" ;;
     esac
 }
-BENCHMARKS=$(normalize_benchmarks "${BENCHMARKS}")
+BENCHMARKS=${2:-${CONFIG_BENCHMARKS:-}}
+if [ -n "${BENCHMARKS}" ]; then
+    BENCHMARKS=$(normalize_benchmarks "${BENCHMARKS}")
+fi
 NIAH_BENCHMARKS=$(normalize_benchmarks "${NIAH_BENCHMARKS}")
+if [ "${MAIN_ONLY:-0}" = "1" ]; then
+    NIAH_BENCHMARKS=none
+    # Long-only YAMLs inherit benchmark: none. Keep any named main subset.
+    if [ "${BENCHMARKS}" = "none" ]; then
+        if [ -n "${2:-}" ]; then
+            echo "ERROR: MAIN_ONLY=1 requires a main task list or no task argument."
+            exit 1
+        fi
+        BENCHMARKS=""
+    fi
+fi
+export EVAL_OPTIONAL_TASKS=  # tasks asked for by name must run
+if [ -z "${BENCHMARKS}" ]; then
+    BENCHMARKS=${DEFAULT_BENCHMARKS}
+    export EVAL_OPTIONAL_TASKS=${DEFAULT_OPTIONAL_BENCHMARKS}
+fi
 if [ "${NIAH_ONLY:-0}" = "1" ]; then
     BENCHMARKS=none
 fi

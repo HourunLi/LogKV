@@ -75,7 +75,7 @@ def _launcher(tmp_path, config, env=None, args=()):
     shell = "\n".join(("CONFIG_FILE=$1", read_config, lengths_block, build_args, task_lists, plan_block, stub, loop))
     environment = {**os.environ, "PYTHON_BIN": sys.executable, **(env or {}),
                    "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
-    for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT",
+    for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "MAIN_ONLY", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT",
                  "EVAL_CHECKPOINT_DIR"):
         if name not in (env or {}):
             environment.pop(name, None)
@@ -249,6 +249,43 @@ def test_k24_alpha_cache_variants_match_the_original_budget(tmp_path):
 
     subset = launch("p2048_alpha_cache", {"EVAL_LENGTHS": "64k,1m"})
     assert [flags(row)["--log_kv_B_prime"] for row in subset] == ["354", "358"]
+
+
+def test_main_only_restores_the_main_suite_for_long_only_alpha_configs(tmp_path):
+    configs = ROOT / "exp/qwen8b-32k"
+    done, reference = _launcher(tmp_path, configs / "eval_ulysses_p3_full.yaml",
+                                env={"EVAL_LENGTHS": "none"}, args=("", "none"))
+    assert done.returncode == 0, done.stderr
+    main, = reference
+    assert main[2].startswith("boolq,piqa,") and main[3] == "none"
+    assert main[5] == "niah_turns_32k,long_ppl_books_32k"
+    for suffix in ("p3", "d11", "d18", "bplus"):
+        tag = f"ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_{suffix}"
+        path = configs / f"eval_{tag}.yaml"
+        done, original = _launcher(tmp_path, path)
+        assert done.returncode == 0 and len(original) == 6, done.stderr
+        done, rows = _launcher(tmp_path, path, env={"MAIN_ONLY": "1"})
+        assert done.returncode == 0, done.stderr
+        row, = rows
+        assert Path(row[0]) == Path(original[0][0]).parent and Path(row[0]).name == tag
+        assert row[1:-1] == main[1:-1]  # Same tasks, native window, optional datasets and no long_limit.
+        assert row[-1] == original[0][-1]  # Keep this method's flags and native width.
+
+
+def test_main_only_preserves_subsets_and_overrides_length_selection(tmp_path):
+    config = tmp_path / "subset.yaml"
+    config.write_text("checkpoint_dir: /ckpt\nbenchmark: piqa\nniah_benchmark: niah_single_1\n"
+                      "eval_lengths: [32k, 64k]\nlimit: 5\n")
+    env = {"MAIN_ONLY": "1", "EVAL_LENGTHS": "512k,1m", "EVAL_MAIN": "0"}
+    for args, tasks in [((), "piqa"), (("boolq,arc_easy",), "boolq,arc_easy")]:
+        done, rows = _launcher(tmp_path, config, env=env, args=args)
+        assert done.returncode == 0, done.stderr
+        row, = rows
+        assert row[1:4] == ["--limit 5", tasks, "none"] and not row[5]
+    done, rows = _launcher(tmp_path, config, env={**env, "NIAH_ONLY": "1"})
+    assert done.returncode != 0 and "NIAH_ONLY=1" in done.stdout and not rows
+    done, rows = _launcher(tmp_path, config, env=env, args=("none",))
+    assert done.returncode != 0 and "MAIN_ONLY=1" in done.stdout and not rows
 
 
 def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
