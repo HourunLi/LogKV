@@ -40,9 +40,9 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 
 ### 当前进度
 
-**精确池研究（2026-12-16）**　[Alpha F](#alpha-长评结果回收与研究计划) 在已回收的 128K 及以内长评中整体表现最好。256K、512K 和 1M 待核对，默认评分仍为 `cache`。[128K 诊断](#128k-置换诊断)中，Oracle 救回 F 错题 14/16，直接放宽置换计价的 P3 在配对 32 题上净少答对 1 题。D10 离线复核已完成，下一步用 D11 验证单位得分约束。
+**8B 正式方案采用 [B 开簇](#开簇结论与保留方案) 和 [P3](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml) 精确池。** 复用 K12 零池 CPT 权重，推理用 K24 attach，不为换文留位。B+ 仅保留为共享层直写消融，正式方案关闭该开关。
 
-**开簇研究已收束（2026-12-19）**　8B 评测保留 [K24 attach 与最远点采样](#开簇结论与保留方案)，关闭 `log_kv_semantic_seed_stop`，不为换文预留簇位。B+ 只改变早期成员的存储位置，默认关闭。已启动的 [F+B+](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_bplus.yaml) 正式长评待回收，届时与 [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 配对比较，再决定是否保留 B+。
+正式长评使用 `bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml`，覆盖 32K 至 1M。评测参数由该 YAML 指定，通用入口的默认值不变。
 
 下表记录 8B Ulysses 作业最近一次确认的状态。“已启动”表示有提交或运行记录，已结束作业的任务和长度覆盖以输出文件为准。
 
@@ -64,9 +64,11 @@ post-RoPE K 和组内共享顶层。K12 正式 CPT 使用零池。K24 正式 CPT
 | K12 | K24 Alpha P2，`span32` | 128K 之前的阶段结果明显提升 | [等预算对照](#k24-alpha-cache-等预算对照) |
 | K12 | K24 Alpha D，P2048 `cache` span32 | 已有阶段结果，低于同预算 F | [D](#alpha-defgh-正式长评) |
 | K12 | K24 Alpha E，P1024 `novelty_tok` span32 | 配置就绪，待运行 | [E](#alpha-defgh-正式长评) |
-| K12 | K24 Alpha F，P2048 `novelty_tok` span32 | 128K 及以内阶段表现最佳 | [F](#alpha-defgh-正式长评) |
+| K12 | K24 Alpha F，P2048 `novelty_tok` span32 | `full` 全价置换对照 | [F](#alpha-defgh-正式长评) |
 | K12 | K24 Alpha G，P2048 `novelty_tok` span16 | 已有阶段结果，低于 span32 的 F | [G](#alpha-defgh-正式长评) |
 | K12 | K24 Alpha H，P1024 `cache` span16 | 配置就绪，待运行 | [H](#alpha-defgh-正式长评) |
+| K12 | K24 B 开簇，Alpha P3 精确池 | **8B 正式评测** | [P3](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml) |
+| K12 | K24 Alpha F + B+，早期成员直写共享层 | 仅用于存储消融，与 Alpha F 配对 | [F+B+](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_bplus.yaml) |
 | K24 | K24 P1024 Alpha `cache` | 已有阶段结果，较同推理配置的 K12 权重下降 | [更换权重](#k24-路由下的-checkpoint-对照) |
 | K12 | K24 旧版 `seed_stop`，P1024 `per_token` | 已有同预算开关对照的阶段反馈，暂缓触发率核查和收益归因 | [复现命令](#精确池运行命令) |
 | K12 | K24 旧版 `seed_stop`，P2048 `per_token` | 保留配置，启动情况未确认，暂缓追加验证 | [复现命令](#精确池运行命令) |
@@ -387,9 +389,9 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_sp
 
 ### Alpha 长评结果回收与研究计划
 
-**128K 及以内的结论。** [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 在已比较的配置中整体表现最好。固定 K12 零池 CPT 权重、K24 attach、共享选位、P2048 和 Recent 2K，F 的 `novelty_tok` 明显优于 D 的 `cache`，F 的 span32 也优于 G 的 span16。以上是阶段反馈，尚无逐任务分差。
+**早期 D、F、G 对照（128K 及以内）。** [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 在这三组中整体表现最好。固定 K12 零池 CPT 权重、K24 attach、共享选位、P2048 和 Recent 2K，F 的 `novelty_tok` 明显优于 D 的 `cache`，F 的 span32 也优于 G 的 span16。以上是阶段反馈，尚无逐任务分差。
 
-**下一步。** 回收 256K、512K、1M 结果，检查 F 的优势和开销能否保持。[D11](#128k-置换诊断)只改置换条件，与 F 配对比较。
+**P3 精确池。** 沿用 Alpha F 的 P2048、`novelty_tok` 和 span32，设置 `log_kv_alpha_swap_policy: p3`。换出仍以完整片段为单位，置换成本只计新片段实际占用的槽位。
 
 下表四组均与 [K12 权重、K24 路由、P1024 Alpha cache](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache.yaml) 比较。
 P0–P2 的阶段反馈来自 128K 之前已看到的结果。各任务分数和其余长度的覆盖情况按 `evaluate/<eval_tag>/long<长度>/` 核对。
@@ -659,7 +661,7 @@ bash diag.sh --torchrun --standalone --nproc_per_node=8 unused/niah_needle_trace
   --out d11_p3_guard_8b_k24_p2048_128k_32.jsonl
 ```
 
-**如何决定下一步。** 先看相对 F 的答题救回、回退和净增，再用相对 P3 的变化判断约束是否有效。分别核对 F 原错和原对两组的 Answer NLL、首次入池、同次挤出和后续淘汰。D10 预计可拦下 #6 丢失的 L22、L25，无法直接挽回 #14 丢失的三层，同时检查 #15 是否仍答对。若只改善留存或只胜过 P3，继续使用 F。若相对 F 有净答题收益且 NLL 支持，再用未经对错筛选的独立 prompt 复验，通过后才考虑正式长评。
+**D11 实验的原定判据。** 先看相对 F 的答题救回、回退和净增，再用相对 P3 的变化判断约束是否有效。分别核对 F 原错和原对两组的 Answer NLL、首次入池、同次挤出和后续淘汰。D10 预计可拦下 #6 丢失的 L22、L25，无法直接挽回 #14 丢失的三层，同时检查 #15 是否仍答对。若只改善留存或只胜过 P3，继续使用 F。若相对 F 有净答题收益且 NLL 支持，再用未经对错筛选的独立 prompt 复验，通过后才考虑正式长评。
 
 ### 重放与训练计时
 
@@ -686,7 +688,7 @@ CUDA 事件计时只在 `log_kv_profile_steps` 指定的步启用。合并上传
 
 ### 开簇结论与保留方案
 
-**8B 评测保留 K24 attach。** 每层、每个样本、每个 KV 组最多 24 个中心。每批先用冻结的旧中心做直连，有空位时对孤立 token 做最远点采样（FPS），沿用 `legacy` 播种，关闭 `log_kv_semantic_seed_stop`。孤立 token 足够时可在首批归档开满，满簇后其余孤立 token 归入语义距离最近的中心。每批分配完成后增量更新中心。总字节预算固定，每簇私有阶梯等宽、不可借用，同组共享顶层。
+**B 开簇。** 8B 评测采用 K24 attach。每层、每个样本、每个 KV 组最多 24 个中心。每批先用冻结的旧中心做直连，有空位时对孤立 token 做最远点采样（FPS），沿用 `legacy` 播种，关闭 `log_kv_semantic_seed_stop`。孤立 token 足够时可在首批归档开满，满簇后其余孤立 token 归入语义距离最近的中心。每批分配完成后增量更新中心。总字节预算固定，每簇私有阶梯等宽、不可借用，同组共享顶层。
 
 **为什么不预留簇位。** 一个主题可以对应多个中心。基线 B 在首批 2,048 个归档 token 上开满 24 簇。[32K 交叉实验](#如何判断是否需要留位或回收)中，两对文档换文首批的孤立比例分别比续写高 42.12 和 7.46 个百分点。换文压力确实存在，但提前留位会闲置相应的私有阶梯，后期开簇也无法恢复已压缩的细节。现有证据支持保留 B 的开簇规则，尚不足以断言 24 是最优簇数。
 
@@ -696,7 +698,7 @@ CUDA 事件计时只在 `log_kv_profile_steps` 指定的步启用。合并上传
 | [8K E/F](#实验-e-与双阈值实验-f) 与 [32K B/E](#phase-2-32k-be-配对实验) | 8K 中 E 的 K/V SSE 比 B 高 26.92% / 6.89%。F 后两批用掉 2,033 个预留位中的 1,680 个，误差比 E 仅低 1.27% / 0.38%。32K Pair 1 中 E 的换文后缀 K/V 误差到末批仍高于 B。 | 后续加快开簇未能补回早期损失。 |
 | [Phase 2.6 负载均衡](#phase-26-七批影子阶梯) | Pair 1 换文末批，分散孤立 token 后总 V 误差下降，总 K 误差上升。 | 保留原有孤立 token 分配。 |
 | [23+1](#phase-3-延迟开簇-231)、[选择性留位](#phase-32-跨文档留位验证) 与 [固定 23 簇](#phase-33-固定-23-簇对照) | Pair 1 在边界释放第 24 簇优于始终只开 23 簇，但相对首批开满的 B，换文总 V 误差仍上升。两对文档的 34、38 个首批代价候选阈值均未实现换文 K/V 同时改善。 | 有空位时开簇有用，提前为它留位缺乏稳定净收益。 |
-| [J](#phase-35-pair-2-跨文档验证) 与 [B+](#phase-37-pair-1-b-跨文档复核) | J 临时使用预留阶梯再迁移，相对 B 在 Pair 2 的混合 V 误差略有上升。B+ 沿用 B 的分配，把最忙簇的早期成员直写共享层。八条序列的总 K/V 误差均下降，换文后缀几乎不变。 | 早期存储保护有重建收益，长文理解收益待[正式长评](#暂停方向与重启条件)确认。 |
+| [J](#phase-35-pair-2-跨文档验证) 与 [B+](#phase-37-pair-1-b-跨文档复核) | J 临时使用预留阶梯再迁移，相对 B 在 Pair 2 的混合 V 误差略有上升。B+ 沿用 B 的分配，把最忙簇的早期成员直写共享层。八条序列的总 K/V 误差均下降，换文后缀几乎不变。 | 收益集中在前缀重建，B+ 仅作存储消融。 |
 
 **适用范围。** 上述 8K 和 32K 诊断沿用 P1024 `per_token`。Phase 2.6 和 Phase 3 系列的影子阶梯固定 B 前向输入，在第 0、8、16、24、32 层测摘要重建。8K 双阈值 F 与正式长评的 Alpha F 分属两套实验。下文保留实验记录和复现入口，见[暂停方向与重启条件](#暂停方向与重启条件)。
 
@@ -1293,7 +1295,9 @@ python analyze_boundary_gate.py --diag <routing diag 目录> --boundaries <bound
 
 ### 暂停方向与重启条件
 
-**B+ 待定。** [Phase 3.6b](#phase-36b-pair-2-b-真实影子阶梯) 和 [Phase 3.7](#phase-37-pair-1-b-跨文档复核) 在固定 B 输入、P1024 `per_token` 下每组最多直写 356 条。正式长评使用 P2048，32K 时每组最多直写 350 条。Alpha 会改变归档顺序和入选成员，模型也会直接读取 B+ 缓存。待同条件的 [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 与 [F+B+](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_bplus.yaml) 结果齐备后，主看 [LongBench v2 多文档问答](eval_tasks/longbench2/_longbench2_multi.yaml) 的逐题净增及跨长度表现，结合全组准确率、检索回退和运行开销决定是否保留。
+**B+ 仅作消融。** 用 [F+B+](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_bplus.yaml) 与 [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml) 配对，两者都用 `full` 整段计价，开簇和精确池相同，可单独检验共享层直写。直接与 P3 比较会同时改变置换计价和摘要写入，无法把分差单独归因于 B+。
+
+[Phase 3.6b](#phase-36b-pair-2-b-真实影子阶梯) 和 [Phase 3.7](#phase-37-pair-1-b-跨文档复核) 在固定 B 输入、P1024 `per_token` 下每组最多直写 356 条。F+B+ 长评使用 P2048，32K 时每组最多直写 350 条。Alpha 会改变归档顺序和入选成员，模型也会直接读取 B+ 缓存。仅凭影子实验的重建改善，无法判断长文理解是否受益。
 
 - **开簇与分配。** 暂停更换 FPS 种子、调整冷启动与后续播种阈值、按边界或按层组留位、扩到 K36，以及按负载重新分配孤立 token。J 的临时占用与迁移方案也不再推进。
 - **簇合并与回收。** 保留同簇内的摘要合并，不合并两个已有语义簇来腾出编号。跨长位置间隔合并的 RoPE 损失尚未实测。若未来复用簇编号，须隔离私有阶梯、INT8 尺度和[共享顶层](litgpt/log_kv_shared.py)的 `tier_cluster`，保持历史成员唯一归属、质量和位置统计，并确保可重放及 O(log N) 的推理 KV 预算。
