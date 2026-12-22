@@ -185,10 +185,12 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         if not len(active):
             break
         top = ell == cache.L_alloc - 2
+        # A5 uses the same physical pages above level 0 as one FIFO of first-stage summaries.
+        merge = not top and (ell == 0 or cache.ablation != "single_stage")
         first = bases[active] + ell * cache.B
         filled = np.array([cache._semantic_level_count(*lanes[i], ell) for i in active])
         excess = np.maximum(0, filled + lengths - cache.B)
-        carry = excess if top else 2 * ((excess + 1) // 2)
+        carry = 2 * ((excess + 1) // 2) if merge else excess
         # Only overflowing lanes need old storage. Other lanes append straight to the tail.
         old = np.where(excess > 0, filled, 0)
         pool_len = lengths + old
@@ -206,7 +208,7 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         over = carry > 0
         compact_lengths = carry[over]
         extra = order
-        if not top and compact_lengths.size:
+        if merge and compact_lengths.size:
             layout_cpu = make_layout(compact_lengths, "cpu").numpy().ravel()
             extra = np.concatenate((order, layout_cpu)) if order.size else layout_cpu
 
@@ -255,6 +257,9 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
                 else:
                     pending.append(job)
             break
+        if not merge:
+            stage = compact
+            continue
         cuts = None if replay is None else next(replay)
         stats = getattr(cache, "beta_cut_stats", None)
         limit = 2 ** (ell + 2)

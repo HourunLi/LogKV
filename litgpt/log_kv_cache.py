@@ -787,7 +787,7 @@ class LogStructuredKVCache(nn.Module):
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
-        if ablation not in ("none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top"):
+        if ablation not in ("none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage"):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
         if ablation != "none":
             if not shared_tier or budget_mode != "direct_int8" or copy_pool_tokens or alpha_bplus:

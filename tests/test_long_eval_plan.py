@@ -360,6 +360,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         ("single_cluster", (8400, 8496, 8544, 8568, 8592, 8592)),
         ("fixed_pairs", (350, 354, 356, 357, 358, 358)),
         ("fixed_top", (350, 354, 356, 357, 358, 358)),
+        ("single_stage", (350, 354, 356, 357, 358, 358)),
     ], start=1):
         name = f"a{index}_{mode}"
         done, rows = _launcher(tmp_path, configs / f"eval_ablation_{name}.yaml")

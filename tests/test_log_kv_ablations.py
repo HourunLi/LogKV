@@ -101,6 +101,50 @@ def test_fixed_top_preserves_the_lightest_age_adjacent_rule():
     assert _tier_plan(tags, weights, ages, 1, [3], [6], quota=4) == [(4, 3)]
 
 
+@pytest.mark.parametrize("length_k,width", [(32, 350), (64, 354), (128, 356), (256, 357), (512, 358), (1024, 358)])
+def test_single_stage_matches_full_int8_buffers(length_k, width):
+    shape = (1, 8, length_k * 1024 + 1024, 128)
+    opts = dict(F, **P3, cluster_k_max=24, B_prime=width, recent_size=2048, semantic_flush_granularity=2048,
+                alpha_exact_tokens=2048, alpha_span_max_tokens=32, dtype=torch.bfloat16, allocate_second_order=False,
+                rope_n_elem=128, cos_cache=torch.ones(1, 128).expand(shape[2:]),
+                sin_cache=torch.zeros(1, 128).expand(shape[2:]))
+
+    def layout(mode):
+        cache = LogStructuredKVCache(shape, shape, ablation=mode, **opts)
+        return {name: (x.shape, x.dtype, x.untyped_storage().nbytes()) for name, x in cache.named_buffers()
+                if name not in ("cos_cache", "sin_cache")}
+
+    assert layout("single_stage") == layout("none")
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_single_stage_keeps_first_split_and_forwards_oldest_summaries(device):
+    cache = cache_for(device, **P3, ablation="single_stage")
+    cache.tier_insertions = 0
+    block = block128([10] + [0] * 61, device)
+
+    def append(start, stop):
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
+
+    # Five summaries spill exactly one row. The first block splits 1|3, the trailing pair merges.
+    append(0, 14)
+    assert cache.level_count[0, 0, 0].tolist() == [4, 4, 1, 0]
+    assert cache.level_w[0, 0, 0, 2, 0] == 1
+    assert cache.level_w[0, 0, 0, 1].tolist() == [3, 2, 2, 2]
+    append(14, 26)
+    assert cache.level_p_lo[0, 0, 0, 1:3].tolist() == [[14, 16, 18, 20], [6, 8, 10, 12]]
+    assert cache.level_p_lo[0, 0, 0, -1, :3].tolist() == [0, 1, 4]
+    assert cache.level_w[0, 0, 0, -1, :3].tolist() == [1, 3, 2]
+
+    # 29 first-stage summaries, eight private slots, 16 shared slots.
+    append(26, 62)
+    assert tier_stats([cache]) == dict(requests=1, clusters=16, over_quota=1, insertions=21, merges=5)
+    assert cache.level_w.sum() == 62
+    assert cache.level_sum_wp.sum() == sum(range(62))
+
+
 @torch.inference_mode()
 def test_ablation_prefill_decode_conservation_and_default_parity():
     torch.manual_seed(53)
@@ -140,8 +184,12 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="single_cluster", cluster_k_max=1, B_prime=16)
     run(ablation="fixed_pairs")
     run(ablation="fixed_top")
+    run(ablation="single_stage")
     for before, after in zip(baseline, run(ablation="none")):
         assert torch.equal(before, after)
+    # As at 32K, two private levels leave no recursive compaction to disable.
+    for full, single in zip(run(B_prime=6), run(B_prime=6, ablation="single_stage"), strict=True):
+        assert torch.equal(full, single)
 
 
 def test_ablations_require_explicit_compatible_eval_modes():
@@ -155,3 +203,5 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(**P3, ablation="typo")
     with pytest.raises(RuntimeError, match="evaluation-only"):
         cache_for(**P3, ablation="fixed_pairs").route_and_flush_batch(record_op_log=True)
+    with pytest.raises(ValueError, match="requires the P3"):
+        cache_for(ablation="single_stage")

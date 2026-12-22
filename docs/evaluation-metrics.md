@@ -270,9 +270,9 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 - 同名 `.summary.json` 按三组和总计汇总。两名候选、Greedy 路径、干预步或前向次数未复现 D26 的题保留明细，
   列入 `mismatches`，不计入汇总。代价按活跃置换次数统计，目标贡献按题和目标去重。
 
-## P3 四组消融
+## P3 五组消融
 
-四组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)，复用同一 K12 checkpoint 和真实分组 INT8 存储。
+五组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)，复用同一 K12 checkpoint 和真实分组 INT8 存储。
 每组先跑 32K 完整主线及 1K–32K NIAH，主线不限样本数。随后依次跑 32K、64K、128K、256K、512K、1M，
 逐档每任务上限 100 条。主线结果保存在各组的 `evaluate/<eval_tag>/`，长评结果在对应的 `long<长度>/` 子目录。
 
@@ -288,21 +288,27 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 | A2 `single_cluster` | 1 | 2048 | 8400 / 8496 / 8544 / 8568 / 8592 / 8592 | 每层每个 KV 组只维护一个中心，保留 P3 和每层级的摘要槽总数 |
 | A3 `fixed_pairs` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 四行压成两行时固定按相邻的两对合并，尾部两行照常合并 |
 | A4 `fixed_top` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 顶层每簇最多占 B′ 行，满额后在该簇内合并按时间相邻且合计质量最小的一对 |
+| A5 `single_stage` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 只在第 0 层执行自适应压缩，后续私有层组成一个先进先出的摘要队列，共享顶层照常合并 |
 
 A1 按 Full P3 每档的阶梯与精确池实际字节数取最大整数宽度，主线和 32K 档均用 376。
 A2 保持每层级总槽数 K × B′，减少了簇元数据。单中心也参与精确池新颖度打分，该对照衡量多簇机制的整体贡献。
-A3 和 A4 沿用 Full 的分配形状。各档报告实际占用时使用 `cache_budget.persistent_cache_bytes`。
-A3、A4 保留 `beta_adaptive_merge` 和 `shared_tier` 的后端开关，用结果中的 `log_kv_ablation` 区分实际执行策略。
+A3–A5 沿用 Full 的分配形状和 `beta_adaptive_merge`、`shared_tier` 后端开关，用结果中的 `log_kv_ablation` 区分实际执行策略。
+
+A5（Single-stage compression）保留精确池延迟回插、首次四进二和尾对合并。以 128K 为例，每簇第 0 层保留 356 个槽，
+其余三个私有页合计 1,068 个摘要槽。队列满后最早进入的摘要原样转入每个 KV 组的 8,544 个共享槽。
+主线和 32K 长评都只有两个私有层，A5 与 Full 的更新规则相同。64K 起可检验递归压缩的作用。
+逐档核对 `cache_budget.persistent_cache_bytes` 和 `cache_budget.ladder_and_pool_bytes_per_layer`，A5 应与 Full 完全相等。
 
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_ablation_a1_no_pool.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a2_single_cluster.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a3_fixed_pairs.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a4_fixed_top.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_a5_single_stage.yaml
 ```
 
 若原 P3 已有六档长评，只需用 `EVAL_LENGTHS=none bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml`
-补主线。配对比较前核对 32K 重叠任务的样本范围。A4 自动记录 JSON 的 `inference_metrics.top_tier`，Full 可通过 `LOGKV_TIER_STATS=1` 启用同一统计。
+补主线。配对比较前核对 32K 重叠任务的样本范围。A4、A5 自动记录 JSON 的 `inference_metrics.top_tier`，Full 可通过 `LOGKV_TIER_STATS=1` 启用同一统计。
 `requests` 计非空缓存重置次数。每次重置前，跨层、KV 组和簇累计全部簇数 `clusters`（含空簇），
 其中顶层占用超过 B′ 的簇数为 `over_quota`，两者相除得到 `over_quota_ratio`。该比例只反映请求结束时的占用。
 `insertions` 和 `merges` 分别累计整个请求中的顶层插入行数和合并次数。每次合并释放一行，

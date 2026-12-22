@@ -1354,7 +1354,8 @@ class LogKVLM(LM):
             raise ValueError("LogKV ablations cannot be combined with dense attention or SWA")
         track_top = (log_kv_shared_tier and log_kv_alpha_swap_policy == "p3"
                      and not log_kv_dense_mode and swa_window_size is None
-                     and (log_kv_ablation == "fixed_top" or os.environ.get("LOGKV_TIER_STATS") == "1"))
+                     and (log_kv_ablation in ("fixed_top", "single_stage")
+                          or os.environ.get("LOGKV_TIER_STATS") == "1"))
         self.tier_stats = Counter() if track_top else None
         if log_kv_alpha_swap_policy != "full" and log_kv_alpha_score != "novelty_tok":
             raise ValueError("P3 swap policies require log_kv_alpha_score=novelty_tok")
