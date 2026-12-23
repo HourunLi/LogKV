@@ -63,7 +63,9 @@ def test_a6_uses_base_weights_and_preserves_full_p3_inference():
     output = Path(SAVE_8B).parent / "qwen8b-base/evaluate/ulysses_base_a6_without_cpt"
     assert a6 == {
         **full,
+        "eval_pin_model_paths": True,
         "checkpoint_dir": BASE_8B,
+        "tokenizer_dir": BASE_8B,
         "save_path": None,
         "eval_checkpoint_fallback_dir": None,
         "eval_tag": output.name,

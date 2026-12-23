@@ -72,7 +72,8 @@ def _launcher(tmp_path, config, env=None, args=()):
     loop = between('if [ -z "${EVAL_LENGTHS}" ] || [ "${EVAL_MAIN}" = "1" ]; then', "    run_stages\ndone\n")
     stub = ('run_stages() { echo "PASS|${EVAL_OUTPUT_DIR}|${PASS_ARGS[*]}|${BENCHMARKS}|${NIAH_BENCHMARKS}|'
             '${EVAL_MAX_SEQ_LENGTHS}|${EVAL_OPTIONAL_TASKS}|${LOG_KV_ARG_LIST[*]}"; }')
-    shell = "\n".join(("CONFIG_FILE=$1", read_config, lengths_block, build_args, task_lists, plan_block, stub, loop))
+    paths = 'echo "MODEL|${SAVE_DIR}|${TOKENIZER_CANDIDATES}|${EVAL_CHECKPOINT_AVAILABLE}"'
+    shell = "\n".join(("CONFIG_FILE=$1", read_config, paths, lengths_block, build_args, task_lists, plan_block, stub, loop))
     environment = {**os.environ, "PYTHON_BIN": sys.executable, **(env or {}),
                    "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
     for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "MAIN_ONLY", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT",
@@ -318,6 +319,23 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
             assert "--log_kv_alpha_bplus" not in ref[-1]
             assert row[-1].replace(f" {option}", "") == ref[-1]
             assert option in row[-1]
+
+
+def test_a6_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path):
+    parent = ROOT / "exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml"
+    config = tmp_path / "a6.yaml"
+    base = tmp_path / "base"
+    step = base / "step_002000"
+    step.mkdir(parents=True)
+    (step / "lit_model.pth").touch()
+    config.write_text(f"config: {parent}\ncheckpoint_dir: {base}\ntokenizer_dir: {base}\n")
+    env = {"EVAL_CHECKPOINT_DIR": str(step), "EVAL_TOKENIZER_DIR": str(step)}
+    for available in (0, 1):
+        if available:
+            (base / "lit_model.pth").touch()
+        done, passes = _launcher(tmp_path, config, env)
+        assert done.returncode == 0 and len(passes) == 7, done.stderr
+        assert f"MODEL|{base}|{base}|{available}" in done.stdout.splitlines()
 
 
 def test_p3_ablation_launchers_match_the_reference(tmp_path):

@@ -209,25 +209,26 @@ def value_or(name, default):
     return default if value is None else value
 
 
-def has_checkpoint(directory):
+def has_checkpoint(directory, *, allow_steps=True):
     root = Path(directory).expanduser()
 
     def has_weights(path):
         return path.is_file() or (path.is_dir() and next(path.iterdir(), None) is not None)
 
-    return has_weights(root / "lit_model.pth") or any(
-        has_weights(path) for path in root.glob("step_[0-9]*/lit_model.pth")
-    )
+    if has_weights(root / "lit_model.pth"):
+        return True
+    return allow_steps and any(has_weights(path) for path in root.glob("step_[0-9]*/lit_model.pth"))
 
 
 cfg = load(sys.argv[1])
 arch_name = cfg.get("arch_name", "Qwen/Qwen3-0.6B-Base")
-explicit_checkpoint = os.environ.get("EVAL_CHECKPOINT_DIR")
+pin_model_paths = cfg.get("eval_pin_model_paths", False)
+explicit_checkpoint = cfg["checkpoint_dir"] if pin_model_paths else os.environ.get("EVAL_CHECKPOINT_DIR")
 save_dir = explicit_checkpoint or cfg.get("save_path") or cfg.get("checkpoint_dir")
 if not save_dir:
     raise SystemExit("Config must define save_path (training YAML) or checkpoint_dir (eval YAML).")
 
-checkpoint_available = has_checkpoint(save_dir)
+checkpoint_available = has_checkpoint(save_dir, allow_steps=not pin_model_paths)
 fallback_dir = cfg.get("eval_checkpoint_fallback_dir")
 if not explicit_checkpoint and not checkpoint_available and fallback_dir and has_checkpoint(fallback_dir):
     save_dir = fallback_dir
@@ -235,7 +236,8 @@ if not explicit_checkpoint and not checkpoint_available and fallback_dir and has
 
 ckpt_dir = cfg.get("ckpt_dir") or os.path.join("checkpoints", arch_name)
 resume_dir = cfg.get("resume_dir")
-tokenizer_dir = os.environ.get("EVAL_TOKENIZER_DIR") or cfg.get("tokenizer_dir")
+tokenizer_dir = (cfg["tokenizer_dir"] if pin_model_paths
+                 else os.environ.get("EVAL_TOKENIZER_DIR") or cfg.get("tokenizer_dir"))
 # eval_tag: methods evaluated on one checkpoint (baseline, word_first, query, ...) each get their own folder,
 # <save_path>/evaluate/<eval_tag>, instead of sharing <save_path>/evaluate; an explicit output_path wins.
 output_path = cfg.get("output_path") or os.path.join(save_dir, "evaluate", *([str(cfg["eval_tag"])] if cfg.get("eval_tag") else []))
@@ -341,7 +343,8 @@ emit("LOG_KV_SEMANTIC_S_H_PATH", cfg.get("log_kv_semantic_s_h_path"))
 emit("LOG_KV_SEMANTIC_FLUSH_GRANULARITY", value_or("log_kv_semantic_flush_granularity", 2))
 emit("MAX_STEPS", max_steps)
 emit("NUM_EPOCHS", num_epochs)
-emit("TOKENIZER_CANDIDATES", ":".join(candidates))
+emit("PIN_MODEL_PATHS", int(pin_model_paths))
+emit("TOKENIZER_CANDIDATES", tokenizer_dir if pin_model_paths else ":".join(candidates))
 # Long-context evaluation: the RULER / NIAH context lengths, the NIAH task list, and model config
 # overrides (e.g. block_size and YaRN rope_adjustments) handed to eval.py as JSON.
 lengths = cfg.get("eval_max_seq_lengths") or [1024, 2048, 4096, 8192, 16384, 32768]
@@ -645,6 +648,17 @@ if [ "${LOG_KV_SEMANTIC}" = "true" ] && [ "${LOG_KV_ALPHA_EXACT_TOKENS}" != "0" 
     exit 1
 fi
 TOKENIZER_ARGS=()
+if [ "${PIN_MODEL_PATHS}" = "1" ]; then
+    # A base-model ablation must never fall back to a step_* checkpoint or a different tokenizer.
+    if [ "${EVAL_CHECKPOINT_AVAILABLE}" != "1" ]; then
+        echo "ERROR: no lit_model.pth in pinned checkpoint directory ${SAVE_DIR}" >&2
+        exit 1
+    fi
+    if [ -z "${TOKENIZER_SOURCE}" ]; then
+        echo "ERROR: no tokenizer.json or tokenizer.model in pinned directory ${TOKENIZER_CANDIDATES}" >&2
+        exit 1
+    fi
+fi
 if [ -n "${TOKENIZER_SOURCE}" ]; then
     TOKENIZER_ARGS=(--tokenizer_dir "${TOKENIZER_SOURCE}")
     echo "Tokenizer source: ${TOKENIZER_SOURCE}"

@@ -301,7 +301,8 @@ A5（Single-stage compression）保留精确池延迟回插、首次四进二和
 主线和 32K 长评都只有两个私有层，A5 与 Full 的更新规则相同。64K 起可检验递归压缩的作用。
 逐档核对 `cache_budget.persistent_cache_bytes` 和 `cache_budget.ladder_and_pool_bytes_per_layer`，A5 应与 Full 完全相等。
 
-A6 的 Base 目录需已有转换好的 `lit_model.pth`。命令清空外部权重与 tokenizer 覆盖，配置关闭 CPT 备用路径。
+A6 在 YAML 中固定 Qwen3-8B-Base 的权重和 tokenizer 目录，忽略 `EVAL_CHECKPOINT_DIR` 和 `EVAL_TOKENIZER_DIR`。
+该目录需包含转换好的 `lit_model.pth` 和 `tokenizer.json` 或 `tokenizer.model`，缺失时停止评测。
 结果单独写入 `ckpt-logKV/qwen8b-base/evaluate/ulysses_base_a6_without_cpt/`。A6 与 Full 的
 `log_kv_ablation` 均为 `none`，按权重路径和结果目录区分。两者差值衡量整套 CPT 对 P3 的影响。
 
@@ -311,7 +312,7 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_a2_single_cluster.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a3_fixed_pairs.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a4_fixed_top.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a5_single_stage.yaml
-EVAL_CHECKPOINT_DIR= EVAL_TOKENIZER_DIR= bash eval.sh exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml
 ```
 
 若原 P3 已有六档长评，只需用 `EVAL_LENGTHS=none bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml`
