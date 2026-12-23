@@ -270,9 +270,10 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 - 同名 `.summary.json` 按三组和总计汇总。两名候选、Greedy 路径、干预步或前向次数未复现 D26 的题保留明细，
   列入 `mismatches`，不计入汇总。代价按活跃置换次数统计，目标贡献按题和目标去重。
 
-## P3 五组消融
+## P3 六组消融
 
-五组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)，复用同一 K12 checkpoint 和真实分组 INT8 存储。
+六组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)和真实分组 INT8 存储。
+A1–A5 复用 Full 的 K12 CPT 权重，A6 仅换用原始 Qwen3-8B-Base 权重。
 每组先跑 32K 完整主线及 1K–32K NIAH，主线不限样本数。随后依次跑 32K、64K、128K、256K、512K、1M，
 逐档每任务上限 100 条。主线结果保存在各组的 `evaluate/<eval_tag>/`，长评结果在对应的 `long<长度>/` 子目录。
 
@@ -289,6 +290,7 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 | A3 `fixed_pairs` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 四行压成两行时固定按相邻的两对合并，尾部两行照常合并 |
 | A4 `fixed_top` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 顶层每簇最多占 B′ 行，满额后在该簇内合并按时间相邻且合计质量最小的一对 |
 | A5 `single_stage` | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 只在第 0 层执行自适应压缩，后续私有层组成一个先进先出的摘要队列，共享顶层照常合并 |
+| A6 Without CPT | 24 | 2048 | 350 / 354 / 356 / 357 / 358 / 358 | 不做继续预训练，直接用 Base 权重运行 Full P3 |
 
 A1 按 Full P3 每档的阶梯与精确池实际字节数取最大整数宽度，主线和 32K 档均用 376。
 A2 保持每层级总槽数 K × B′，减少了簇元数据。单中心也参与精确池新颖度打分，该对照衡量多簇机制的整体贡献。
@@ -299,12 +301,17 @@ A5（Single-stage compression）保留精确池延迟回插、首次四进二和
 主线和 32K 长评都只有两个私有层，A5 与 Full 的更新规则相同。64K 起可检验递归压缩的作用。
 逐档核对 `cache_budget.persistent_cache_bytes` 和 `cache_budget.ladder_and_pool_bytes_per_layer`，A5 应与 Full 完全相等。
 
+A6 的 Base 目录需已有转换好的 `lit_model.pth`。命令清空外部权重与 tokenizer 覆盖，配置关闭 CPT 备用路径。
+结果单独写入 `ckpt-logKV/qwen8b-base/evaluate/ulysses_base_a6_without_cpt/`。A6 与 Full 的
+`log_kv_ablation` 均为 `none`，按权重路径和结果目录区分。两者差值衡量整套 CPT 对 P3 的影响。
+
 ```bash
 bash eval.sh exp/qwen8b-32k/eval_ablation_a1_no_pool.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a2_single_cluster.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a3_fixed_pairs.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a4_fixed_top.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a5_single_stage.yaml
+EVAL_CHECKPOINT_DIR= EVAL_TOKENIZER_DIR= bash eval.sh exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml
 ```
 
 若原 P3 已有六档长评，只需用 `EVAL_LENGTHS=none bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml`

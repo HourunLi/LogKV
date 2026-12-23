@@ -32,7 +32,8 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
     dense = name in {"dense_niah_base.yaml", "eval_long_dense.yaml", "eval_full_dense.yaml"}
     if not dense:
         assert cfg["fsdp_low_memory"] is True
-        expected_batch = 16 if name.startswith(("arc_v2_", "eval_v2_final", "arc_ulysses_", "eval_ulysses_")) else 128
+        batch16 = ("arc_v2_", "eval_v2_final", "arc_ulysses_", "eval_ulysses_", "eval_ablation_")
+        expected_batch = 16 if name.startswith(batch16) else 128
         expected_batch = {
             "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
             "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml": 8,
@@ -54,6 +55,20 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         assert cfg["log_kv_dense_mode"] is True
     leftovers = [f"{k}={v}" for k, v in cfg.items() if "1.7b" in str(v).lower()]
     assert not leftovers, leftovers
+
+
+def test_a6_uses_base_weights_and_preserves_full_p3_inference():
+    full = resolve(QWEN8B / "eval_ulysses_p3_full.yaml")
+    a6 = resolve(QWEN8B / "eval_ablation_a6_without_cpt.yaml")
+    output = Path(SAVE_8B).parent / "qwen8b-base/evaluate/ulysses_base_a6_without_cpt"
+    assert a6 == {
+        **full,
+        "checkpoint_dir": BASE_8B,
+        "save_path": None,
+        "eval_checkpoint_fallback_dir": None,
+        "eval_tag": output.name,
+        "output_path": str(output),
+    }
 
 
 @pytest.mark.parametrize(("train_file", "ranks", "steps", "limit"), [
