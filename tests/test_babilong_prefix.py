@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -31,6 +32,9 @@ def test_only_prefix_added_and_one_forward(task, question, prefix):
     lm._forward.assert_called_once_with(tokens, 0, 2)
     assert row["free_correct"] and row["gold_rank"] == 1
     assert row["prompt_hash"] != row["prefixed_prompt_hash"]
+    for field in ("prefixed_prompt_hash", "gold", "doc_id", "input_tokens"):
+        with pytest.raises(ValueError, match=field):
+            bp.evaluate_one(lm, req, IDS, {**row, field: None})
     lm.max_length = 3
     with pytest.raises(ValueError, match="refusing to truncate"):
         bp.evaluate_one(lm, req, IDS)
@@ -73,3 +77,45 @@ def test_summary_requires_exactly_100_unique_samples_per_task():
     for invalid in (rows[:-1], rows[:-1] + [rows[0]]):
         with pytest.raises(ValueError, match="Missing, duplicated"):
             bp.summarize(invalid)
+
+
+def test_model_selection_and_separate_reports(tmp_path):
+    base = tmp_path / "Qwen3-8B-Base"
+    root = tmp_path / "qwen8b_dense_niah_base_eval"
+    cfg = dict(checkpoint_dir=str(base), tokenizer_dir=str(base), output_path=str(root))
+    ckpt, out = bp.diagnostic_paths(cfg, bp.BASE)
+    assert ckpt == base and out == root / "diagnostics/babilong_prefix_32k"
+    other, other_out = bp.diagnostic_paths(cfg, bp.POSTTRAINED)
+    assert other == tmp_path / "Qwen3-8B"
+    assert other_out == tmp_path / "qwen3_8b_posttrained_dense_eval/diagnostics/babilong_prefix_32k"
+
+
+def test_reject_alias_to_base_weights(tmp_path, monkeypatch):
+    for name in (bp.BASE, bp.POSTTRAINED):
+        (tmp_path / name).mkdir()
+    base = tmp_path / bp.BASE
+    (base / "lit_model.pth").write_bytes(b"weights")
+    (tmp_path / bp.POSTTRAINED / "lit_model.pth").symlink_to(base / "lit_model.pth")
+    (tmp_path / bp.POSTTRAINED / "tokenizer.json").touch()
+    config = tmp_path / "cfg.yaml"
+    config.write_text(f"checkpoint_dir: {base}\ntokenizer_dir: {base}\noutput_path: {tmp_path}/out\n")
+    monkeypatch.setattr(bp, "CONFIG", config)
+    monkeypatch.setitem(sys.modules, "eval", SimpleNamespace(_checkpoint_file_for_loading=lambda p: p.resolve()))
+    with pytest.raises(ValueError, match="same checkpoint"):
+        bp.run("cpu", bp.POSTTRAINED)
+
+
+def test_paired_results_distinguish_candidate_and_free_changes():
+    before = [
+        dict(task=task, doc_id=i, free_correct=i == 1, gold_rank=1, p_location=0.2)
+        for task in bp.TASKS for i in range(2)
+    ]
+    after = [dict(r) for r in before]
+    after[0].update(free_correct=True, p_location=0.6)
+    after[3].update(free_correct=False, gold_rank=2)
+    changes = bp.paired_summary(before, after)
+    assert changes[bp.TASKS[0]]["free_acc"]["gained_ids"] == [0]
+    assert changes[bp.TASKS[1]]["candidate_acc"]["lost_ids"] == [1]
+    assert changes["overall"]["free_acc"] == dict(gained=1, lost=1, net=0)
+    assert changes["overall"]["candidate_acc"] == dict(gained=0, lost=1, net=-1)
+    assert changes["overall"]["p_location_delta"] == pytest.approx(0.1)

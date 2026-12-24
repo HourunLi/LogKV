@@ -405,12 +405,16 @@ cgroup 主机内存最大值，采样从 Fabric 启动后覆盖到最后一步�
 
 ## BABILong 32K 回答前缀诊断
 
-在仓库根目录运行 [独立诊断](../unused/babilong_prefix.py)。每张可见 GPU 加载一份原始
+在仓库根目录运行 [独立诊断](../unused/babilong_prefix.py)。每张可见 GPU 默认加载一份原始
 Qwen3-8B-Base，使用完整 KV，分担 QA1 和 QA2 各 100 题（每个任务的 `doc_id` 为 0–99）。
 
 ```bash
 bash diag.sh --torchrun --standalone --nproc-per-node=gpu -m unused.babilong_prefix
 ```
+
+在命令末尾加 `--model Qwen3-8B`，从 Base 同级的 `Qwen3-8B/` 读取已转换的 `lit_model.pth`
+和配套 tokenizer。两轮都用纯文本，不套用聊天模板。另加 `--compare-base` 并指定上轮 Base JSON
+的文件名或绝对路径，可复用报告逐题配对，无需重跑 Base。文件名相对于 Base 的诊断目录解析。
 
 保留原任务的两条例子、正文和问题，按示例格式在问题后追加一个空格和回答前缀。
 QA1 追加 `The most recent location of {person} is`，QA2 追加 `The {item} is in the`。
@@ -429,6 +433,10 @@ token。同分取 token ID 较小者。三个指标均为 0–1 的小数，分�
 结果写入 [Base 配置](../exp/qwen8b-32k/dense_niah_base.yaml) 的 `output_path` 下
 `diagnostics/babilong_prefix_32k/prefix_*.json`，包含逐题原始及加前缀后的输入哈希、首选 token、
 六个地点的概率和正确地点名次。诊断不参与原评测的结果汇总或续跑判断。
+Qwen3-8B 后训练版使用同级的 `qwen3_8b_posttrained_dense_eval/diagnostics/babilong_prefix_32k/`。
+配对时核对地点 token ID、题号、答案、两种提示的哈希和输入 token 数。报告的 `paired_vs_base`
+按任务及总体列出两种准确率的错转对、对转错和净增题数，分任务保留对应题号。
+`p_location_delta` 为后训练版减 Base 的平均地点概率差。
 
 ## NIAH 任务分数
 

@@ -1,8 +1,10 @@
-"""One-step, dense Qwen3-8B-Base diagnostic on the original BABILong 32K QA1/QA2 prompts.
+"""One-step, dense Qwen3-8B diagnostic on the original BABILong 32K QA1/QA2 prompts.
 
 Run from the repo root: bash diag.sh --torchrun --standalone --nproc-per-node=gpu -m unused.babilong_prefix
+Defaults to Base. Append --model Qwen3-8B to change weights without adding a chat template.
 """
 
+import argparse
 import hashlib
 import json
 import os
@@ -18,6 +20,8 @@ import yaml
 from long_eval_plan import LENGTHS, MARGIN
 
 CONFIG = Path(__file__).resolve().parents[1] / "exp/qwen8b-32k/dense_niah_base.yaml"
+BASE = "Qwen3-8B-Base"
+POSTTRAINED = "Qwen3-8B"
 TASKS = ("babilong_qa1_32k", "babilong_qa2_32k")
 COUNT = 100
 LOCATIONS = ("bathroom", "bedroom", "garden", "hallway", "kitchen", "office")
@@ -78,7 +82,7 @@ def score(logits, ids, gold):
 
 
 @torch.no_grad()
-def evaluate_one(lm, req, ids):
+def evaluate_one(lm, req, ids, reference=None):
     prompt = req.args[0]
     question = req.doc["question"].strip()
     gold = req.doc["target"].strip()
@@ -89,10 +93,7 @@ def evaluate_one(lm, req, ids):
     tokens = lm.tokenizer.encode(text, device=lm.device)
     if len(tokens) + 1 > lm.max_length:
         raise ValueError(f"{req.task_name} #{req.doc_id}: refusing to truncate {len(tokens)} input tokens")
-    lm._set_eval_cache()  # Reuses and resets dense KV before each request, as in eval.py.
-    logits = lm._forward(tokens, 0, len(tokens) - 1)[0, -1]
-    result = score(logits, ids, gold)
-    return {
+    sample = {
         "task": req.task_name,
         "doc_id": req.doc_id,
         "question": question,
@@ -101,9 +102,24 @@ def evaluate_one(lm, req, ids):
         "prompt_hash": hashlib.sha256(prompt.encode()).hexdigest(),
         "prefixed_prompt_hash": hashlib.sha256(text.encode()).hexdigest(),
         "input_tokens": len(tokens),
+    }
+    if reference is not None:
+        for key, value in sample.items():
+            if reference[key] != value:
+                raise ValueError(f"{req.task_name} #{req.doc_id}: {key} differs from the Base report")
+    lm._set_eval_cache()  # Reuses and resets dense KV before each request, as in eval.py.
+    logits = lm._forward(tokens, 0, len(tokens) - 1)[0, -1]
+    result = score(logits, ids, gold)
+    return {
+        **sample,
         "free_token": lm.tokenizer.decode(torch.tensor([result["free_token_id"]])),
         **result,
     }
+
+
+def check_sample_ids(rows):
+    if [(r["task"], r["doc_id"]) for r in rows] != [(t, i) for t in TASKS for i in range(COUNT)]:
+        raise ValueError("Missing, duplicated or out-of-order BABILong samples")
 
 
 def summarize(rows):
@@ -118,8 +134,7 @@ def summarize(rows):
             "rank_counts": [ranks.count(i) for i in range(1, len(LOCATIONS) + 1)],
         }
 
-    if [(r["task"], r["doc_id"]) for r in rows] != [(t, i) for t in TASKS for i in range(COUNT)]:
-        raise ValueError("Missing, duplicated or out-of-order BABILong samples after gathering ranks")
+    check_sample_ids(rows)
     by_task = {task: metrics([r for r in rows if r["task"] == task]) for task in TASKS}
     return {**by_task, "overall": metrics(rows)}
 
@@ -129,15 +144,55 @@ def fingerprint(rows, field):
     return hashlib.sha256(json.dumps(pairs).encode()).hexdigest()[:20]
 
 
-def run(device):
+def diagnostic_paths(cfg, model):
+    base = Path(cfg["checkpoint_dir"])
+    if base.name != BASE or Path(cfg["tokenizer_dir"]) != base:
+        raise ValueError(f"Expected the original Qwen3-8B-Base checkpoint and tokenizer in {CONFIG}")
+    root = Path(cfg["output_path"])
+    if model == POSTTRAINED:
+        root = root.with_name("qwen3_8b_posttrained_dense_eval")
+    return base.with_name(model), root / "diagnostics" / "babilong_prefix_32k"
+
+
+def paired_summary(before, after):
+    """Call after evaluate_one has matched each input with the corresponding Base sample."""
+    metrics = {"free_acc": lambda r: r["free_correct"], "candidate_acc": lambda r: r["gold_rank"] == 1}
+    result = {}
+    for task in (*TASKS, "overall"):
+        pairs = [(a, b) for a, b in zip(before, after, strict=True) if task == "overall" or a["task"] == task]
+        changes = {}
+        for metric, correct in metrics.items():
+            gained = [a["doc_id"] for a, b in pairs if not correct(a) and correct(b)]
+            lost = [a["doc_id"] for a, b in pairs if correct(a) and not correct(b)]
+            changes[metric] = {"gained": len(gained), "lost": len(lost), "net": len(gained) - len(lost)}
+            if task != "overall":
+                changes[metric].update(gained_ids=gained, lost_ids=lost)
+        changes["p_location_delta"] = mean(b["p_location"] - a["p_location"] for a, b in pairs)
+        result[task] = changes
+    return result
+
+
+def run(device, model=BASE, compare_base=None):
     import eval as ev
 
     cfg = yaml.safe_load(CONFIG.read_text())
-    checkpoint = Path(cfg["checkpoint_dir"])
-    if checkpoint.name != "Qwen3-8B-Base" or Path(cfg["tokenizer_dir"]) != checkpoint:
-        raise ValueError(f"Expected the original Qwen3-8B-Base checkpoint and tokenizer in {CONFIG}")
+    checkpoint, out = diagnostic_paths(cfg, model)
+    base, base_out = diagnostic_paths(cfg, BASE)
     if not (checkpoint / "tokenizer.json").is_file():
         raise FileNotFoundError(checkpoint / "tokenizer.json")
+    if model == POSTTRAINED:
+        weights = ev._checkpoint_file_for_loading(checkpoint / "lit_model.pth")
+        base_weights = base / "lit_model.pth"
+        if base_weights.is_file() and weights.samefile(ev._checkpoint_file_for_loading(base_weights)):
+            raise ValueError("Qwen3-8B resolves to the same checkpoint as Qwen3-8B-Base")
+    reference = None
+    if compare_base:
+        base_path = base_out / compare_base
+        reference = json.loads(base_path.read_text(encoding="utf-8"))
+        if Path(reference["checkpoint_dir"]) != base or not reference["log_kv_dense_mode"]:
+            raise ValueError(f"Expected a dense {BASE} report: {base_path}")
+        check_sample_ids(reference["samples"])
+    ev._eval_print(f"BABILong 32K model: {checkpoint} (plain text, no chat template)")
     with ev._harness_logging():
         requests = load_requests()
     lm = ev.LogKVLM(
@@ -145,9 +200,12 @@ def run(device):
         config_overrides={"block_size": LENGTHS["32k"] + MARGIN}, process_group=dist.group.WORLD,
     )
     ids = location_ids(lm.tokenizer)
+    if reference is not None and reference["location_token_ids"] != ids:
+        raise ValueError("Location token IDs differ from the Base report")
     rank, world = lm._request_shard()
-    local = ev._eval_progress(requests[rank::world], "BABILong prefix")
-    rows = lm._gather_requests([evaluate_one(lm, req, ids) for req in local], tag="BABILong prefix")
+    local = ev._eval_progress(range(rank, len(requests), world), "BABILong prefix")
+    results = [evaluate_one(lm, requests[i], ids, reference["samples"][i] if reference else None) for i in local]
+    rows = lm._gather_requests(results, tag="BABILong prefix")
     if rank:
         return
 
@@ -162,23 +220,33 @@ def run(device):
         "summary": summary,
         "samples": rows,
     }
-    out = Path(cfg["output_path"]) / "diagnostics" / "babilong_prefix_32k"
+    if reference is not None:
+        report["base_report"] = str(base_path)
+        report["paired_vs_base"] = paired_summary(reference["samples"], rows)
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"prefix_{datetime.now():%Y%m%d_%H%M%S_%f}.json"
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     print(f"QA1+QA2 fingerprint: {report['input_fingerprint']} -> {report['prefixed_fingerprint']}")
     for name, metrics in summary.items():
         print(f"{name}: {json.dumps(metrics)}")
+    if reference is not None:
+        print(f"Paired vs Base: {json.dumps(report['paired_vs_base']['overall'])}")
     print(f"BABILong prefix report: {path}")
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=(BASE, POSTTRAINED), default=BASE)
+    parser.add_argument("--compare-base", type=Path, help="Base report filename in its diagnostic dir or absolute path")
+    args = parser.parse_args()
+    if args.compare_base and args.model != POSTTRAINED:
+        parser.error("--compare-base requires --model Qwen3-8B")
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     torch.cuda.set_device(local_rank)
     if int(os.environ.get("WORLD_SIZE", 1)) > 1:
         dist.init_process_group("gloo", timeout=timedelta(hours=12))
     try:
-        run(f"cuda:{local_rank}")
+        run(f"cuda:{local_rank}", args.model, args.compare_base)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
