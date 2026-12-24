@@ -128,7 +128,7 @@ w/o CPT            & \pending & \pending & \pending & \pending & \pending & \pen
 \end{table}
 
 We evaluate six ablated variants at 128K, all within the same byte budget as the full configuration (Table~\ref{tab:modules}).
-Each variant removes one mechanism, isolating its contribution.
+All variants except w/o CPT share the adapted \method{} checkpoint; each removes one mechanism, isolating its contribution.
 (1)~\textbf{w/o Pool} removes the dynamic exact pool ($P{=}0$) and reallocates its bytes to the hierarchy, testing whether queries benefit from attending to individual tokens rather than summaries alone.
 (2)~\textbf{w/o Clustering} removes semantic clustering ($K{=}1$), testing whether per-topic compression hierarchies improve over a single shared one.
 (3)~\textbf{Fixed Merge} replaces adaptive merging with fixed $2{\mid}2$ pairwise splits, testing whether data-dependent split selection matters.
@@ -158,7 +158,10 @@ Table~\ref{tab:modules} shows that \method{} outperforms all six variants at 128
 
 From 32K to 1M, the input length grows $32\times$ while the resident KV cache grows from \pending\ to \pending\ GiB---a factor of \pending{} (Figure~\ref{fig:efficiency}a).
 On a log-scale horizontal axis, the cache size traces a straight line, consistent with the $O(\log N)$ space bound.
+Each doubling of the target length through 512K adds one private level to every cluster hierarchy.
 The 512K and 1M configurations use the same six private levels and the same 64,240 logical slots; the difference is absorbed by the shared top level, which merges entries more aggressively at 1M\@.
+At 1M, the total slot count is 6.13\% of the input length.
+The corresponding byte savings depend on how many entries remain at activation precision and how much space quantization scales and metadata occupy; we measure these separately in Table~\ref{tab:costs}.
 
 Fixed-budget methods such as StreamingLLM and H$_2$O maintain $O(1)$ cache size, which is strictly smaller. The tradeoff is quality: Table~\ref{tab:main} shows the scores that the additional $O(\log N)$ budget buys.
 % FILL: Report actual prefill throughput and decode latency numbers. Compare with Full KV under matched hardware.

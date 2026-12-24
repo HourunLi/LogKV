@@ -8,6 +8,7 @@ Table~\ref{tab:main} reports four official RULER categories separately: Retrieva
 We average the four turns of NIAH Turns separately.
 LongBench~v2 weights subtasks by question count over all 503 questions.
 InfiniteBench averages ten tasks (we exclude Code.Run and Math.Calc, on which all models score near zero) and ends at 256K; it appears in Appendix~\ref{app:infinitebench} rather than the main table because this ten-task average differs from the original twelve-task average and because three of its tasks (passkey, number\_string, kv\_retrieval) overlap with the Retrieval category.
+The native 32K evaluation supplies book perplexity, multi-turn retrieval, and eight needle tasks when the length sweep skips these measurements. We count each task once.
 
 \paragraph{Query-agnostic protocol.}
 All methods compress the cache causally, before the question is seen. For methods that are natively query-aware (SnapKV, PyramidKV), we ensure that the compression step has no access to the question tokens. We verify for each method that the first generated token reads from the compressed cache, not from an uncompressed prefill.
