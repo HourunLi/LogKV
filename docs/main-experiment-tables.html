@@ -4,12 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LogKV 主实验表格设计</title>
-<meta name="claude:search" content="A technical memo proposing which tables go in the main text of the LogKV paper on KV cache compression. It fixes four capability dimensions (Retrieval, Aggregation, Reasoning, Understanding), the exact RULER and InfiniteBench sub-metrics behind each, the table layout across six context lengths, the 128K subtask detail table, and the ablation setup. Each decision is paired with the measured evidence that drove it, for collaborators to review before implementation.">
+<meta name="claude:search" content="The final table specification for the main text of the LogKV paper on logarithmic-budget KV cache compression. It fixes a Benchmark to Metric to Context Length header, two panels splitting targeted from downstream evaluation, a 128K subtask breakdown, and a byte-matched six-variant ablation. Each table lists its exact columns, method rows, and caption notes, followed by the appendix contents and the three checks still open before the numbers are final.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,400;0,600;1,400&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-/* Layout: single-column research memo; prose at ~70ch, tables allowed to exceed and scroll on their own. */
+/* Layout: single-column spec sheet; prose at ~44rem, table shells allowed to exceed and scroll on their own. */
 :root{
   --bg:#f5f7f8;
   --surface:#ffffff;
@@ -34,181 +34,105 @@
 }
 @media (prefers-color-scheme:dark){
   :root:not([data-theme="light"]){
-    --bg:#0d1317;
-    --surface:#141c21;
-    --surface-sunk:#1a242a;
-    --ink:#e5ecf0;
-    --ink-soft:#9aa8b3;
-    --ink-faint:#6e7d88;
-    --rule:#28333a;
-    --rule-strong:#3c4a53;
-    --accent:#4cc3cf;
-    --accent-soft:#112e33;
-    --good:#73c188;
-    --good-soft:#15291b;
-    --warn:#d7a842;
-    --warn-soft:#2b2412;
-    --crit:#e07a6c;
-    --crit-soft:#2d1a17;
+    --bg:#0d1317;--surface:#141c21;--surface-sunk:#1a242a;
+    --ink:#e5ecf0;--ink-soft:#9aa8b3;--ink-faint:#6e7d88;
+    --rule:#28333a;--rule-strong:#3c4a53;
+    --accent:#4cc3cf;--accent-soft:#112e33;
+    --good:#73c188;--good-soft:#15291b;
+    --warn:#d7a842;--warn-soft:#2b2412;
+    --crit:#e07a6c;--crit-soft:#2d1a17;
     color-scheme:dark;
   }
 }
 :root[data-theme="dark"]{
-  --bg:#0d1317;
-  --surface:#141c21;
-  --surface-sunk:#1a242a;
-  --ink:#e5ecf0;
-  --ink-soft:#9aa8b3;
-  --ink-faint:#6e7d88;
-  --rule:#28333a;
-  --rule-strong:#3c4a53;
-  --accent:#4cc3cf;
-  --accent-soft:#112e33;
-  --good:#73c188;
-  --good-soft:#15291b;
-  --warn:#d7a842;
-  --warn-soft:#2b2412;
-  --crit:#e07a6c;
-  --crit-soft:#2d1a17;
+  --bg:#0d1317;--surface:#141c21;--surface-sunk:#1a242a;
+  --ink:#e5ecf0;--ink-soft:#9aa8b3;--ink-faint:#6e7d88;
+  --rule:#28333a;--rule-strong:#3c4a53;
+  --accent:#4cc3cf;--accent-soft:#112e33;
+  --good:#73c188;--good-soft:#15291b;
+  --warn:#d7a842;--warn-soft:#2b2412;
+  --crit:#e07a6c;--crit-soft:#2d1a17;
   color-scheme:dark;
 }
-
 *{box-sizing:border-box;}
 html,body{margin:0;padding:0;}
-body{
-  background:var(--bg);
-  color:var(--ink);
-  font-family:var(--font-body);
-  font-size:16px;
-  line-height:1.65;
-  -webkit-font-smoothing:antialiased;
-}
-.wrap{max-width:62rem;margin:0 auto;padding:3rem 1.25rem 5rem;}
+body{background:var(--bg);color:var(--ink);font-family:var(--font-body);
+  font-size:16px;line-height:1.65;-webkit-font-smoothing:antialiased;}
+.wrap{max-width:64rem;margin:0 auto;padding:3rem 1.25rem 5rem;}
 @media(max-width:600px){.wrap{padding:2rem 1rem 3rem;}}
 
 header.page{border-bottom:2px solid var(--rule-strong);padding-bottom:1.5rem;margin-bottom:2.5rem;}
-.eyebrow{
-  font-family:var(--font-mono);font-size:.75rem;letter-spacing:.09em;
-  text-transform:uppercase;color:var(--accent);margin:0 0 .6rem;
-}
-h1{
-  font-family:var(--font-display);font-weight:600;
+.eyebrow{font-family:var(--font-mono);font-size:.75rem;letter-spacing:.09em;
+  text-transform:uppercase;color:var(--accent);margin:0 0 .6rem;}
+h1{font-family:var(--font-display);font-weight:600;
   font-size:clamp(1.9rem,4.5vw,2.7rem);line-height:1.15;
-  margin:0 0 .75rem;text-wrap:balance;letter-spacing:-.01em;
-}
-.standfirst{font-size:1.06rem;color:var(--ink-soft);margin:0;max-width:44rem;}
-.meta{
-  font-family:var(--font-mono);font-size:.78rem;color:var(--ink-faint);
-  margin-top:1.1rem;display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;
-}
+  margin:0 0 .75rem;text-wrap:balance;letter-spacing:-.01em;}
+.standfirst{font-size:1.06rem;color:var(--ink-soft);margin:0;max-width:46rem;}
+.meta{font-family:var(--font-mono);font-size:.78rem;color:var(--ink-faint);
+  margin-top:1.1rem;display:flex;flex-wrap:wrap;gap:.4rem 1.4rem;}
 
-h2{
-  font-family:var(--font-display);font-weight:600;
+h2{font-family:var(--font-display);font-weight:600;
   font-size:clamp(1.4rem,2.8vw,1.75rem);line-height:1.25;
   margin:3.2rem 0 .4rem;text-wrap:balance;
-  padding-top:1.4rem;border-top:1px solid var(--rule);
-}
+  padding-top:1.4rem;border-top:1px solid var(--rule);}
 h2:first-of-type{border-top:none;padding-top:0;}
-h2 .num{
-  font-family:var(--font-mono);font-size:.72em;color:var(--accent);
-  font-weight:500;margin-right:.6rem;
-}
-h3{
-  font-family:var(--font-body);font-weight:600;font-size:1.02rem;
-  margin:2rem 0 .5rem;color:var(--ink);
-}
-h4{
-  font-family:var(--font-mono);font-weight:500;font-size:.8rem;
-  letter-spacing:.05em;text-transform:uppercase;color:var(--ink-faint);
-  margin:1.6rem 0 .5rem;
-}
-p{margin:0 0 1rem;max-width:44rem;}
-ul,ol{margin:0 0 1rem;padding-left:1.3rem;max-width:44rem;}
-li{margin-bottom:.45rem;}
+h2 .num{font-family:var(--font-mono);font-size:.72em;color:var(--accent);
+  font-weight:500;margin-right:.6rem;}
+h3{font-family:var(--font-body);font-weight:600;font-size:1.02rem;margin:2rem 0 .5rem;}
+h4{font-family:var(--font-mono);font-weight:500;font-size:.78rem;
+  letter-spacing:.05em;text-transform:uppercase;color:var(--ink-faint);margin:1.5rem 0 .45rem;}
+p{margin:0 0 1rem;max-width:46rem;}
+ul,ol{margin:0 0 1rem;padding-left:1.3rem;max-width:46rem;}
+li{margin-bottom:.4rem;}
 a{color:var(--accent);}
-code{
-  font-family:var(--font-mono);font-size:.875em;
-  background:var(--surface-sunk);padding:.1em .34em;border-radius:3px;
-}
+code{font-family:var(--font-mono);font-size:.875em;
+  background:var(--surface-sunk);padding:.1em .34em;border-radius:3px;}
 strong{font-weight:600;}
-.lede{font-size:1.02rem;color:var(--ink-soft);}
 
-/* tables */
-.tbl{
-  overflow-x:auto;margin:1.1rem 0 1.4rem;
-  border:1px solid var(--rule);border-radius:6px;background:var(--surface);
-}
-table{border-collapse:collapse;width:100%;font-size:.88rem;font-variant-numeric:tabular-nums;}
-caption{
-  caption-side:top;text-align:left;padding:.85rem 1rem .6rem;
+.tbl{overflow-x:auto;margin:1rem 0 1.3rem;border:1px solid var(--rule);
+  border-radius:6px;background:var(--surface);}
+table{border-collapse:collapse;width:100%;font-size:.86rem;font-variant-numeric:tabular-nums;}
+caption{caption-side:top;text-align:left;padding:.85rem 1rem .6rem;
   font-family:var(--font-mono);font-size:.74rem;letter-spacing:.05em;
-  text-transform:uppercase;color:var(--ink-faint);border-bottom:1px solid var(--rule);
-}
-th,td{padding:.5rem .8rem;text-align:left;border-bottom:1px solid var(--rule);white-space:nowrap;}
-thead th{
-  font-weight:600;font-size:.78rem;color:var(--ink-soft);
-  background:var(--surface-sunk);border-bottom:1px solid var(--rule-strong);
-}
+  text-transform:uppercase;color:var(--ink-faint);border-bottom:1px solid var(--rule);}
+th,td{padding:.45rem .75rem;text-align:left;border-bottom:1px solid var(--rule);white-space:nowrap;}
+thead th{font-weight:600;font-size:.76rem;color:var(--ink-soft);
+  background:var(--surface-sunk);border-bottom:1px solid var(--rule-strong);}
+thead tr.lvl1 th{color:var(--accent);font-family:var(--font-mono);letter-spacing:.04em;
+  border-bottom:1px solid var(--rule);text-align:center;}
+thead tr.lvl2 th{text-align:center;}
+th.lead,td.lead{text-align:left;}
 td.n,th.n{text-align:right;}
 tbody tr:last-child td{border-bottom:none;}
-tr.group td{
-  background:var(--surface-sunk);font-weight:600;font-size:.8rem;
-  color:var(--accent);font-family:var(--font-mono);letter-spacing:.04em;
-}
-tr.sum td{font-weight:600;background:var(--accent-soft);}
-td.task{font-family:var(--font-mono);font-size:.82rem;}
+tr.ours td{background:var(--accent-soft);font-weight:600;}
+tr.ref td{background:var(--surface-sunk);}
+td.task,td.cfg{font-family:var(--font-mono);font-size:.8rem;}
 .dash{color:var(--ink-faint);}
+.wrapcell{white-space:normal;min-width:11rem;}
 
-/* chips */
-.chip{
-  display:inline-block;font-family:var(--font-mono);font-size:.68rem;
-  letter-spacing:.04em;padding:.12em .5em;border-radius:3px;
-  white-space:nowrap;font-weight:500;
-}
+.chip{display:inline-block;font-family:var(--font-mono);font-size:.68rem;
+  letter-spacing:.04em;padding:.12em .5em;border-radius:3px;font-weight:500;white-space:nowrap;}
 .chip.ok{background:var(--good-soft);color:var(--good);}
 .chip.mid{background:var(--warn-soft);color:var(--warn);}
 .chip.no{background:var(--crit-soft);color:var(--crit);}
 
-/* decision cards */
-.cards{display:grid;gap:.9rem;margin:1.3rem 0 1.6rem;}
-.card{
-  background:var(--surface);border:1px solid var(--rule);
-  border-left:3px solid var(--accent);border-radius:5px;padding:.95rem 1.1rem;
-}
-.card .what{font-weight:600;margin:0 0 .35rem;max-width:none;}
-.card .why{margin:0;font-size:.91rem;color:var(--ink-soft);max-width:none;}
+.note{background:var(--surface);border:1px solid var(--rule);
+  border-left:3px solid var(--warn);border-radius:5px;padding:.9rem 1.1rem;margin:1.1rem 0;}
+.note p:last-child{margin-bottom:0;}
+.note .hd{font-family:var(--font-mono);font-size:.72rem;letter-spacing:.06em;
+  text-transform:uppercase;color:var(--warn);margin:0 0 .35rem;font-weight:500;}
+.note.key{border-left-color:var(--accent);}
+.note.key .hd{color:var(--accent);}
+
+.cards{display:grid;gap:.85rem;margin:1.2rem 0 1.5rem;}
+.card{background:var(--surface);border:1px solid var(--rule);
+  border-left:3px solid var(--accent);border-radius:5px;padding:.9rem 1.1rem;}
+.card .what{font-weight:600;margin:0 0 .3rem;max-width:none;}
+.card .why{margin:0;font-size:.9rem;color:var(--ink-soft);max-width:none;}
 .card .why b{color:var(--ink);font-weight:600;}
 
-/* callout */
-.note{
-  background:var(--surface);border:1px solid var(--rule);
-  border-left:3px solid var(--warn);border-radius:5px;
-  padding:.95rem 1.1rem;margin:1.2rem 0;
-}
-.note p:last-child{margin-bottom:0;}
-.note .hd{
-  font-family:var(--font-mono);font-size:.72rem;letter-spacing:.06em;
-  text-transform:uppercase;color:var(--warn);margin:0 0 .4rem;font-weight:500;
-}
-
-/* figure-ish summary strip */
-.strip{
-  display:grid;grid-template-columns:repeat(auto-fit,minmax(9rem,1fr));
-  gap:1px;background:var(--rule);border:1px solid var(--rule);
-  border-radius:6px;overflow:hidden;margin:1.4rem 0 1.8rem;
-}
-.strip div{background:var(--surface);padding:.85rem 1rem;}
-.strip .k{
-  font-family:var(--font-mono);font-size:.7rem;letter-spacing:.05em;
-  text-transform:uppercase;color:var(--ink-faint);margin:0 0 .25rem;
-}
-.strip .v{font-family:var(--font-display);font-size:1.35rem;font-weight:600;margin:0;line-height:1.2;}
-.strip .s{font-size:.78rem;color:var(--ink-soft);margin:.15rem 0 0;}
-
-footer.page{
-  margin-top:3.5rem;padding-top:1.3rem;border-top:1px solid var(--rule);
-  font-size:.85rem;color:var(--ink-faint);
-}
+footer.page{margin-top:3.5rem;padding-top:1.3rem;border-top:1px solid var(--rule);
+  font-size:.85rem;color:var(--ink-faint);}
 :focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;}}
 </style>
@@ -217,291 +141,195 @@ footer.page{
 <div class="wrap">
 
 <header class="page">
-  <p class="eyebrow">主实验评测设置 · 供合作者讨论</p>
+  <p class="eyebrow">正式表格规格 · 主实验与消融</p>
   <h1>LogKV 主实验表格设计</h1>
-  <p class="standfirst">正文放三张表：六档长度的四维主表、128K 的子任务详表、128K 的消融表。下面给出每张表的确切指标口径，以及每个取舍背后的实测依据。</p>
+  <p class="standfirst">表头统一为 Benchmark → Metric → Context Length，正文按 Targeted 与 Downstream 两段展开。正文三张表、附录九项，每张表的列、行和表注在下面逐一列出。</p>
   <div class="meta">
-    <span>口径来源 docs/evaluation-metrics.md · docs/eval-512k-1m.md</span>
-    <span>分数为 LogKV 单方法实测，baseline 待补</span>
+    <span>CPT 长度 256K · B′ 350–358 · 六组等字节消融</span>
+    <span>口径以 docs/evaluation-metrics.md 为准</span>
   </div>
 </header>
 
-<h2><span class="num">1</span>正文要放的三张表</h2>
+<div class="note key">
+  <p class="hd">这套表头为什么不需要辩护</p>
+  <p><a href="https://arxiv.org/html/2404.06654v3">RULER 原论文</a>把 13 个任务分成四类：<strong>Retrieval</strong>（S/MK/MV/MQ-NIAH）、<strong>Multi-hop Tracing</strong>（VT）、<strong>Aggregation</strong>（CWE + FWE）、<strong>Question Answering</strong>（SQuAD + HotpotQA）。Panel A 的四个指标组逐字沿用这四类及其顺序，不是我们构造的分组，所以无需论证能力划分的完备性。唯一的偏离是 QA 只报 HotpotQA，原因见表注。</p>
+</div>
+
+<h2><span class="num">1</span>Table 1　Main Results across Context Lengths</h2>
+
+<p>上下两个 Panel 共用一个表号，所有方法为行。Panel 边界与正文的 Targeted / Downstream 分段重合。两个 Panel 不等宽不影响阅读，语义边界比视觉平衡重要。</p>
+
+<h4>Panel A — Targeted Evaluation (RULER)</h4>
+
+<div class="tbl">
+<table>
+<caption>Panel A　15 个数值列　分数为百分制</caption>
+<thead>
+<tr class="lvl1">
+  <th class="lead" rowspan="2">Method</th>
+  <th colspan="6">Retrieval · NIAH-8</th>
+  <th colspan="3">Multi-hop Tracing · VT</th>
+  <th colspan="3">Aggregation · CWE/FWE</th>
+  <th colspan="3">QA · HotpotQA</th>
+</tr>
+<tr class="lvl2">
+  <th class="n">32K</th><th class="n">64K</th><th class="n">128K</th><th class="n">256K</th><th class="n">512K</th><th class="n">1M</th>
+  <th class="n">32K</th><th class="n">256K</th><th class="n">1M</th>
+  <th class="n">32K</th><th class="n">256K</th><th class="n">1M</th>
+  <th class="n">32K</th><th class="n">256K</th><th class="n">1M</th>
+</tr>
+</thead>
+<tbody>
+<tr class="ref"><td class="lead">Full KV (dense)</td><td class="n" colspan="15"><span class="dash">参考上界；1M 若显存不足记 OOM，不记 0</span></td></tr>
+<tr><td class="lead">SWA (same bytes)</td><td class="n" colspan="15"><span class="dash">等字节下界</span></td></tr>
+<tr><td class="lead">StreamingLLM</td><td class="n" colspan="15"></td></tr>
+<tr><td class="lead">H2O</td><td class="n" colspan="15"></td></tr>
+<tr><td class="lead">SnapKV <span class="chip mid">query-agnostic</span></td><td class="n" colspan="15"></td></tr>
+<tr><td class="lead">KVzip / Compactor</td><td class="n" colspan="15"><span class="dash">同 regime 的公平对手</span></td></tr>
+<tr class="ours"><td class="lead">LogKV (ours)</td><td class="n">81.6</td><td class="n">70.1</td><td class="n">49.5</td><td class="n">26.4</td><td class="n">17.9</td><td class="n">16.1</td><td class="n">97.0</td><td class="n">87.2</td><td class="n">53.4</td><td class="n">49.8</td><td class="n">35.4</td><td class="n">23.2</td><td class="n">32.0</td><td class="n">20.0</td><td class="n">16.0</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Panel A 表注。</strong>NIAH-8 给完整六档，因为检索的转折带只在这一行可见；其余三组取三个有语义的长度：32K 为基座原生窗口、256K 为 CPT 训练长度、1M 为四倍外推。QA 仅报 HotpotQA，SQuAD 按超长档排除规则在 256K 以上不可用。<strong>512K 与 1M 使用扩展 RULER 协议</strong>（<code>extended-niah-fit-v1</code> 等，12 项而非 13 项），与 32K / 256K 不是同一套样本生成规则，正文与表注都要披露。所有 baseline 在 <strong>query-agnostic</strong> 下运行，与 LogKV 的因果流式设定一致。</p>
+
+<h4>Panel B — Downstream Evaluation &amp; Cost</h4>
+
+<div class="tbl">
+<table>
+<caption>Panel B　7 个数值列</caption>
+<thead>
+<tr class="lvl1">
+  <th class="lead" rowspan="2">Method</th>
+  <th colspan="3">LongBench v2 · Overall</th>
+  <th colspan="2">InfiniteBench · Avg</th>
+  <th colspan="2">KV @ 1M</th>
+</tr>
+<tr class="lvl2">
+  <th class="n">32K</th><th class="n">256K</th><th class="n">1M</th>
+  <th class="n">32K</th><th class="n">256K</th>
+  <th class="n">GB</th><th class="n">D/C</th>
+</tr>
+</thead>
+<tbody>
+<tr class="ref"><td class="lead">Full KV (dense)</td><td class="n" colspan="7"><span class="dash">参考上界</span></td></tr>
+<tr><td class="lead">SWA / StreamingLLM / H2O / SnapKV / KVzip</td><td class="n" colspan="7"></td></tr>
+<tr class="ours"><td class="lead">LogKV (ours)</td><td class="n">29.8</td><td class="n">31.4</td><td class="n">29.4</td><td class="n">34.6</td><td class="n">38.8</td><td class="n">—</td><td class="n">—</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Panel B 表注。</strong>两个下游指标职责不同，正文必须讲清：LongBench v2 是四选一似然，25% 地板、约 30% 天花板，可用区间仅 5pp，<strong>它的职责是不变性而非排序</strong>——压缩倍数增长而准确率不动；InfiniteBench 是生成式指标，量程 0–100，<strong>它的职责是在能排序的地方排序</strong>。InfiniteBench 只注册到 256K，恰好覆盖到训练长度为止，正文按「分布内用生成式指标衡量，超出训练长度只报 LongBench v2 并作为不变性检验」来写，不作为数据缺失处理。KV @ 1M 取 <code>cache_budget</code> 的 <code>persistent_cache_bytes</code> 与 <code>kv_byte_compression_factor</code>。</p>
+
+<h2><span class="num">2</span>Table 2　Task Breakdown at 128K</h2>
+
+<p>所有方法为行，15 个数值列。</p>
+
+<div class="tbl">
+<table>
+<caption>Table 2　固定 128K</caption>
+<thead>
+<tr class="lvl1">
+  <th class="lead" rowspan="2">Method</th>
+  <th colspan="8">RULER NIAH</th>
+  <th colspan="2">Aggregation</th>
+  <th rowspan="2" class="n">VT</th>
+  <th rowspan="2" class="n">Hotpot<br>QA</th>
+  <th rowspan="2" class="n">NIAH<br>Turns</th>
+  <th rowspan="2" class="n">LB v2<br>Overall</th>
+  <th rowspan="2" class="n">KV<br>(GB)</th>
+</tr>
+<tr class="lvl2">
+  <th class="n">S-1</th><th class="n">S-2</th><th class="n">S-3</th>
+  <th class="n">MK-1</th><th class="n">MK-2</th><th class="n">MK-3</th>
+  <th class="n">MV</th><th class="n">MQ</th>
+  <th class="n">CWE</th><th class="n">FWE</th>
+</tr>
+</thead>
+<tbody>
+<tr class="ref"><td class="lead">Full KV / baselines</td><td class="n" colspan="15"></td></tr>
+<tr class="ours">
+  <td class="lead">LogKV (ours)</td>
+  <td class="n">100.0</td><td class="n">33.0</td><td class="n">98.0</td>
+  <td class="n">43.0</td><td class="n">8.0</td><td class="n">6.0</td>
+  <td class="n">60.3</td><td class="n">47.5</td>
+  <td class="n">1.1</td><td class="n">89.7</td>
+  <td class="n">93.4</td><td class="n">20.0</td><td class="n">40.0</td><td class="n">29.4</td><td class="n">—</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Table 2 表注。</strong>128K 的依据写成一句即可：CPT 在 256K，所以 128K 是<strong>分布内</strong>长度，且是逐子任务差异仍可分辨的长度——八项 NIAH 有 4 项落在 20–80 区间，256K 只剩 1 项。CWE 与 FWE 在此拆开报告，正文说明 Panel A 的 Aggregation 均值由 FWE 主导。NIAH Turns 报四轮均值；四轮之间几乎不衰减（128K 为 41/39/41/39），衰减来自长度而非轮次，逐轮数值进附录。</p>
+
+<h2><span class="num">3</span>Table 3　Ablation Study at 128K</h2>
+
+<p>六组消融已在 <code>docs/evaluation-metrics.md</code> 定义，且是<strong>等字节</strong>设计：A1 把精确池释放的字节转给摘要层（B′ 356 → 371），A2 令 K=1 但保持 K×B′ = 8544，其余四组与 Full 的 B′ 完全相同。表注要明写这一点，否则读者会以为 A1、A2 占了便宜。</p>
+
+<div class="tbl">
+<table>
+<caption>Table 3　固定 128K，等 KV 字节</caption>
+<thead>
+<tr>
+  <th class="lead">Variant</th>
+  <th class="lead">去掉的机制</th>
+  <th class="lead">检验的主张</th>
+  <th class="n">NIAH-8</th><th class="n">Agg</th><th class="n">VT</th>
+  <th class="n">HotpotQA</th><th class="n">Turns</th><th class="n">LB v2</th><th class="n">KV (GB)</th>
+</tr>
+</thead>
+<tbody>
+<tr class="ours"><td class="cfg">Full (P3)</td><td class="wrapcell">—</td><td class="wrapcell">—</td><td class="n">49.5</td><td class="n">45.4</td><td class="n">93.4</td><td class="n">20.0</td><td class="n">40.0</td><td class="n">29.4</td><td class="n">—</td></tr>
+<tr><td class="cfg">A1 no_pool</td><td class="wrapcell">精确池（P=0，字节转给摘要层）</td><td class="wrapcell">精确局部片段</td><td class="n" colspan="7"></td></tr>
+<tr><td class="cfg">A2 single_cluster</td><td class="wrapcell">多簇语义路由（K=1）</td><td class="wrapcell">长距离语义关联</td><td class="n" colspan="7"></td></tr>
+<tr><td class="cfg">A3 fixed_pairs</td><td class="wrapcell">自适应配对合并</td><td class="wrapcell">分散统计信息</td><td class="n" colspan="7"></td></tr>
+<tr><td class="cfg">A4 fixed_top</td><td class="wrapcell">顶层配额策略</td><td class="wrapcell">分散统计信息</td><td class="n" colspan="7"></td></tr>
+<tr><td class="cfg">A5 single_stage</td><td class="wrapcell">递归分层压缩（仅第 0 层自适应）</td><td class="wrapcell">对数层级结构本身</td><td class="n" colspan="7"></td></tr>
+<tr><td class="cfg">A6 w/o CPT</td><td class="wrapcell">继续预训练（直接用 Base 权重）</td><td class="wrapcell">训练的贡献</td><td class="n" colspan="7"></td></tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Table 3 表注。</strong>中间两列让消融表<strong>直接论证</strong>而不只是罗列——每一行点名它拆掉的机制和它检验的主张，读者不必回正文找对应关系。A5 是最关键的一组：它保留精确池和首次四进二，只取消递归压缩，所以它单独衡量「对数层级」这个核心结构的价值。A1 与 A2 分别对应三个主张里的第一个和第三个。</p>
+
+<h2><span class="num">4</span>附录</h2>
+
+<ol>
+  <li>所有方法的完整六档结果（含 64K、128K、512K 与 Panel A 省略的格子）。</li>
+  <li><strong>Accuracy-vs-KV-budget 曲线</strong>（图，非表）：128K，B′ 扫 4–5 个点、跨度约 4× 到 64×，LogKV 加 2–3 个最强 baseline。</li>
+  <li>LongBench v2 全部 20 个子任务 × 长度，含 ICL（user_guide / translate / many_shot，81 题）、graph、detective、event_order。<strong>五个域的聚合要自己按题数算</strong>：<code>_longbench2_multi.yaml</code> 的组定义漏了 <code>legal_multi</code>；且 detective、event_order、graph 被拆出后，域分与官方榜单不可比。</li>
+  <li>InfiniteBench 十个子任务。</li>
+  <li>PPL 与 Books PPL，<strong>≤256K 和 512K/1M 分两段画</strong>：后者用的是至少 1 048 576 tokens 的另一组文档，8K 截断点从 7.69 掉到 3.01 是换语料不是改善。</li>
+  <li>BABILong。</li>
+  <li>Common sense 与其他通用能力评测。</li>
+  <li>效率：KV 压缩率、峰值显存、Prefill 与 Decode 吞吐，均需同条件 Full KV 对照。</li>
+  <li>机制分析与超长上下文协议披露。</li>
+</ol>
+
+<h2><span class="num">5</span>落表前要先定的三件事</h2>
 
 <div class="cards">
   <div class="card">
-    <p class="what">表 1（主表）　方法 × 六档长度 × 四个能力维度</p>
-    <p class="why"><b>长度为行、维度为列。</b>这样六档全部放得下，而维度保持四个。排序只读 64–256K 三行；512K、1M 两行是可行性与存活性证据。</p>
+    <p class="what">1　Dense 在 32K 的 CWE —— 决定 Aggregation 怎么报</p>
+    <p class="why">LogKV 的 CWE 六档是 11.3 / 4.2 / 1.1 / 1.5 / 0 / 0。<b>判据：</b>若 dense 在 32K 的 CWE 也 ≈10% 或更低，说明该任务对此模型本身无信号，主表报 RULER 标准均值并在正文注明由 FWE 主导；若 dense 明显更高（&gt;30%），那个落差就是真实压缩代价。<b>一个 dense 作业即可定案。</b></p>
   </div>
   <div class="card">
-    <p class="what">表 2（详表）　128K 的 21 个子任务，按四个板块分组</p>
-    <p class="why"><b>固定在 128K。</b>这是子任务落在可分辨中段最多的长度，也是唯一仍用原版 RULER 协议的长档。</p>
+    <p class="what">2　VT 的全中率 —— 决定能不能说「追踪存活」</p>
+    <p class="why">VT 是单链四跳、五个变量分别出现 2/2/2/2/1 次、按变量名召回比例计分，所以<b>部分给分</b>。1M 的 53.4% 可能是「平均找回 2.7 个名字」而非成功追踪。按 README 里 Multivalue「全中题数」的同一套做法统计 5/4/3/2/1 的分布。<b>可证伪的预测：</b>若机制是 <code>novelty_tok</code> 抓住出现两次的那批，则只出现一次的变量应最常被漏，1M 全中率会远低于 53.4%。</p>
   </div>
   <div class="card">
-    <p class="what">表 3（消融）　128K，精简任务集</p>
-    <p class="why"><b>不用 32K。</b>32K 的八项捞针有六项已经饱和，消融只能单向下降，看不出改进。</p>
+    <p class="what">3　LongBench v2 逐题配对 —— 先定判据再跑</p>
+    <p class="why">128K 与 1M 都是 148 题正确，净变化为零。但<b>独立假设下的期望翻转数是 2 × 503 × 0.294 × 0.706 ≈ 209 题</b>。实测远低于它（如 60 题）→ 两档答对的是同一批题，稳定性为真；实测接近 209 → LB2 撑不起稳定性主张，只报聚合分、放弃配对图。另需先报「实际输入超过 256K」的子集有多少题：若约 50 题，se ≈ ±6.5pp，只能定性。</p>
   </div>
 </div>
-
-<h2><span class="num">2</span>表 1：主表</h2>
-
-<p>四个维度沿用原来的能力划分，但其中两个换了数据源。压缩倍数写进长度那一列的括号里，不单独占列——没有它，这张表读起来是「三列平的、一列变差的」；有了它，同一张表是「压缩从 8× 到 128×，只有 Retrieval 付了代价」。</p>
-
-<div class="tbl">
-<table>
-<caption>表 1 行结构（示例填的是 LogKV 自己的分数，百分制）</caption>
-<thead>
-<tr>
-  <th>长度（压缩倍数）</th>
-  <th class="n">Retrieval</th>
-  <th class="n">Aggregation</th>
-  <th class="n">Reasoning</th>
-  <th class="n">Understanding</th>
-  <th class="n">LongBench v2</th>
-</tr>
-</thead>
-<tbody>
-<tr><td>32K<span class="dash"> · 训练长度</span></td><td class="n">81.6</td><td class="n">88.3</td><td class="n">32.0</td><td class="n">26.0</td><td class="n">29.8</td></tr>
-<tr><td>64K</td><td class="n">70.1</td><td class="n">80.3</td><td class="n">24.0</td><td class="n">28.4</td><td class="n">30.8</td></tr>
-<tr><td>128K</td><td class="n">49.5</td><td class="n">89.7</td><td class="n">20.0</td><td class="n">27.9</td><td class="n">29.4</td></tr>
-<tr><td>256K</td><td class="n">26.4</td><td class="n">69.3</td><td class="n">20.0</td><td class="n">26.7</td><td class="n">31.4</td></tr>
-<tr><td>512K</td><td class="n">17.9</td><td class="n">47.0</td><td class="n">16.0</td><td class="n dash">—</td><td class="n">29.4</td></tr>
-<tr><td>1M</td><td class="n">16.1</td><td class="n">46.3</td><td class="n">16.0</td><td class="n dash">—</td><td class="n">29.4</td></tr>
-</tbody>
-</table>
-</div>
-
-<p>实际排版时按长度分块，块内并列各个方法，方法之间仍然相邻。表变高不变宽；双栏论文里高可以接受，宽不行。</p>
-
-<h3>每个维度的确切指标</h3>
-
-<div class="tbl">
-<table>
-<caption>表 1 的维度口径</caption>
-<thead>
-<tr><th>维度</th><th>取什么</th><th class="n">题数</th><th>指标类型</th><th>分辨率</th></tr>
-</thead>
-<tbody>
-<tr>
-  <td><strong>Retrieval</strong></td>
-  <td class="task">RULER 8 项 NIAH 均值<br><span class="dash">single 1–3 / multikey 1–3 / multivalue / multiquery</span></td>
-  <td class="n">800</td><td>生成式子串匹配</td>
-  <td><span class="chip ok">强</span></td>
-</tr>
-<tr>
-  <td><strong>Aggregation</strong></td>
-  <td class="task">RULER FWE<br><span class="dash">CWE 降为脚注</span></td>
-  <td class="n">100</td><td>部分给分</td>
-  <td><span class="chip ok">强</span></td>
-</tr>
-<tr>
-  <td><strong>Reasoning</strong></td>
-  <td class="task">RULER HotpotQA<br><span class="dash">不与 LongBench v2 合成</span></td>
-  <td class="n">100</td><td>生成式子串匹配</td>
-  <td><span class="chip mid">弱 ±4pp</span></td>
-</tr>
-<tr>
-  <td><strong>Understanding</strong></td>
-  <td class="task">InfiniteBench 7 项生成式均值<br><span class="dash">排除 passkey / number_string / kv_retrieval</span></td>
-  <td class="n">~700</td><td>F1 / ROUGE / EM</td>
-  <td><span class="chip ok">强</span></td>
-</tr>
-<tr>
-  <td>LongBench v2</td>
-  <td class="task">全 503 题，按题数加权总分</td>
-  <td class="n">503</td><td>四选一似然</td>
-  <td><span class="chip mid">仅作不变性对照</span></td>
-</tr>
-<tr class="sum">
-  <td>压缩倍数</td><td class="task">cache_budget 的 kv_byte_compression_factor（D/C）</td>
-  <td class="n dash">—</td><td>字节比</td><td><span class="chip ok">写进表头</span></td>
-</tr>
-</tbody>
-</table>
-</div>
-
-<p>Understanding 在 512K、1M 留空并加脚注：InfiniteBench 只注册到 256K。不要用 LongBench v2 去补那两格，一列里混两种指标会让整列失效。</p>
-
-<h2><span class="num">3</span>表 2：128K 子任务详表</h2>
-
-<p>详表的任务是展示每个板块由哪些子任务撑着，所以只展开主表已有的四个维度，不引入新维度。ICL 与 LongBench v2 的五个域没有对应的主表维度，放附录。</p>
-
-<div class="tbl">
-<table>
-<caption>表 2 行结构　128K，百分制</caption>
-<thead>
-<tr><th>子任务</th><th class="n">题数</th><th class="n">LogKV</th></tr>
-</thead>
-<tbody>
-<tr class="group"><td colspan="3">Retrieval　RULER</td></tr>
-<tr><td class="task">niah_single_1</td><td class="n">100</td><td class="n">100.0</td></tr>
-<tr><td class="task">niah_single_2</td><td class="n">100</td><td class="n">33.0</td></tr>
-<tr><td class="task">niah_single_3</td><td class="n">100</td><td class="n">98.0</td></tr>
-<tr><td class="task">niah_multikey_1</td><td class="n">100</td><td class="n">43.0</td></tr>
-<tr><td class="task">niah_multikey_2</td><td class="n">100</td><td class="n">8.0</td></tr>
-<tr><td class="task">niah_multikey_3</td><td class="n">100</td><td class="n">6.0</td></tr>
-<tr><td class="task">niah_multivalue</td><td class="n">100</td><td class="n">60.3</td></tr>
-<tr><td class="task">niah_multiquery</td><td class="n">100</td><td class="n">47.5</td></tr>
-<tr class="sum"><td>板块均值</td><td class="n">800</td><td class="n">49.5</td></tr>
-
-<tr class="group"><td colspan="3">Aggregation　RULER</td></tr>
-<tr><td class="task">ruler_fwe</td><td class="n">100</td><td class="n">89.7</td></tr>
-<tr><td class="task">ruler_cwe <span class="chip no">全程触底</span></td><td class="n">100</td><td class="n">1.1</td></tr>
-
-<tr class="group"><td colspan="3">Reasoning　RULER + LongBench v2</td></tr>
-<tr><td class="task">ruler_qa_hotpot</td><td class="n">100</td><td class="n">20.0</td></tr>
-<tr><td class="task">longbench2_graph</td><td class="n">15</td><td class="n">13.3</td></tr>
-<tr><td class="task">longbench2_detective</td><td class="n">22</td><td class="n">9.1</td></tr>
-<tr><td class="task">longbench2_event_order</td><td class="n">20</td><td class="n">35.0</td></tr>
-
-<tr class="group"><td colspan="3">Understanding　InfiniteBench</td></tr>
-<tr><td class="task">math_find</td><td class="n">~100</td><td class="n">61.0</td></tr>
-<tr><td class="task">longbook_choice_eng</td><td class="n">~100</td><td class="n">56.0</td></tr>
-<tr><td class="task">longbook_qa_chn</td><td class="n">~100</td><td class="n">27.6</td></tr>
-<tr><td class="task">code_debug</td><td class="n">~100</td><td class="n">25.0</td></tr>
-<tr><td class="task">longbook_sum_eng</td><td class="n">~100</td><td class="n">15.0</td></tr>
-<tr><td class="task">longbook_qa_eng</td><td class="n">~100</td><td class="n">8.4</td></tr>
-<tr><td class="task">longdialogue_qa_eng</td><td class="n">~100</td><td class="n">2.0</td></tr>
-<tr class="sum"><td>板块均值</td><td class="n">~700</td><td class="n">27.9</td></tr>
-</tbody>
-</table>
-</div>
-
-<p>Reasoning 的 graph / detective / event_order 三行只在详表出现、标注题数，不进主表的合成分。原因见第 5 节。</p>
-
-<h2><span class="num">4</span>表 3：消融</h2>
-
-<p>固定 128K，跑精简任务集：<strong>8 项 NIAH + FWE + VT + HotpotQA + niah_turns</strong>。跳过 InfiniteBench、LongBench v2、两类 PPL 和 BABILong。这样单次成本和 32K 全套相当，但保住了有区分度的信号。</p>
-
-<div class="tbl">
-<table>
-<caption>128K 消融在仓库里已有的区分度（README，F / P3 / D11）</caption>
-<thead>
-<tr><th>策略</th><th class="n">AVG_RULER</th><th class="n">Multivalue</th></tr>
-</thead>
-<tbody>
-<tr><td>F</td><td class="n">43.67</td><td class="n">36.00</td></tr>
-<tr><td>P3</td><td class="n">47.74</td><td class="n">60.25</td></tr>
-<tr><td>D11</td><td class="n">46.93</td><td class="n">56.75</td></tr>
-</tbody>
-</table>
-</div>
-
-<p>Multivalue 拉开 24pp，AVG_RULER 拉开 4pp。128K 可以做消融这件事，已经被这批数据证明过了。</p>
-
-<h2><span class="num">5</span>每个取舍的依据</h2>
-
-<h3>为什么 Understanding 从 LongBench v2 换成 InfiniteBench</h3>
-
-<p>理由是指标类型，不是题数。LongBench v2 是四选一似然，地板 25%、实测天花板约 30%，可用区间只有 <strong>5pp</strong>。在 p≈0.30 时各规模的标准误是：</p>
-
-<div class="tbl">
-<table>
-<caption>四选一准确率的标准误　se = √(p(1−p)/n)，p≈0.30</caption>
-<thead><tr><th>子集</th><th class="n">n</th><th class="n">se</th><th>对 5pp 区间</th></tr></thead>
-<tbody>
-<tr><td>LongBench v2 总分</td><td class="n">503</td><td class="n">±2.0pp</td><td><span class="chip ok">够用</span></td></tr>
-<tr><td>Long-Context Understanding</td><td class="n">365</td><td class="n">±2.4pp</td><td><span class="chip mid">勉强</span></td></tr>
-<tr><td>Single-Doc QA</td><td class="n">133</td><td class="n">±4.0pp</td><td><span class="chip no">不够</span></td></tr>
-<tr><td>Multi-Doc QA</td><td class="n">125</td><td class="n">±4.1pp</td><td><span class="chip no">不够</span></td></tr>
-<tr><td>In-Context Learning</td><td class="n">81</td><td class="n">±5.1pp</td><td><span class="chip no">没有</span></td></tr>
-<tr><td>Reasoning 的 LB2 一半</td><td class="n">57</td><td class="n">±6.1pp</td><td><span class="chip no">没有</span></td></tr>
-<tr><td>Code Repo QA</td><td class="n">50</td><td class="n">±6.5pp</td><td><span class="chip no">没有</span></td></tr>
-<tr><td>History QA</td><td class="n">39</td><td class="n">±7.3pp</td><td><span class="chip no">没有</span></td></tr>
-<tr><td>Table QA</td><td class="n">18</td><td class="n">±10.8pp</td><td><span class="chip no">没有</span></td></tr>
-<tr><td>Graph Reasoning</td><td class="n">15</td><td class="n">±11.8pp</td><td><span class="chip no">没有</span></td></tr>
-</tbody>
-</table>
-</div>
-
-<p>也就是说 LongBench v2 在这个模型规模上只支持<strong>一个数</strong>：503 题的总分。拆成任何更细的维度，噪声都超过信号本身的量级。InfiniteBench 是 F1 / ROUGE / exact match，量程 0 到 100，同样一百来道题就能分开方法。</p>
-
-<h3>为什么 Reasoning 不做 0.5 / 0.5 跨 benchmark 合成</h3>
-
-<p>原方案是 <code>0.5×HotpotQA + 0.5×(15G+22D+20E)/57</code>。用实测分数算出来：</p>
-
-<div class="tbl">
-<table>
-<caption>Reasoning 合成分及其两半（百分制）</caption>
-<thead><tr><th></th><th class="n">32K</th><th class="n">64K</th><th class="n">128K</th><th class="n">256K</th><th class="n">512K</th><th class="n">1M</th></tr></thead>
-<tbody>
-<tr><td>合成分</td><td class="n">30.0</td><td class="n">23.4</td><td class="n">19.7</td><td class="n">24.0</td><td class="n">21.2</td><td class="n">24.7</td></tr>
-<tr><td>HotpotQA</td><td class="n">32.0</td><td class="n">24.0</td><td class="n">20.0</td><td class="n">20.0</td><td class="n">16.0</td><td class="n">16.0</td></tr>
-<tr><td>G/D/E 合成</td><td class="n">28.1</td><td class="n">22.8</td><td class="n">19.3</td><td class="n">28.1</td><td class="n">26.3</td><td class="n">33.3</td></tr>
-<tr><td>G/D/E 命中数（共 57）</td><td class="n">16</td><td class="n">13</td><td class="n">11</td><td class="n">16</td><td class="n">15</td><td class="n">19</td></tr>
-</tbody>
-</table>
-</div>
-
-<p><strong>G/D/E 那一半从 128K 的 19.3 一路涨到 1M 的 33.3。</strong>压缩倍数翻了 8 倍、推理分数反而涨 14 个点，这个方向没法向审稿人解释。它把 HotpotQA 那条干净的单调线拖成了 V 形。按题数加权（100:57）也救不回来，256K 仍然往上跳。</p>
-
-<h3>为什么详表固定在 128K</h3>
-
-<p>详表需要子任务落在能看出差别的中段。统计八项 NIAH 落在 20–80 区间的项数：</p>
-
-<div class="tbl">
-<table>
-<caption>八项 NIAH 中落在 20–80 的项数</caption>
-<thead><tr><th></th><th class="n">32K</th><th class="n">64K</th><th class="n">128K</th><th class="n">256K</th><th class="n">512K</th><th class="n">1M</th></tr></thead>
-<tbody>
-<tr><td>项数</td><td class="n">2/8</td><td class="n">2/8</td><td class="n">4/8</td><td class="n">1/8</td><td class="n">0/8</td><td class="n">0/8</td></tr>
-</tbody>
-</table>
-</div>
-
-<p>512K 的八项是 <code>100 / 5 / 16 / 7 / 2 / 1 / 7.25 / 4.75</code>，七项挤在 1% 到 16% 之间；128K 是 <code>100 / 33 / 98 / 43 / 8 / 6 / 60.25 / 47.5</code>，五项在 33–60 的中段。另外两个硬阻塞：512K 没有 Understanding 的数据源（InfiniteBench 只到 256K），而且 512K / 1M 用的是 <code>extended-*-v1</code> 协议、12 项不是 13 项——<code>docs/eval-512k-1m.md</code> 自己写着「此协议必须在论文中披露，不能称为原版 128K RULER 协议」。128K 则仍是原版协议，可以跨论文比较。</p>
-
-<h3>为什么消融用 128K 而不是 32K</h3>
-
-<p>32K 的八项 NIAH 是 <code>100 / 100 / 100 / 97 / 44 / 33 / 86.75 / 92</code>，<strong>六项已经饱和</strong>。在饱和点上做消融只能测出「去掉某个模块会不会把简单情况也搞崩」，测不出它在方法真正起作用的区间里值多少分，而且任何改进都看不见。128K 的 AVG_NIAH 49.5、multikey_1 43、multiquery 47.5、multivalue 60.3 全在中段，上下都有空间。</p>
-
-<h3>为什么 ICL 下沉到附录</h3>
-
-<p>81 道题六档的命中数是 <code>22 / 20 / 22 / 21 / 15 / 21</code>，围着随机线游走（translate 是 6/6/6/6/4/8，many_shot 是 4/4/4/5/2/5）。RULER 和 InfiniteBench 都没有 ICL 任务可以替代。想要这个维度得新增一个示例数更多的 many-shot 任务，属于新实验。</p>
-
-<h3>为什么保留 LongBench v2 一列</h3>
-
-<p>它排不了序，但能排除「全面崩溃」这个解释。六档总分是 29.8 / 30.8 / 29.4 / 31.4 / 29.4 / 29.4，<strong>纹丝不动</strong>；同期 Retrieval 从 81.6 掉到 16.1，预算一直约 358。这组对照说明退化是特异性的——精确定位丢了，分布式理解还在，正好对应摘要层与精确池的分工。n=503 时 30% 对随机 25% 是 2.6σ，聚合分确实显著高于瞎猜。</p>
-
-<h2><span class="num">6</span>附录放什么</h2>
-
-<ul>
-  <li>六档 × 四维的全量表，以及同一批数据的<strong>曲线图</strong>——Retrieval 俯冲、Aggregation 高位缓降、Understanding 与 LongBench v2 两条平线。曲线能容忍饱和段和地板段，表格不能；512K / 1M 正是让曲线拉开分叉的那两个点。</li>
-  <li>RULER <code>ruler_vt</code> 六档 97 / 97 / 93.4 / 87.2 / 77.2 / 53.4，以及 <code>niah_turns</code> 94.5 / 77.3 / 40 / 12 / 5.5 / 5。</li>
-  <li>LongBench v2 的 20 个子任务与五个域。<strong>注意五个域与官方榜单不可比</strong>：detective 和 event_order 从官方 Single-Doc QA 里拿走了，graph 从 Structured 里拿走了，表注必须写明。另外 <code>_longbench2_multi.yaml</code> 的组定义漏了 <code>legal_multi</code>，域行要自己按题数聚合，别从那个组读。</li>
-  <li>BABILong、两类 PPL。</li>
-</ul>
 
 <div class="note">
-  <p class="hd">附录里一个会出错的地方</p>
-  <p><code>docs/eval-512k-1m.md:141</code> 写明 512K / 1M 的 books PPL 选的是「至少 1048576 tokens 的同一组文档」，而「旧的 ≤256K 曲线继续使用原来的 256K 文档集合」。<strong>两组书不一样。</strong>这解释了 8K 截断点从 7.69（128K 档）突然掉到 3.01（512K 档）——是换了语料，不是压缩变好。这两段不能画在同一条曲线上。</p>
+  <p class="hd">1M 检索必须拆开讲</p>
+  <p>1M 的 NIAH-8 均值 16.1 里，<code>niah_single_1</code> 一项（六档全是 100.0）就贡献 12.5 分，其余七项在 0–8%。倾向于这不是 bug——single_1 的草堆是重复填充文本、针是唯一新颖内容，而精确池正是按 <code>novelty_tok</code> 打分，属机制一致的正面结果。但<strong>必须单独说明</strong>，混在均值里报会先被怀疑评分有问题。</p>
 </div>
-
-<h2><span class="num">7</span>定稿前要确认的三件事</h2>
-
-<div class="cards">
-  <div class="card">
-    <p class="what">1　<code>longbench2_fin_multi</code> 六档命中数 1 / 2 / 0 / 1 / 1 / 1（共 15 题）</p>
-    <p class="why">32K 就只有 6.7%，四选一随机是 25%。说明它测的不是压缩，是 prompt 格式或截断的问题。详表不收它，附录里要么脚注、要么先查一次原始输出。</p>
-  </div>
-  <div class="card">
-    <p class="what">2　<code>niah_single_1</code> 六档全是 100.0，包括 1M</p>
-    <p class="why">倾向于<b>不是 bug</b>：single_1 的草堆是重复填充文本，针是唯一的新颖内容，而精确池用的正是 <code>novelty_tok</code> 打分。这是机制一致的正面结果，值得在正文明说。但 1M 那档 Retrieval 的 16.1 分里有 <b>12.5 分来自这一项</b>，其余七项在 0–8%，必须拆开讲，不能混在均值里。</p>
-  </div>
-  <div class="card">
-    <p class="what">3　FWE 从 64K 的 80.3 涨到 128K 的 89.7</p>
-    <p class="why">约 2.5σ，大概率是真的、不是噪声，所以需要一个解释。猜测是 FWE 的答案词频与分层或 flush 边界有交互。审稿人一定会问「为什么上下文变长、聚合反而变好」。查 128K 那次的命中分布即可，不用新跑实验。</p>
-  </div>
-</div>
-
-<h2><span class="num">8</span>现在的瓶颈</h2>
-
-<p>主表从 12 格扩到 30 格，但这 30 格里<strong>只有一列是 LogKV 自己的数据</strong>。定稿前唯一要紧的事，是把至少一个 baseline 按同格式跑出六档。</p>
-
-<p>Baseline 的最小任务清单：<strong>8 项 NIAH + FWE + HotpotQA + InfiniteBench 7 项</strong>，六档（InfiniteBench 至 256K）。如果 baseline 的 Retrieval 在 64K 就已经低于 LogKV 的 256K，主表三个中段档甚至可以压成两档；如果差距要到 256K 才张开，64K 那一档就是陪衬。这一步没有替代品。</p>
 
 <footer class="page">
-  <p>分数取自现有六档评测汇总，口径以 <code>docs/evaluation-metrics.md</code> 为准。本页是待讨论的方案，不是已定稿的口径。</p>
+  <p>分数为 LogKV 单方法实测，baseline 列待补。本页是待实施的表格规格；字段定义以 <code>docs/evaluation-metrics.md</code> 为准。</p>
 </footer>
 
 </div>
