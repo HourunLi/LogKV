@@ -1,0 +1,59 @@
+\paragraph{Private cache levels.}
+Each cluster has $L$ private levels of $B\geq 2$ slots. At each flush, we append incoming KV pairs to level~$0$ in position order. Tokens displaced from the exact pool can thus enter after more recent tokens. When level $\ell<L-1$ overflows, we compact the shortest even-length prefix that leaves at most $B$ entries. Each block of four yields two summaries for level $\ell+1$, and any trailing pair yields one. Level $L-1$ forwards overflow unchanged to the shared level.
+
+Each entry $i$ has a mass $w_i$ equal to the number of tokens it represents.
+If $w$ tokens share the same rotated key, every query attending to them assigns them the same logit $z$, and their combined unnormalized weight is $w\exp(z)=\exp(z+\log w)$.
+This motivates adding a bias of $\log w_i$ to the attention logit of each entry $i$.
+
+\paragraph{Adaptive merging.}
+Rather than always splitting a block at its midpoint, we choose the boundary that minimizes reconstruction error. We use blocks of four entries, the smallest size admitting multiple contiguous splits at $2{:}1$ compression.
+Splitting after entry $t$ gives the partition $\mathcal{P}_t$. For each part $S\in\mathcal{P}_t$, we compute its mass and weighted means
+\begin{equation}
+ w_S=\sum_{i\in S}w_i,\qquad
+ \bar{\mathbf{x}}_S=\frac{1}{w_S}\sum_{i\in S}w_i\mathbf{x}_i,
+\end{equation}
+where $\mathbf{x}_i$ denotes the post-RoPE key $\mathbf{k}_i$ or the value $\mathbf{v}_i$.
+
+We normalize the reconstruction error for keys and values separately to account for their different scales, giving
+\begin{equation}
+ \mathcal{D}(t)=
+ \sum_{x\in\{k,v\}}\frac{1}{E_x}
+ \sum_{S\in\mathcal{P}_t}\sum_{i\in S}
+ w_i\|\mathbf{x}_i-\bar{\mathbf{x}}_S\|_2^2.
+\end{equation}
+Here $E_x$ is the mass-weighted mean squared norm of the four inputs of type $x$, floored at $\varepsilon>0$.
+
+To limit the number of tokens per summary, we enforce $w_i\leq 2^{\ell+1}$ at private level $\ell$. Level~$0$ entries have unit mass, and any pair at level $\ell$ satisfies the next level's limit of $2^{\ell+2}$. We choose
+\begin{equation}
+ t^\star=\arg\min_{\substack{t\in\{1,2,3\}\\
+ \max_{S\in\mathcal{P}_t}w_S\leq 2^{\ell+2}}}
+ \mathcal{D}(t).
+\end{equation}
+By induction, each entry at level $L-1$ represents at most $2^L$ tokens. Fixed pairwise merging ($2{\mid}2$) is always feasible, so $\mathcal{D}(t^\star)\leq\mathcal{D}(2)$ for each block before quantization. This guarantee is local: it bounds reconstruction error within each block of four but implies neither a globally optimal partition over all entries nor lower attention error for every query.
+
+\paragraph{Shared top level.}
+Sharing $KB$ slots per KV group lets growing clusters use otherwise idle space. Let $w_{c,j}$ denote the mass at rank $j$ among cluster $c$'s $n_c$ entries ordered by earliest token position. To insert into a full level, we select the lightest adjacent same-cluster pair across the group,
+\begin{equation}
+ (c^\star,j^\star)=
+ \arg\min_{\substack{1\leq c\leq K\\1\leq j<n_c}}
+ \bigl(w_{c,j}+w_{c,j+1}\bigr).
+\end{equation}
+Since $KB>K$, such a pair always exists. We replace it with its mass-weighted summary and reuse the freed slot even when the incoming entry belongs to another cluster. Shared merges preserve total mass without capping individual summaries.
+
+\paragraph{Storage bound.}
+We set the depth $L$ before inference for a context limit $N$. After a flush, the logical capacity per layer and KV group is
+\begin{equation}
+ M(N)=W+P+KB(L+1).
+ \label{eq:slots}
+\end{equation}
+Private compaction halves the entry count per level, so we estimate $2^\ell$ tokens per slot at level $\ell$ and $2^{L-1}$ per shared slot. This gives nominal coverage
+\begin{equation}
+\begin{aligned}
+ C(L) &= KB\sum_{\ell=0}^{L-1}2^\ell + KB\,2^{L-1}\\
+      &= KB\bigl(3\cdot 2^{L-1}-1\bigr).
+\end{aligned}
+\end{equation}
+One more private level costs $KB$ slots and more than doubles nominal coverage, since $C(L+1)=2C(L)+KB$.
+Choosing the smallest integer $L\geq1$ satisfying $C(L)\geq N-W-P$ therefore gives $L=O(\log N)$ and $M(N)=O(\log N)$ for bounded $K,B,W,P$.
+
+In our experiments we cap $L$ at six. Shared-level merges absorb any further overflow (Appendix~\ref{app:budget}).

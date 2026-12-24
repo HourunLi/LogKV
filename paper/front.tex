@@ -1,0 +1,37 @@
+\begin{abstract}
+Long-context language models must combine evidence scattered across tens or hundreds of thousands of tokens, yet storing a separate key-value (KV) pair for every token makes cache memory grow linearly with context length.
+Fixed-ratio compression still requires linear space, and a fixed cache budget forces new passages to compete with earlier ones for slots.
+We introduce \method{}, which gives each persistent semantic cluster its own compression hierarchy.
+Tokens with similar keys can share summaries across distant passages. As clusters fill at different rates, equally old tokens can retain different levels of detail.
+Each additional level more than doubles nominal coverage at a fixed cost in slots, yielding an $O(\log N)$ slot budget per layer and KV group for a target context length~$N$.
+At inference, a dynamic exact pool preserves individual KV pairs for spans poorly represented by their cluster centroids.
+We adapt Qwen3-8B-Base through continued pretraining on 256K-token sequences. With at most six private levels, the logical budget per layer and KV group grows from 29{,}296 slots at 32K to 64{,}240 at 1M---a 2.19$\times$ increase for a 32$\times$ increase in target length.
+% FILL: add the matched quality and resident-memory comparison.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+As context windows of large language models extend to hundreds of thousands of tokens, tasks such as long-document question answering, summarization, and multi-turn dialogue require retrieving and integrating information across long distances \citep{longbenchv2,ruler,babilong}.
+Na\"ive autoregressive decoding caches the key and value of every preceding token, so KV cache size grows linearly with context length.
+For Qwen3-8B-Base \citep{qwen3}, at BF16 precision a single 128K-token sequence already requires 18\,GiB of cache alone, making the KV cache the dominant memory bottleneck during inference.
+
+Prior work has explored several strategies to reduce cache memory. 
+Merging tokens at a fixed compression ratio \citep{kvmerger,dmc} and architectural redesigns such as DeepSeek-V4 \citep{deepseekv4} reduce per-token cost by a constant factor, leaving cache growth still linear.
+StreamingLLM \citep{streamingllm}, attention-guided selection \citep{h2o,snapkv,pyramidkv,chunkkv}, and recurrent states \citep{infiniattention,gu2023mamba} can keep inference memory for past tokens within a fixed budget.
+However, as the input grows, each new passage must compete for space with the entire history, which can compromise retrieval of earlier content.
+A more desirable cache would grow more slowly than linearly while still
+expanding with the context to preserve information, suggesting
+sub-linear growth as a promising direction even for unbounded context.
+
+Towards this end, we propose \method{}, a KV cache whose size grows logarithmically with the target context length~$N$.
+As shown in Figure~\ref{fig:teaser}, \method{} keeps recent tokens exact in a sliding window and routes older tokens to dynamic semantic clusters by pre-RoPE key similarity.
+Each cluster maintains its own multi-level compression hierarchy, and a shared top level redistributes capacity across clusters, yielding an $O(\log N)$ space bound.
+To preserve critical yet incompressible information, a dynamic exact pool retains selected contiguous spans of KV pairs in their original form.
+Finally, we use continued pretraining so that the model learns to attend over mixed compressed and unmerged representations during inference.
+In summary, we make the following contributions:
+\begin{itemize}[nosep,leftmargin=*]
+\item \textbf{New Perspective:} We propose \method{} to bridge the gap between linearly growing KV caches and fixed-size recurrent states. To our knowledge, it is the first KV cache to maintain a separate compression hierarchy for each persistent semantic cluster under an $O(\log N)$ total storage bound.
+\item \textbf{Novel Methodology:} We design a heterogeneous memory that combines multi-level compression within semantic clusters, a sliding window, and a dynamic exact pool. Continued pretraining further adapts \method{} to read both compressed and unmerged representations.
+\item \textbf{Empirical Validation:} We evaluate \method{} against six cache policies on the four official RULER categories and LongBench~v2 across context lengths from 32K to 1M, with ablations isolating each component under a matched byte budget.
+\end{itemize}

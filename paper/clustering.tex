@@ -1,0 +1,28 @@
+\subsubsection{Logarithmic-Space Semantic Cluster.}
+\label{sec:hierarchy}
+
+Consecutive merging groups tokens by position, making it difficult to merge distant mentions of the same entity without also including the intervening tokens.
+To let such tokens share summaries, each KV group maintains up to $K$ clusters that persist across flushes.
+We measure key similarity before RoPE because its position-dependent rotations can separate otherwise identical keys.
+
+\paragraph{Matching existing clusters.}
+To favor recently active clusters at comparable key distances, we add a bounded position penalty. We freeze each active cluster's centroid $\boldsymbol{\mu}_c$ and latest member position $p_c^{\max}$ during a flush. For token $i$ with pre-RoPE key $\mathbf{u}_i$ at position $p_i$, let $d_{ic}=\|\mathbf{u}_i-\boldsymbol{\mu}_c\|_2^2$ and $\delta_{ic}=\max(p_i-p_c^{\max},0)$. With $a>0$ active clusters, we select
+\begin{equation}
+ c_i^\star=\arg\min_{1\leq c\leq a}
+ \left(d_{ic}+\eta\frac{\delta_{ic}}{\delta_{ic}+\tau}\right).
+\end{equation}
+Here $\eta$ bounds the position penalty and $\tau$ sets the gap scale (Appendix~\ref{app:implementation}). We assign $i$ directly to $c_i^\star$ if $d_{i c_i^\star}\leq R^2$, where $R$ is the acceptance radius.
+
+\paragraph{Opening new clusters.}
+We initialize new clusters via farthest-point sampling~\citep{gonzalez1985}, which spreads seeds across the key space.
+Let $\mathcal{U}$ denote the unassigned tokens (all tokens sent for compression if $a=0$).
+We open $m=\min(K-a,|\mathcal{U}|)$ clusters, one per seed.
+If $m>0$, the first seed maximizes $\|\mathbf{u}_i\|_2^2$ when $a=0$ and $d_{i c_i^\star}$ otherwise.
+Given a seed set $\mathcal{S}$ with $1\leq|\mathcal{S}|<m$, we select
+\begin{equation}
+ i^\star=\arg\max_{i\in\mathcal{U}\setminus\mathcal{S}}
+ \min_{j\in\mathcal{S}}\|\mathbf{u}_i-\mathbf{u}_j\|_2^2.
+\end{equation}
+Once all $K$ clusters are active, any remaining token joins the nearest centroid or new seed without a position penalty or radius test.
+
+After each flush, we update $p_c^{\max}$ and the running mean $\boldsymbol{\mu}_c$. Once all clusters are initialized, later flushes test direct assignment before the fallback (Appendix~\ref{app:implementation}).

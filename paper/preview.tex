@@ -1,0 +1,39 @@
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,booktabs,graphicx}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+\definecolor{ink}{HTML}{182D42}
+\definecolor{slate}{HTML}{4C6677}
+\definecolor{archive}{HTML}{285FA1}
+\definecolor{pool}{HTML}{007568}
+\definecolor{amber}{HTML}{AC5D12}
+\newcommand{\method}{LogKV}
+% Empty fields identify missing measurements. Replace each with the corresponding observed value.
+\newcommand{\pending}{\textcolor{slate!35}{\rule{1.95em}{.32pt}}}
+% Table-specific pending rows are written inline; no shared macro needed.
+\title{LogKV: Logarithmic KV Cache for Long-Context Language Models}
+\author{Anonymous ACL submission}
+\begin{document}
+\maketitle
+\input{front}
+\input{related}
+\input{framework}
+\input{preliminaries}
+\input{method}
+\input{experiments}
+\input{ending}
+\label{end:body}
+\input{limitations}
+% Submit the scope of writing assistance in the Responsible NLP Checklist.
+% The anonymous review version omits acknowledgments.
+\bibliography{references}
+\clearpage
+\input{appendix}
+\end{document}

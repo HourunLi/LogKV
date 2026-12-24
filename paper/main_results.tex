@@ -1,0 +1,49 @@
+\begin{table*}[t]
+\centering
+\caption{Main results across three context lengths.
+Each RULER column follows one of the four official task categories~\citep{ruler}:
+Retrieval averages the eight single- and multi-target needle tasks (NIAH-8),
+Multi-hop Tracing reports variable tracking (VT),
+Aggregation averages common-word extraction and frequent-word extraction (CWE/FWE),
+and QA reports HotpotQA alone because SQuAD is excluded above 256K\@.
+LongBench~v2 (LB~v2) reports the overall four-choice accuracy weighted by question count.
+The three lengths are the native context window (32K), the CPT training length (256K),
+and $4\times$ extrapolation (1M).
+D/C is the dense-to-compressed byte ratio at 1M\@.
+All baselines run under a query-agnostic protocol: the cache is compressed before the question is seen.
+Inputs at 512K and 1M use extended RULER protocols (Appendix~\ref{app:evaluation}).
+Full KV records OOM at 1M when the cache exceeds device memory, not zero.}
+\label{tab:main}
+\footnotesize
+\setlength{\tabcolsep}{1.5pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}l rrr rrr rrr rrr rrr r@{}}
+\toprule
+& \multicolumn{12}{c}{RULER~\citep{ruler}} & \multicolumn{3}{c}{LB~v2~\citep{longbenchv2}} & \\
+\cmidrule(lr){2-13}\cmidrule(lr){14-16}
+& \multicolumn{3}{c}{NIAH-8$\uparrow$}
+& \multicolumn{3}{c}{VT$\uparrow$}
+& \multicolumn{3}{c}{Agg$\uparrow$}
+& \multicolumn{3}{c}{HotpotQA$\uparrow$}
+& \multicolumn{3}{c}{Overall$\uparrow$}
+& D/C$\uparrow$ \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}\cmidrule(lr){14-16}\cmidrule(l){17-17}
+Method
+& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
+& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
+& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
+& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
+& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
+& \scriptsize 1M \\
+\midrule
+Full KV        & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+Sliding window & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+StreamingLLM   & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+H$_2$O        & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+SnapKV         & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+PyramidKV      & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\midrule
+\method{} w/o CPT & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\textbf{\method{}} & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular*}
+\end{table*}

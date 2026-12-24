@@ -1,0 +1,16 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have presented \method{}, a KV cache in which each semantic cluster maintains its own compression hierarchy.
+Two tokens of the same age can retain different levels of detail: a token in a rarely revisited cluster keeps its individual entry while an equally old token in a busier cluster has undergone several rounds of merging.
+Each additional hierarchy level more than doubles nominal coverage at a fixed cost in slots, giving an $O(\log N)$ space bound in the target context length.
+With at most six private levels, our configurations cover a 32-fold range of target lengths---from 32K to 1M---with only a 2.19-fold increase in logical slots.
+
+The cluster centroids serve a dual role: they guide both hierarchical compression during cache updates and selective exact retention at inference.
+% FILL: summarize the main quality--memory result, e.g., "At 128K, \method{} achieves ... while reducing resident cache to ...".
+% FILL: highlight the most informative ablation finding.
+
+Several directions remain open.
+Our clusters are initialized in the first batches sent for compression; a topic introduced late must use existing clusters, which may limit representational fidelity for documents with shifting themes.
+The six-level cap gives the 512K and 1M configurations the same slot budget; relaxing this cap or combining the hierarchy with other sublinear-memory primitives could extend coverage further.
+Finally, the exact pool scores spans before the model knows which details a later query will request; incorporating query-dependent feedback could improve retention decisions.

@@ -1,0 +1,158 @@
+\input{main_results}
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Experimental Setup}
+\label{sec:protocol}
+
+\paragraph{Model and cache.}
+We build on Qwen3-8B-Base~\citep{qwen3}, which supports grouped-query attention with eight KV groups.
+We continue pretraining on packed 256K-token sequences from ProLong~\citep{prolong}, augmented with synthetic retrieval examples that require the model to locate facts across the full context.
+Eight sequences per step over 2,000 steps give 4.19 billion token positions.
+During training each KV group has up to 12 clusters and the exact pool is disabled ($P=0$).
+At inference we freeze the adapted weights and increase the cluster limit to $K=24$ so that finer-grained semantic groups can form.
+We allocate $P=2{,}048$ exact slots per layer for spans of up to 32 tokens, and the recent window flushes in batches of $W=2{,}048$ tokens. Both the hierarchy and the pool store INT8 keys and values (Appendix~\ref{app:setup}).
+
+\paragraph{Tasks.}
+We organize evaluation around two levels: targeted probes on controlled inputs and downstream tasks on naturalistic documents.
+
+For targeted evaluation, we use the RULER benchmark~\citep{ruler} and report its four official task categories separately:
+(1)~\emph{Retrieval} averages eight single- and multi-target needle tasks (NIAH-8), testing whether the cache preserves individual facts;
+(2)~\emph{Multi-hop Tracing} reports variable tracking (VT), which follows a chain of variable assignments across the context;
+(3)~\emph{Aggregation} averages common-word extraction and frequent-word extraction (CWE/FWE), measuring retention of distributed frequency information;
+(4)~\emph{Question Answering} reports HotpotQA, requiring multi-document reasoning. We omit SQuAD above 256K because the extended protocol does not cover it.
+At 512K and 1M, we use extended input construction protocols that adjust background length while preserving task structure (Appendix~\ref{app:evaluation}).
+
+For downstream evaluation, we use LongBench~v2~\citep{longbenchv2}, a 503-question four-choice benchmark covering document understanding, code comprehension, and multi-document reasoning over real-world inputs.
+Additional benchmarks---InfiniteBench~\citep{infinitebench} (ten-task subset, up to 256K), BABILong~\citep{babilong}, and language modeling perplexity---appear in the appendix.
+
+\paragraph{Comparisons.}
+All methods share the same Qwen3-8B-Base architecture and run under a query-agnostic protocol: the cache is compressed causally, before the question is seen.
+Full KV retains all past tokens and serves as the upper bound.
+A sliding window keeps only recent tokens within the same byte budget as \method{}, serving as the lower bound.
+StreamingLLM~\citep{streamingllm} retains initial and recent tokens.
+H$_2$O~\citep{h2o}, SnapKV~\citep{snapkv}, and PyramidKV~\citep{pyramidkv} select tokens by attention scores; the latter two are natively query-aware but run here without access to the question.
+We include \emph{\method{} w/o CPT}, which applies the full cache architecture to the original Qwen3-8B-Base weights without continued pretraining. This isolates the contribution of the compression architecture from that of adaptation, since all other baselines also use the original weights.
+% FILL: Confirm whether KVzip or another query-agnostic baseline replaces one of the above, once first-token protocol checks are done.
+
+\subsection{Main Results}
+\label{sec:main-results}
+
+Table~\ref{tab:main} reports five quality metrics across three context lengths---32K (the native window), 256K (the CPT training length), and 1M ($4\times$ extrapolation)---together with the compression factor at 1M\@.
+The RULER columns follow the benchmark's own four categories, so the grouping requires no additional justification.
+LongBench~v2 provides a downstream signal on naturalistic documents.
+% FILL: Summarize the main patterns. Strongest cache policy, the effect of CPT (LogKV vs. LogKV w/o CPT), and the Full KV upper bound.
+
+Retrieval (NIAH-8) is the most demanding category for a sublinear cache: the model must locate individual tokens embedded in long backgrounds.
+% FILL: Describe how LogKV compares with baselines on retrieval and how the gap changes with length.
+
+Multi-hop tracing (VT) and aggregation (CWE/FWE) test retention of relational and distributional information, respectively.
+% FILL: Describe patterns in VT and Agg columns.
+
+LongBench~v2 accuracy stays within a narrow band across the three lengths for all compression methods, consistent with its small usable range (the gap between its 25\% chance floor and ${\sim}30\%$ dense ceiling is about five percentage points). We analyze per-question stability in Appendix~\ref{app:lbv2-stability}.
+% FILL: Report the actual LB v2 numbers and contrast across methods.
+
+\begin{figure*}[t]
+\centering
+% \includegraphics[width=\textwidth]{figures/scaling_curves.pdf}
+\fbox{\parbox{.95\textwidth}{\centering\vspace{2.5em}\textsf{[Placeholder: four-panel line chart or single chart with four curves]}\vspace{2.5em}}}
+\caption{Task quality across six context lengths (32K to 1M) for \method{} and the strongest baselines. Each curve reports one RULER category: Retrieval (NIAH-8), Multi-hop Tracing (VT), Aggregation (CWE/FWE mean), and QA (HotpotQA). Table~\ref{tab:main} shows the values at 32K, 256K, and 1M; this figure fills in 64K, 128K, and 512K to reveal the shape of degradation. The full six-length numeric results appear in Appendix~\ref{app:full-results}.}
+\label{fig:scaling}
+\end{figure*}
+
+The degradation pattern across lengths is not uniform (Figure~\ref{fig:scaling}).
+Retrieval scores decline steeply from 32K onward, because NIAH tasks require locating exact token positions and each length doubles the haystack.
+VT degrades more slowly, consistent with the fact that variable tracing depends on a chain of assignments rather than a single token.
+% FILL: Describe the shape of each curve and the dissociation between retrieval and other categories.
+
+\subsection{Task Breakdown at 128K}
+\label{sec:breakdown}
+
+\begin{table*}[t]
+\centering
+\caption{Subtask breakdown at 128K context length. The eight NIAH columns report individual retrieval tasks. CWE and FWE are shown separately; Table~\ref{tab:main} averages them as Aggregation. Turns averages four successive queries on the same compressed cache. LB~v2 is the LongBench~v2 overall score.}
+\label{tab:detail}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}l rrrrrrrr rr rr rrr@{}}
+\toprule
+& \multicolumn{8}{c}{NIAH} & \multicolumn{2}{c}{Agg.} & & & & & \\
+\cmidrule(lr){2-9}\cmidrule(lr){10-11}
+Method & S-1 & S-2 & S-3 & MK-1 & MK-2 & MK-3 & MV & MQ
+& CWE & FWE & VT & HotQA & Turns & LB v2 & KV \\
+\midrule
+Full KV & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+Sliding window & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+StreamingLLM & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+H$_2$O & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+SnapKV & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+PyramidKV & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\midrule
+\method{} w/o CPT & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\textbf{\method{}} & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+Table~\ref{tab:detail} decomposes the aggregated scores from Table~\ref{tab:main} into individual tasks at 128K, the CPT-interior length where subtask differences are still discriminable.
+% FILL: Identify which NIAH subtasks fall in the informative 20--80 range and which are saturated or near zero.
+
+We report CWE and FWE separately at this length. The Aggregation column in Table~\ref{tab:main} is dominated by FWE; CWE scores are near zero for all methods, indicating that word-level recall is challenging at this precision for the base model regardless of cache policy.
+% FILL: Confirm with Dense CWE at 32K once available; revise if Dense CWE is substantially higher.
+
+The NIAH Turns column averages four turns. Within a session, accuracy is roughly constant across turns (e.g., 41/39/41/39 for \method{}), indicating that degradation comes from the overall context length rather than accumulation over turns. Per-turn scores appear in Appendix~\ref{app:full-results}.
+
+\subsection{Ablation Study}
+\label{sec:ablations}
+
+\begin{table}[t]
+\centering
+\caption{Ablation at 128K with matched KV bytes. All variants hold the same total cache budget; removing the pool shifts its bytes to the hierarchy ($B$ rises from 356 to 371), and the single-cluster variant uses $B{=}8{,}544$ to preserve the slot count ($K{=}1$, $KB$ held constant). Details in Appendix~\ref{app:ablations}.}
+\label{tab:modules}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Variant & Ret.$\uparrow$ & VT$\uparrow$ & Agg.$\uparrow$ & QA$\uparrow$ & Turns$\uparrow$ & LB~v2$\uparrow$ \\
+\midrule
+\textbf{\method{}} & \pending & \pending & \pending & \pending & \pending & \pending \\
+\midrule
+w/o Pool           & \pending & \pending & \pending & \pending & \pending & \pending \\
+w/o Clustering     & \pending & \pending & \pending & \pending & \pending & \pending \\
+Fixed Merge        & \pending & \pending & \pending & \pending & \pending & \pending \\
+Private Top        & \pending & \pending & \pending & \pending & \pending & \pending \\
+Single-Level Merge & \pending & \pending & \pending & \pending & \pending & \pending \\
+w/o CPT            & \pending & \pending & \pending & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+We evaluate six ablated variants at 128K, all within the same byte budget as the full configuration (Table~\ref{tab:modules}).
+Each variant removes one mechanism, isolating its contribution.
+(1)~\textbf{w/o Pool} removes the dynamic exact pool ($P{=}0$) and reallocates its bytes to the hierarchy, testing whether queries benefit from attending to individual tokens rather than summaries alone.
+(2)~\textbf{w/o Clustering} removes semantic clustering ($K{=}1$), testing whether per-topic compression hierarchies improve over a single shared one.
+(3)~\textbf{Fixed Merge} replaces adaptive merging with fixed $2{\mid}2$ pairwise splits, testing whether data-dependent split selection matters.
+(4)~\textbf{Private Top} replaces the shared top level with $K$ independent ones, testing whether cross-cluster capacity sharing helps.
+(5)~\textbf{Single-Level Merge} merges only at level~$0$ and queues summaries to the shared top, testing whether the multi-level hierarchy itself is essential. This is the most informative variant: it preserves the exact pool and first-stage compression but removes the recursive log-depth structure.
+(6)~\textbf{w/o CPT} skips continued pretraining, using original Qwen3-8B-Base weights with the full cache policy. This variant also appears in Table~\ref{tab:main} to separate the architecture's contribution from that of adaptation.
+% FILL: Report the results and six key observations.
+
+\subsection{Storage and Efficiency}
+\label{sec:efficiency}
+
+\begin{figure}[t]
+\centering
+% \includegraphics[width=\columnwidth]{figures/efficiency.pdf}
+\fbox{\parbox{.9\columnwidth}{\centering\vspace{2em}\textsf{[Placeholder: (a) KV memory, (b) prefill, (c) decode]}\vspace{2em}}}
+\caption{(a) Resident KV cache size versus context length for \method{} and Full~KV on a log-scale horizontal axis. \method{} grows linearly in $\log N$ (a straight line on this axis); Full~KV grows linearly in $N$. Fixed-budget methods (not shown) are horizontal lines below \method{}; the quality comparison in Table~\ref{tab:main} justifies the additional $O(\log N)$ budget. (b)~Prefill throughput and (c)~decode latency at 128K and 1M, with Full~KV as reference. Hardware and generation settings in Appendix~\ref{app:efficiency}.}
+\label{fig:efficiency}
+\end{figure}
+
+From 32K to 1M, the input length grows $32\times$ while the resident KV cache grows from \pending\ to \pending\ GiB---a factor of \pending{} (Figure~\ref{fig:efficiency}a).
+On a log-scale horizontal axis, the cache size traces a straight line, consistent with the $O(\log N)$ space bound.
+The 512K and 1M configurations use the same six private levels and the same 64,240 logical slots; the difference is absorbed by the shared top level, which merges entries more aggressively at 1M\@.
+
+Fixed-budget methods such as StreamingLLM and H$_2$O maintain $O(1)$ cache size, which is strictly smaller. The tradeoff is quality: Table~\ref{tab:main} shows the scores that the additional $O(\log N)$ budget buys.
+% FILL: Report actual prefill throughput and decode latency numbers. Compare with Full KV under matched hardware.
+
+

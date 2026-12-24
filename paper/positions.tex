@@ -1,0 +1,23 @@
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=1.52cm,y=.078cm,font=\footnotesize\sffamily,text=ink]
+\foreach \y in {0,10,20,30} {
+  \draw[slate!32,thin] (0,\y)--(4.23,\y);
+  \node[anchor=east] at (-.04,\y) {\y};
+}
+\foreach \x/\a/\b/\t in {.55/17/14/First,1.58/29/25/Second,2.61/22/14/Third,3.64/29/0/Fourth} {
+  \fill[archive] (\x-.35,0) rectangle (\x-.025,\a);
+  \fill[pool!70] (\x+.025,0) rectangle (\x+.35,\b);
+  \node at (\x-.19,\a+2.55) {\a};
+  \node at (\x+.19,\b+2.55) {\b};
+  \node at (\x,-3.6) {\t};
+}
+\draw[slate,line width=.55pt] (0,0)--(4.23,0);
+\fill[archive] (.20,37.5) rectangle ++(.17,2.8);
+\node[anchor=west] at (.39,38.9) {Multivalue};
+\fill[pool!70] (2.27,37.5) rectangle ++(.17,2.8);
+\node[anchor=west] at (2.46,38.9) {Multiquery};
+\end{tikzpicture}
+\caption{Net gain in correct targets by input quarter at 128K. Each bar counts targets recovered under used-slot charging minus targets lost relative to full-span charging, across 100 prompts per task.}
+\label{fig:positions}
+\end{figure}

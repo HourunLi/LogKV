@@ -1,0 +1,61 @@
+\section{Exact Retention Diagnostics}
+\label{app:pool}
+
+\subsection{Paired Retrieval at 128K}
+Single~2 and Single~3 require a number and a UUID, respectively. Multikey~1 asks for one value among distractors.
+For the two four-target tasks in Table~\ref{tab:pool-replacement}, we pair outputs by prompt hash and measure the fraction of reference answers present in each response.
+
+Across 400 Multivalue targets, used-slot charging recovers 127 targets missed under full-span charging and loses 30 previously retrieved targets.
+The corresponding counts on Multiquery are 89 and 36.
+This yields 150 additional correct targets out of 800. Prompts on which both policies retrieve at least one target contribute 85 of the net gain.
+
+\input{positions}
+
+Figure~\ref{fig:positions} groups the targets by position. Multivalue gains span all four quarters, while all 53 net gains on Multiquery come from the first three quarters.
+Because extra answers incur no recall penalty, we also count occurrences of seven-digit numbers outside the reference set. Across both tasks these fall from 413 to 255.
+The number of responses containing all four answers rises from 4 to 23 on Multivalue and from 0 to 5 on Multiquery.
+
+\subsection{Changes in Pool Contents}
+
+We trace prefill on eight Single~2 prompts sampled across evidence positions.
+Under full-span charging, the pool still contains 18.35\% of the first 2,048 archived tokens at the end of prefill.
+Under used-slot charging, this fraction falls to 9.43\%.
+
+To compare individual admission decisions, we replay each update from the same pool state recorded under full-span charging.
+We sum the resulting pool values $U$ over these independent updates.
+Relative to full-span charging, this sum falls by 0.06\% under used-slot charging and rises by 0.17\% under the conditional discount.
+The conditional rule thus yields the highest aggregate pool value in this eight-prompt replay. The used-slot rule scores highest on the full 128K RULER evaluation.
+
+\subsection{Span Scoring}
+
+In a separate study, we compare two ways to score a span.
+One combines within-span key and value variance with the distance from the mean key to its nearest centroid.
+The other aggregates distances from individual keys to their nearest centroids as in \method{}.
+Both policies use 1,024 exact slots, 364 slots per private level in each cluster, a 64-token span limit, and full-span charging.
+We use greedy decoding on the same 256 prompts sampled with seed 123.
+
+\begin{table}[t]
+\centering
+\caption{Correct answers under the two scoring rules, with 64 prompts per task and length. Gains and losses count answers that change from incorrect to correct and vice versa when switching to token scores.}
+\label{tab:span-scoring}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}llrrrr@{}}
+\toprule
+Task & Length & Span & Token & Gains & Losses \\
+\midrule
+Single 3 & 32K & 58 & 63 & 5 & 0 \\
+Multikey 1 & 32K & 45 & 55 & 13 & 3 \\
+Single 2 & 64K & 26 & 47 & 21 & 0 \\
+Single 2 & 128K & 11 & 14 & 3 & 0 \\
+\midrule
+Total & & 140 & 179 & 42 & 3 \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The token-based rule improves accuracy on all four prompt sets (Table~\ref{tab:span-scoring}).
+For Single~2, the gain shrinks from 21 answers at 64K to three at 128K.
+To see whether the model assigns more probability to the correct answer even when generation fails, we also score each reference token conditioned on the correct prefix.
+At 128K the mean negative log-likelihood falls from 2.19 to 1.71 nats per token.
+The loss decreases on 39 of the 50 prompts that both policies answer incorrectly.

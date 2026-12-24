@@ -1,0 +1,17 @@
+\section{Methodology}
+\label{sec:method}
+\subsection{Background.}
+\label{sec:background}
+
+In autoregressive language models, full causal attention lets each query token attend to itself and preceding tokens.
+In grouped-query attention~\citep{gqa}, $H$ query heads are divided into $G$ groups that each share a single key-value sequence.
+For one group, let $\mathbf{u}_i$ and $\mathbf{k}_i$ denote the key of token $i$ at position $p_i$ before and after rotary position embedding (RoPE)~\citep{rope}, respectively, and let $\mathbf{v}_i$ denote its value.
+Given a rotated query $\mathbf{q}_t$ and head dimension $d$, full attention returns
+\begin{equation}
+ \mathbf{o}_t =
+ \frac{\sum_{i\le t}\exp(z_{ti})\mathbf{v}_i}
+      {\sum_{i\le t}\exp(z_{ti})},
+ \quad z_{ti}=\frac{\mathbf{q}_t^\top\mathbf{k}_i}{\sqrt d}.
+ \label{eq:attention}
+\end{equation}
+For a model with $D$ layers, caching the keys and values of $N$ tokens requires $2NDGd$ scalars per sequence, so the KV cache grows linearly with context length.

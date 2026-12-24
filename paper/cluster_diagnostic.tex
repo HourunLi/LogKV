@@ -1,0 +1,41 @@
+\section{Semantic Cluster Diagnostics}
+\label{app:clusters}
+
+\subsection{Shared Capacity}
+\label{app:tier}
+
+At 128K, the four private levels have a combined nominal capacity of $24\times356\times15=128{,}160$ tokens, close to the $128{,}000$ positions outside the window and pool. A cluster that receives a large share of these tokens can still fill its top-level quota while other clusters have private slots to spare.
+
+To measure this imbalance, we compare shared storage with a fixed quota of $B$ top-level slots per cluster on the same requests (Table~\ref{tab:tier}). For each policy we divide total top-level merges by total top-level insertions. A zero merge count under fixed quotas means that no insertion required a merge.
+
+\begin{table}[!ht]
+\centering
+\caption{Top-level merges per 100 insertions under each allocation policy. The last column gives the percentage of clusters using more than $B$ shared slots at the end of a request.}
+\label{tab:tier}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+Length & Shared & Fixed quota & Above $B$ (\%) \\
+\midrule
+32K  & \pending & \pending & \pending \\
+64K  & \pending & \pending & \pending \\
+128K & \pending & \pending & \pending \\
+256K & \pending & \pending & \pending \\
+512K & \pending & \pending & \pending \\
+1M   & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+We count clusters across requests, layers, and KV groups, including empty clusters. The final occupancy measures how often a cluster still uses extra slots when the request ends. The merge counts cover the entire request.
+% FILL: Report the first length where a fixed quota causes merges and how sharing changes their frequency. Mark rates with zero insertions as undefined.
+
+\subsection{Cluster Initialization}
+\label{app:initialization}
+
+Reserving a cluster for a later document leaves its private slots unused until the document arrives. We study this trade-off on a pair of documents in both orders. Each 32K sequence contains the first 16K tokens of one document and the last 16K of the other. We replay the same KV stream for each policy, with 24 allocated clusters, two private levels of 356 slots each, and 1,024 token copies.
+
+We allow all 24 clusters from the start, release the last cluster at the document boundary, or allow only 23 throughout. We normalize squared reconstruction error by input energy and average over both orders and layers 0, 8, 16, 24, and 32.
+
+Compared with using only 23 clusters, delayed opening reduces final key and value errors by $5.21\times10^{-4}$ and $1.84\times10^{-3}$, respectively. Compared with opening all 24 immediately, it reduces key error by $9.16\times10^{-5}$ but increases value error by $7.54\times10^{-4}$.

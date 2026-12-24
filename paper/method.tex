@@ -1,0 +1,28 @@
+\subsection{Framework Overview.}
+\label{sec:overview}
+
+\method{} maintains a KV cache whose size grows logarithmically with the target context length through three coordinated mechanisms (Figure~\ref{fig:framework}).
+\emph{Semantic clustering} (\S\ref{sec:hierarchy}) routes each KV pair selected for compression to one of at most $K$ persistent clusters by pre-RoPE key similarity, so tokens describing the same topic can share summaries even if they appear far apart.
+\emph{Hierarchical compression} (\S\ref{sec:hierarchy}) gives each cluster $L$ private levels of fixed width; when a level overflows, its earliest entries are compacted into weighted summaries for the next level. A shared top level redistributes idle slots to growing clusters.
+At inference, a \emph{dynamic exact pool} (\S\ref{sec:pool}) reserves part of the budget for spans whose tokens remain individually accessible, scored by their distance to the nearest cluster centroid.
+During training, the exact pool is disabled so that the model learns to read compressed summaries; at inference, we freeze the adapted weights and introduce the pool within the same budget.
+
+\subsection{Algorithm Design.}
+\label{sec:design}
+
+Routing decisions require comparing incoming tokens with existing cluster representatives. Processing tokens one at a time would update these representatives after every insertion, making each decision depend on a shifting reference. To stabilize the assignment, \method{} buffers the $W$ most recent tokens in a window that participates in attention without compression. When the window exceeds its capacity, the oldest $W$ tokens leave together in a batch called a \emph{flush}.
+
+At each flush, each layer first selects spans for exact retention in the pool using the cluster representatives available at that point. Each KV group then routes the remaining tokens into its own compression hierarchy. The following subsections describe the clustering, compression, and exact-retention mechanisms in turn.
+
+\input{clustering}
+\input{compression}
+\input{exact_pool}
+
+\subsection{Adaptation to Compressed Context.}
+\label{sec:adaptation}
+
+A pretrained Transformer has never attended to weighted summaries in place of individual KV pairs. Without adaptation, the model cannot interpret the logit bias $\log w$ or learn to extract information from averaged values. We therefore continue pretraining with the hierarchy active so that the model encounters compressed entries during training.
+
+We disable the exact pool during training ($P=0$) to ensure that the model learns to read summaries rather than relying on individual entries. We divide each sequence into blocks of 2,048 tokens. Within each block, queries attend to the cache accumulated from all preceding blocks and to the current block under a causal mask.
+To keep memory tractable, we detach entries when writing them to the cache, so gradients flow through the current block only while earlier blocks influence the loss through their cached representations. Routing and merging follow fixed rules without learned parameters (Appendix~\ref{app:setup}).
+At inference, we freeze the adapted weights and introduce the exact pool within the same cache budget.

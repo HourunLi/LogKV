@@ -1,0 +1,14 @@
+\section*{Limitations}
+\label{sec:limitations}
+
+\paragraph{Fixed cluster count.}
+In our configuration, the first batch sent for compression opens all 24 clusters. Their centroids continue to evolve, but a topic introduced late in a document must map to one of the existing clusters. On the document pair in Appendix~\ref{app:initialization}, reserving a cluster for the second document reduced key reconstruction error but increased value reconstruction error relative to opening all clusters immediately. Dynamically splitting or merging clusters as new topics emerge could alleviate this trade-off; we leave this extension to future work.
+
+\paragraph{Hierarchy depth cap.}
+The six-level cap gives the 512K and 1M configurations the same number of slots. At 1M, the target history exceeds nominal coverage. The shared level absorbs the excess without a per-entry mass cap, so a single attention weight can cover many tokens. Lifting this cap or introducing a secondary compression mechanism for the shared level would improve scalability beyond 1M.
+
+\paragraph{Prospective span scoring.}
+The exact pool scores spans before the model knows which details a later query will request. A token whose key lies close to a centroid can still have a distinctive value or become easy to distinguish after position encoding. The pool may assign its span a low score even if merging would obscure that detail. Query-aware rescoring during generation could address this but would add latency at each decoding step.
+
+\paragraph{Single model.}
+All experiments use Qwen3-8B-Base. Validating the approach on models with different architectures, sizes, or pretraining distributions would strengthen the generality of our conclusions.

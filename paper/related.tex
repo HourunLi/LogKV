@@ -1,0 +1,15 @@
+\section{Related Work}
+\label{sec:related}
+\paragraph{KV cache selection and compression.}
+Eviction policies such as StreamingLLM \citep{streamingllm}, H$2$O \citep{h2o}, and SnapKV \citep{snapkv} bound storage by discarding entries that later queries can no longer access.
+Merging methods combine consecutive tokens \citep{dmc,kvmerger} or tokens with similar keys \citep{semanticache,goldstein2026kvm} into shared KV entries.
+Sparse and hybrid attention methods such as Switch Attention \citep{switchattention}, NSA \citep{nsa}, and ClusterKV \citep{clustkv} can reduce KV cache reads during decoding but still store the full KV cache.
+DeepSeek-V4 \citep{deepseekv4} compresses the KV sequence at fixed ratios, but the number of cached entries still grows linearly with context length.
+\method{} groups tokens by semantic similarity into persistent clusters and maintains a private compression hierarchy for each cluster, where higher levels store progressively coarser summaries.
+
+\paragraph{Sub-linear memory architectures.}
+Recurrent models such as linear attention \citep{katharopoulos2020transformers}, Mamba \citep{gu2023mamba}, and Infini-attention \citep{infiniattention} achieve sub-linear memory by compressing the history into a fixed-size recurrent state, though this can limit recall on associative retrieval tasks \citep{arora2024zoology,jelassi2024repeat}.
+Log-Linear Attention \citep{loglinear} and its adaptive decay variant \citep{adaptivedecay} reach $O(\log N)$ memory by using a Fenwick tree to partition the prefix into a logarithmic number of intervals, each represented by a recurrent state.
+Hierarchical compression of the KV cache provides an alternative path to sub-linear storage while retaining softmax attention.
+BalanceKV \citep{balancekv} groups KV pairs by value norm and compresses each bucket hierarchically, while \citet{haverbeck2026risk} merge summaries of adjacent time intervals, retaining $O(\log N)$ weighted KV pairs during decoding for a fixed chunk size.
+\method{} achieves $O(\log N)$ total KV storage by building a hierarchical compression structure within each semantic cluster on a pretrained softmax-attention model.

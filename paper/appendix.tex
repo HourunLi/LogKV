@@ -1,0 +1,87 @@
+\appendix
+\section{Implementation Details}
+\label{app:details}
+
+\subsection{Training and Inference}
+\label{app:setup}
+
+\paragraph{Continued pretraining.}
+We adapt Qwen3-8B-Base to the compressed cache with $K=12$, $B=740$, and no exact pool ($P=0$). We use packed 256K-token sequences from ProLong~\citep{prolong} with a YaRN scaling factor of eight~\citep{yarn}. With probability $0.3$, we insert synthetic facts and retrieval questions into a sequence.
+
+We use AdamW~\citep{adamw} with weight decay $0.1$. Each of the $2{,}000$ steps processes eight sequences, one per group of eight GPUs using sequence parallelism~\citep{ulysses}. The learning rate increases linearly to $5\times10^{-6}$ over 100 steps, then follows a cosine schedule with a minimum of $3\times10^{-6}$.
+
+\paragraph{Blockwise training.}
+We divide each sequence into blocks of 2,048 tokens. Each query attends to the cache as it stood at the start of the block and to its causal prefix within the block. After computing attention, we commit detached keys and values to the cache. During backward recomputation we replay the recorded assignments, splits, and cache updates. This gives each block the same prefix as in the forward pass. The space bound in Eq.~\eqref{eq:slots} concerns the inference cache. Training also stores activations and replay records.
+
+\paragraph{Inference.}
+We freeze the adapted weights and use $K=24$ and $P=2{,}048$. We prefill each sequence on one GPU in 32K-token chunks, processing up to 2,048 tokens per attention block. The block reads the prefix before updating it. We disable YaRN at 32K and use a factor of $(N-1{,}024)/32{,}768$ for longer contexts, excluding the generation margin.
+
+\paragraph{Update order.}
+Training and inference use $W=2{,}048$. Once the recent buffer exceeds $W$ tokens, the oldest $W$ leave together. For example, if a full buffer receives one new token during decoding, only that token remains in the recent window after the flush.
+
+In the full inference configuration, $P=W$ lets the first outgoing batch fit entirely in the pool. The second flush starts with no centroids, so all span scores are zero. Candidates can fill empty slots, and at least $W$ tokens enter the hierarchy. Their centroids guide span selection from the third flush onward.
+
+\subsection{Cache Allocation}
+\label{app:budget}
+
+At each evaluation length, a reference cache with $K=24$, $P=1{,}024$, and $B=364$ sets the resident KV byte limit. We double the pool size and choose the largest integer width $B$ that fits this limit (Table~\ref{tab:cache-allocation}). We recompute the depth for each candidate width because narrower levels can increase the required depth.
+
+\begin{table}[!ht]
+\centering
+\caption{Cache allocation and nominal coverage for $K=24$ and $W=P=2{,}048$. The context limit $N$ includes the generation margin. $L_{\mathrm{req}}$ is the smallest depth satisfying $C(L)\geq N-W-P$. We allocate $L=\min(L_{\mathrm{req}},6)$ private levels and one shared level.}
+\label{tab:cache-allocation}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Length & $N$ & $B$ & $L_{\mathrm{req}}$ & $L$ & $C(L)$ \\
+\midrule
+32K  &    33,792 & 350 & 2 & 2 &  42,000 \\
+64K  &    66,560 & 354 & 3 & 3 &  93,456 \\
+128K &   132,096 & 356 & 4 & 4 & 196,512 \\
+256K &   263,168 & 357 & 5 & 5 & 402,696 \\
+512K &   525,312 & 358 & 6 & 6 & 816,240 \\
+1M   & 1,049,600 & 358 & 7 & 6 & 816,240 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The six-level cap limits each private summary to $2^6=64$ tokens. Only at 1M does the target $N-W-P=1{,}045{,}504$ exceed the allocated hierarchy's nominal coverage of $816{,}240$ tokens. The shared level accommodates this excess by merging entries while preserving total mass.
+
+\paragraph{Byte accounting.}
+We simulate INT8 quantization during training. At inference, we store 128-dimensional keys and values in both the hierarchy and the pool using one INT8 code per component and one BF16 scale per 32 components. Each KV pair thus occupies 272 bytes per group. Exact retention preserves individual pairs at this precision. The recent buffer holds keys before and after RoPE and values at activation precision. It can stage up to $2W$ positions during a block update. The logical capacity in Eq.~\eqref{eq:slots} allows up to $W$ recent positions after the flush.
+
+For one sequence and one layer with $G=8$ KV groups, the hierarchy and pool occupy
+\[
+\begin{aligned}
+ A_{\mathrm{hier}} &= GK\big[(L+1)(297B+2)+2B\big],\\
+ A_{\mathrm{pool}} &= P(272G+9).
+\end{aligned}
+\]
+bytes, respectively. Each 297-byte hierarchy entry includes 25 bytes of metadata. Each cluster has a two-byte count per level, and each shared slot has a two-byte cluster tag. All groups share an eight-byte position and a validity byte per pool slot. Fixed buffers cancel in the comparison. Temporary workspaces contribute separately to peak memory.
+
+\subsection{Cache Updates}
+\label{app:implementation}
+
+\paragraph{Semantic clustering.}
+We set $\eta=1$ and $\tau=2{,}048$ tokens. The radius $R=1$ applies only to direct assignment. During training, the first flush initializes all $K$ clusters. With the inference pool enabled, the second flush does so. Ties favor the earliest token for seed selection and the lowest cluster index for assignment.
+
+\paragraph{Hierarchical merging.}
+Each cluster has its own $B$ slots per private level. Only overflow from level~$L-1$ enters the shared level. We set $\varepsilon=10^{-12}$ for error normalization and span scoring. We break split ties in the order $t=2,1,3$ and shared-level ties by the earliest starting position of the pair. Each summary stores the minimum, maximum, and sum of its original token positions.
+
+One Triton kernel fuses split selection and merging, with one program per block. A second kernel parallelizes shared-level updates across KV groups, with one program per group per sequence. Insertions within a group proceed sequentially because each update can change the lightest pair. Each search scans the $KB$ slots in parallel.
+
+\paragraph{Exact span retention.}
+Spans can cross flushes but end at position gaps or after 32 tokens. We precompute boundary IDs by decoding each token and stripping trailing spaces, tabs, carriage returns, quotes, and closing brackets. Boundaries include newlines, end-of-sequence markers, ASCII periods, the ideographic full stop, and both ASCII and fullwidth exclamation marks, question marks, and semicolons. Colons and hyphens do not split spans.
+
+At each flush, the GPU computes $q(s)$ for new and resident spans from pre-RoPE key distances. The CPU applies $\gamma=1.1$ to previously closed residents and selects positions jointly for all KV groups in the layer. Ties in $\rho$ favor earlier spans for admission and later spans for eviction.
+
+We charge $(|r_\star|-e)\rho(r_\star)$ for the last span selected for eviction. Later candidates in the same flush can reuse the $e$ surplus slots. We insert rejected and displaced tokens into private level~$0$ in position order before promoting any overflow.
+ 
+\paragraph{Example of a pool update.}
+Suppose a full pool can admit a three-token span with $\rho=0.8$ by evicting an eight-token span with $\rho=0.5$.
+The candidate is worth $2.4$, less than the resident's full value of $4$.
+Equation~\eqref{eq:swap} charges only $3\times 0.5=1.5$, so the candidate enters and leaves five free slots.
+Before any later admissions, the total pool value has fallen by $1.6$.
+
+\input{evaluation_details}

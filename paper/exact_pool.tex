@@ -1,0 +1,40 @@
+\subsubsection{Dynamic Exact Pool.}
+\label{sec:pool}
+
+Even when adaptive merging yields low reconstruction error, the tokens in each summary share one attention weight. A later query may need to distinguish a name or number from its surroundings.
+At inference, \method{} therefore reserves $P$ slots per layer for spans whose tokens remain individually accessible at cache precision.
+
+\paragraph{Span formation and scoring.}
+We divide outgoing tokens into contiguous spans at text boundaries, position gaps, or a length limit.
+We use the normalized squared distance from each token's pre-RoPE key to the nearest cluster centroid as a proxy for \emph{incompressibility}, since distant tokens may be poorly represented by existing cluster summaries.
+Let $\mathcal{C}_g$ denote the centroids active in group $g$ at the start of the flush. When $\mathcal{C}_g\ne\emptyset$, the score for token $i$ uses its squared key norm $E_{ig}=\max(\|\mathbf{u}_{ig}\|_2^2,d\varepsilon)$ for normalization. We compute
+\begin{equation}
+ \nu_{ig}=\min_{\mathbf{c}\in\mathcal{C}_g}
+ \frac{[E_{ig}-2\mathbf{u}_{ig}^{\top}\mathbf{c}+\|\mathbf{c}\|_2^2]_+}{E_{ig}},
+\end{equation}
+where $[x]_+=\max(x,0)$ guards against roundoff.
+
+Averaging the top quarter emphasizes distinctive tokens while reducing sensitivity to a single peak in longer spans.
+All groups in a layer retain the same positions. We average the two highest group scores so that keys distinctive in only a few groups can influence this shared decision.
+Let $T_m$ average the $m$ largest scores, or all scores if fewer are available. With $m_s=\max(1,\lfloor |s|/4\rfloor)$, the score of span $s$ is
+\begin{equation}
+\begin{aligned}
+ q_g(s)&=T_{m_s}\bigl(\nu_{ig}:i\in s\bigr),\\
+ q(s)&=T_2\bigl(q_g(s):\mathcal{C}_g\ne\emptyset\bigr).
+\end{aligned}
+\end{equation}
+Without active centroids, $q(s)=0$.
+
+\paragraph{Pool maintenance.}
+Since spans vary in length, evicting one resident can free more slots than a candidate needs. We charge each candidate only for the slots it occupies, leaving any surplus for later candidates.
+We set $\rho(s)=\gamma q(s)$ with $\gamma>1$ for residents already closed at the start of the flush to limit turnover; otherwise $\rho(s)=q(s)$.
+Candidates are scanned in descending $\rho$. With $f$ free slots, we admit $s$ directly if $|s|\leq f$; otherwise we select closed residents $\mathcal{R}$ in ascending $\rho$ until their removal frees enough space.
+
+The last selected span $r_\star$ would free $e=f+\sum_{r\in\mathcal{R}}|r|-|s|$ surplus slots. We deduct their value and replace $\mathcal{R}$ with $s$ if
+\begin{equation}
+ |s|\rho(s) > \sum_{r\in\mathcal{R}}|r|\rho(r)-e\rho(r_\star).
+ \label{eq:swap}
+\end{equation}
+For fixed $\rho$, each accepted swap changes the pool value $U=\sum_{r\in\mathrm{pool}}|r|\rho(r)$ by $\Delta U>-e\rho(r_\star)$, a strict increase when $e=0$.
+
+Rejected and displaced tokens enter the hierarchy. Each retained token keeps its KV pair in every group, with unit mass and its original RoPE position (Appendix~\ref{app:implementation}).

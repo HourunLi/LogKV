@@ -1,0 +1,272 @@
+\section{Evaluation Protocol}
+\label{app:evaluation}
+
+\paragraph{Long-context tasks.}
+We cap each task at 100 examples per length.
+The full RULER suite includes 13 tasks through 128K and omits SQuAD at longer lengths, leaving 12 tasks at 256K and above.
+Table~\ref{tab:main} reports four official RULER categories separately: Retrieval (NIAH-8), Multi-hop Tracing (VT), Aggregation (CWE/FWE average), and QA (HotpotQA only, since SQuAD is unavailable at two of the three reported lengths).
+We average the four turns of NIAH Turns separately.
+LongBench~v2 weights subtasks by question count over all 503 questions.
+InfiniteBench averages ten tasks (we exclude Code.Run and Math.Calc, on which all models score near zero) and ends at 256K; it appears in Appendix~\ref{app:infinitebench} rather than the main table because this ten-task average differs from the original twelve-task average and because three of its tasks (passkey, number\_string, kv\_retrieval) overlap with the Retrieval category.
+
+\paragraph{Query-agnostic protocol.}
+All methods compress the cache causally, before the question is seen. For methods that are natively query-aware (SnapKV, PyramidKV), we ensure that the compression step has no access to the question tokens. We verify for each method that the first generated token reads from the compressed cache, not from an uncompressed prefill.
+% FILL: Confirm all methods pass the first-token protocol check.
+
+\paragraph{Extending retrieval inputs.}
+At 512K and 1M, we adjust background length using tokenized inputs and repeat the essay background when necessary before inserting the targets.
+For variable tracing, we adjust the number of background entries while keeping the chain construction fixed.
+For common-word extraction, each target appears 30 times and each distractor three times. For HotpotQA, we keep the supporting documents and sample distractors without replacement.
+These extended protocols differ from the original 128K RULER protocol and are disclosed in Tables~\ref{tab:main} and~\ref{tab:detail}.
+
+\paragraph{Perplexity.}
+For each length, we divide the sum of negative log-likelihoods by the number of scored tokens and exponentiate.
+The document sets are shared within 32K--128K and within 512K--1M. The 256K setting uses a separate set.
+For the book curves, each configuration scores increasingly long prefixes of the same books, starting at 8K.
+The 512K and 1M book sets use documents of at least 1,048,576 tokens, different from the ${\leq}256$K sets; the two segments must be plotted separately (Appendix~\ref{app:ppl}).
+% FILL: name the exact evaluation corpora, splits, sample counts and overlap checks for the actual runs.
+
+\paragraph{Native context.}
+The 32K evaluation uses the language model evaluation harness~\citep{lmeval}. Our commonsense suite comprises BoolQ~\citep{boolq}, PIQA~\citep{piqa}, Social IQA~\citep{socialiqa}, HellaSwag~\citep{hellaswag}, WinoGrande~\citep{winogrande}, both ARC splits~\citep{arc}, and OpenBookQA~\citep{openbookqa}.
+The general suite averages MMLU~\citep{mmlu}, C-Eval~\citep{ceval}, IFEval~\citep{ifeval}, and three TruthfulQA scores for generation and multiple choice~\citep{truthfulqa}.
+We use 20 LongBench tasks and 13 LongBench-E tasks~\citep{longbench}.
+
+\subsection{Ablation Settings}
+\label{app:ablations}
+At 128K, the full configuration uses $K=24$, $B=356$, and $P=2{,}048$. Removing the pool allows $B=371$ within the same byte budget.
+The single-cluster variant uses $B=8{,}544$ and retains the pool. It preserves the number of summary slots while reducing cluster metadata. Both fixed pairing and fixed top-level quotas keep the original allocation. Under fixed quotas, a cluster that fills its $B$ top-level slots merges its own lightest adjacent pair before accepting another entry.
+
+At 128K, the single-stage variant uses the three private levels above level~$0$ as a first-in, first-out queue of $3B=1{,}068$ summaries per cluster.
+When the queue overflows, the oldest arrivals move to the shared top level.
+At 32K, both \method{} and the single-stage variant have only two private levels, so their update rules coincide.
+The rules first differ at 64K.
+
+For \emph{Without CPT}, we retain the full 128K allocation ($K=24$, $B=356$, $W=P=2{,}048$).
+Both checkpoints use the same tokenizer, YaRN scaling, grouped INT8 storage, span selection policy, and decoding settings.
+
+\subsection{Memory and Timing}
+\label{app:efficiency}
+
+Tables~\ref{tab:main} and~\ref{tab:detail} report resident cache size. Table~\ref{tab:costs} reports peak memory and speed.
+For a batch of one, let $A$ be the resident cache bytes summed over layers on one device, counting shared storage once. We include the recent window, the exact pool, the hierarchy, quantization scales, and routing metadata.
+We divide the size of a full cache at activation precision by $A$ to obtain the compression factor $2NDGdb/A$. Here $N$ includes 1,024 positions reserved for generation. For methods with different layer structures we report absolute bytes.
+Peak memory includes weights, the cache, and temporary tensors measured by the device allocator.
+
+For prefill we divide the number of input tokens after truncation by total prefill time.
+Decode latency is total decoding time divided by the number of generated tokens after the first token in each response. Both measurements exclude tokenization, cache initialization, and output processing.
+% FILL: hardware, precision, batch size, generation lengths and warm-up conditions for each comparison.
+
+\input{cluster_diagnostic}
+\input{pool_diagnostics}
+
+\subsection{Analysis of Exact Retention}
+\label{app:retention}
+
+\begin{table}[!ht]
+\centering
+\caption{Replacement costs at 128K with identical weights, allocation, and decoding. We report the 13-task RULER mean and recall on five tasks (\%). \emph{All four} counts prompts where the model retrieves all four targets, out of 100 per task.}
+\label{tab:pool-replacement}
+\small
+\setlength{\tabcolsep}{2pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrr@{}}
+\toprule
+& Full span & Conditional & Used slots \\
+\midrule
+RULER mean & 43.67 & 46.93 & \textbf{47.74}\\
+\midrule
+Single 2 & \textbf{36} & 32 & 33 \\
+Single 3 & 87 & 96 & \textbf{98} \\
+Multikey 1 & 32 & 42 & \textbf{43} \\
+Multivalue & 36.00 & 56.75 & \textbf{60.25} \\
+\quad All four & 4 & 20 & \textbf{23}\\
+Multiquery & 34.25 & 44.75 & \textbf{47.50}\\
+\quad All four & 0 & 3 & \textbf{5} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+The exact pool reserves slots for individual KV pairs that the hierarchy would merge. We compare three replacement cost functions for the exact pool while holding model weights, cache allocation, and decoding fixed.
+The used-slot cost in Eq.~\eqref{eq:swap} charges only for slots the candidate occupies, while a conditional policy applies the discount only when the candidate scores higher per slot than every displaced span.
+
+Compared with full-span charging, the used-slot cost raises the 128K RULER mean by 4.07 points, from 43.67 to 47.74 (Table~\ref{tab:pool-replacement}).
+The gains are concentrated on multi-target retrieval. Recall rises by 24.25 points on Multivalue and by 13.25 points on Multiquery, together accounting for about 71\% of the overall gain.
+On Single~2, the used-slot rule retrieves three fewer answers, suggesting that aggressive replacement can displace spans covering the single target.
+
+\section{Additional Evaluation Results}
+\label{app:additional}
+
+\subsection{Full Six-Length Results}
+\label{app:full-results}
+
+Table~\ref{tab:allruler} reports the RULER mean over all available tasks at each of six lengths.
+Table~\ref{tab:native} compares models at the native 32K context length on commonsense, general knowledge, and long-document suites.
+% FILL: Add a table with all methods × six lengths × {NIAH-8, VT, Agg, HotpotQA, LB v2, Turns}
+% to provide the data behind Figure~\ref{fig:scaling} and the 64K/128K/512K values omitted from Table~\ref{tab:main}.
+
+\begin{table*}[!tp]
+\centering
+\caption{Evaluation at the native 32K context limit. Each column reports the corresponding task or suite score in percent. Commonsense and General average eight and six scores, respectively. Single and Multiple average the three single-needle and five multi-needle retrieval tasks.}
+\label{tab:native}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Method & Commonsense & General & LongBench & LongBench-E & Single & Multiple\\
+\midrule
+Full KV & \pending & \pending & \pending & \pending & \pending & \pending\\
+Sliding window & \pending & \pending & \pending & \pending & \pending & \pending\\
+StreamingLLM & \pending & \pending & \pending & \pending & \pending & \pending\\
+H$_2$O & \pending & \pending & \pending & \pending & \pending & \pending\\
+SnapKV & \pending & \pending & \pending & \pending & \pending & \pending\\
+PyramidKV & \pending & \pending & \pending & \pending & \pending & \pending\\
+\midrule
+\method{} w/o CPT & \pending & \pending & \pending & \pending & \pending & \pending\\
+\method{} & \pending & \pending & \pending & \pending & \pending & \pending\\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\begin{table*}[!tp]
+\centering
+\caption{Peak allocated memory per device, prefill throughput in tokens per second, and decode latency in milliseconds per token. The 128K and 1M columns refer to prompt length targets.}
+\label{tab:costs}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{128K} & \multicolumn{3}{c}{1M}\\
+\cmidrule(lr){2-4}\cmidrule(l){5-7}
+Method & Peak GiB & Prefill & Decode & Peak GiB & Prefill & Decode\\
+\midrule
+Full KV & \pending & \pending & \pending & \pending & \pending & \pending\\
+Sliding window & \pending & \pending & \pending & \pending & \pending & \pending\\
+StreamingLLM & \pending & \pending & \pending & \pending & \pending & \pending\\
+H$_2$O & \pending & \pending & \pending & \pending & \pending & \pending\\
+SnapKV & \pending & \pending & \pending & \pending & \pending & \pending\\
+PyramidKV & \pending & \pending & \pending & \pending & \pending & \pending\\
+\midrule
+\method{} w/o CPT & \pending & \pending & \pending & \pending & \pending & \pending\\
+\method{} & \pending & \pending & \pending & \pending & \pending & \pending\\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\begin{table*}[!tp]
+\centering
+\caption{RULER scores by target length. The mean covers 13 tasks through 128K and 12 thereafter. We omit SQuAD at 256K and above.}
+\label{tab:allruler}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+Method & 32K & 64K & 128K & 256K & 512K & 1M\\
+\midrule
+Full KV & \pending & \pending & \pending & \pending & \pending & \pending\\
+Sliding window & \pending & \pending & \pending & \pending & \pending & \pending\\
+StreamingLLM & \pending & \pending & \pending & \pending & \pending & \pending\\
+H$_2$O & \pending & \pending & \pending & \pending & \pending & \pending\\
+SnapKV & \pending & \pending & \pending & \pending & \pending & \pending\\
+PyramidKV & \pending & \pending & \pending & \pending & \pending & \pending\\
+\midrule
+\method{} w/o CPT & \pending & \pending & \pending & \pending & \pending & \pending\\
+\method{} & \pending & \pending & \pending & \pending & \pending & \pending\\
+\bottomrule
+\end{tabular*}
+\end{table*}
+
+\subsection{InfiniteBench}
+\label{app:infinitebench}
+
+InfiniteBench~\citep{infinitebench} covers ten tasks up to 256K context length.
+Our subset omits Code.Run and Math.Calc from the original twelve tasks, as all models score near zero on these.
+We report the ten-task average, which differs from the original paper's twelve-task average.
+Three of the ten tasks---passkey, number\_string, and kv\_retrieval---are retrieval tasks that overlap with the NIAH category in RULER\@.
+We also report a seven-task generative subset that excludes these three retrieval tasks.
+
+\begin{table}[!ht]
+\centering
+\caption{InfiniteBench scores (\%) at 32K and 256K. The ten-task average includes three retrieval tasks (passkey, number\_string, kv\_retrieval) that overlap with the RULER Retrieval category. The seven-task generative subset excludes them.}
+\label{tab:infinitebench}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{10-task Avg} & \multicolumn{2}{c}{7-task Gen.} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Method & 32K & 256K & 32K & 256K \\
+\midrule
+Full KV & \pending & \pending & \pending & \pending \\
+\method{} & \pending & \pending & \pending & \pending \\
+% FILL: Add other baselines as available.
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{BABILong}
+\label{app:babilong}
+
+BABILong~\citep{babilong} requires combining evidence from multiple passages embedded in long narratives.
+We average the first five tasks.
+
+\begin{table}[!ht]
+\centering
+\caption{BABILong scores (\%) at 128K.}
+\label{tab:babilong}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lr@{}}
+\toprule
+Method & BABILong$\uparrow$ \\
+\midrule
+Full KV & \pending \\
+Sliding window & \pending \\
+StreamingLLM & \pending \\
+H$_2$O & \pending \\
+SnapKV & \pending \\
+PyramidKV & \pending \\
+\midrule
+\method{} w/o CPT & \pending \\
+\method{} & \pending \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{Perplexity}
+\label{app:ppl}
+
+We report document and book perplexity across six lengths (Table~\ref{tab:ppl}).
+The document and book corpora differ between the ${\leq}256$K and 512K/1M settings: the latter use documents of at least 1,048,576 tokens.
+The two segments must not be interpolated; the apparent drop in the 8K book perplexity anchor from 7.69 (128K setting) to 3.01 (512K setting) is an artifact of the corpus change, not an improvement.
+
+\begin{table}[!ht]
+\centering
+\caption{Perplexity ($\downarrow$) for \method{} across context lengths. The ${\leq}256$K and 512K/1M columns use different document sets and should be compared within each group, not across.}
+\label{tab:ppl}
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\toprule
+& 32K & 64K & 128K & 256K & 512K & 1M \\
+\midrule
+Docs & \pending & \pending & \pending & \pending & \pending & \pending \\
+Books & \pending & \pending & \pending & \pending & \pending & \pending \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+\subsection{LongBench v2 Stability Analysis}
+\label{app:lbv2-stability}
+
+LongBench~v2 is a 503-question four-choice benchmark with a chance floor of 25\% and a dense ceiling near 30\%, leaving a usable band of approximately five percentage points.
+To test whether the near-constant aggregate scores across lengths reflect genuine stability or coincidental cancellation, we perform a per-question paired analysis between 256K and 1M for each method.
+
+For each method, we classify every question into one of four categories:
+\emph{retained} (correct at both lengths),
+\emph{lost} (correct at 256K, wrong at 1M),
+\emph{rescued} (wrong at 256K, correct at 1M), and
+\emph{stable wrong} (wrong at both).
+Under the null hypothesis that the two lengths produce independent answers at the same accuracy, the expected number of questions that change status (lost + rescued) is $2 \times 503 \times p(1{-}p) \approx 209$ at $p{=}0.294$.
+An observed churn count well below 209 indicates that the two lengths answer the same questions correctly, supporting a stability claim.
+We report these counts for all methods, so that the difficulty-driven correlation (which all methods share) cancels in the cross-method comparison.
+% FILL: Report the actual paired counts once per-question outputs are available.
+% Also report the subset of questions whose actual input exceeds 256K tokens.
