@@ -403,6 +403,33 @@ cgroup 主机内存最大值，采样从 Fabric 启动后覆盖到最后一步�
 明细选取相同长度、预热后的记录。边界同步和跨卡统计有少量开销，不逐 decode token
 增加同步，不自动执行额外训练或评测。
 
+## BABILong 32K 回答前缀诊断
+
+在仓库根目录运行 [独立诊断](../unused/babilong_prefix.py)。每张可见 GPU 加载一份原始
+Qwen3-8B-Base，使用完整 KV，分担 QA1 和 QA2 各 100 题（每个任务的 `doc_id` 为 0–99）。
+
+```bash
+bash diag.sh --torchrun --standalone --nproc-per-node=gpu -m unused.babilong_prefix
+```
+
+保留原任务的两条例子、正文和问题，按示例格式在问题后追加一个空格和回答前缀。
+QA1 追加 `The most recent location of {person} is`，QA2 追加 `The {item} is in the`。
+人名和物品名来自问题。输入超出原评测窗口时停止，禁止截断。每题只取前缀后第一个位置的 logits。
+
+| 指标 | 计算方法 |
+| --- | --- |
+| `free_acc` | 全词表概率最高的 token 等于正确地点 token 的题目比例 |
+| `p_location` | 对每题按全词表做 softmax，求六个地点的概率和，再对题目取均值 |
+| `candidate_acc` | 正确地点在六个地点中排名第一的题目比例。另存平均名次 `mean_gold_rank` 和第 1–6 名的题数 `rank_counts` |
+
+六个地点是 bathroom、bedroom、garden、hallway、kitchen 和 office，均带一个前导空格，分别编码成一个
+token。同分取 token ID 较小者。三个指标均为 0–1 的小数，分别汇总 QA1、QA2 和全部 200 题。
+原 BABILong 评测在最多 16 个生成 token 中做忽略大小写的子串匹配，不能将两种分数的差值直接归因于前缀。
+
+结果写入 [Base 配置](../exp/qwen8b-32k/dense_niah_base.yaml) 的 `output_path` 下
+`diagnostics/babilong_prefix_32k/prefix_*.json`，包含逐题原始及加前缀后的输入哈希、首选 token、
+六个地点的概率和正确地点名次。诊断不参与原评测的结果汇总或续跑判断。
+
 ## NIAH 任务分数
 
 RULER 的 `niah_*` 任务（含 [`eval_tasks/niah_multi/`](../eval_tasks/niah_multi/) 的多针任务）按请求长度
