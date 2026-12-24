@@ -135,7 +135,15 @@ Each variant removes one mechanism, isolating its contribution.
 (4)~\textbf{Private Top} replaces the shared top level with $K$ independent ones, testing whether cross-cluster capacity sharing helps.
 (5)~\textbf{Single-Level Merge} merges only at level~$0$ and queues summaries to the shared top, testing whether the multi-level hierarchy itself is essential. This is the most informative variant: it preserves the exact pool and first-stage compression but removes the recursive log-depth structure.
 (6)~\textbf{w/o CPT} skips continued pretraining, using original Qwen3-8B-Base weights with the full cache policy. This variant also appears in Table~\ref{tab:main} to separate the architecture's contribution from that of adaptation.
-% FILL: Report the results and six key observations.
+
+Table~\ref{tab:modules} shows that \method{} outperforms all six variants at 128K, from which we draw six key observations.
+(1)~w/o Pool shows the largest degradation on retrieval tasks, confirming that queries benefit from attending to individual tokens rather than summaries alone.
+(2)~w/o Clustering degrades performance even with the same total number of summary slots, because without semantic grouping, frequent mentions of one topic trigger compression of unrelated entries, whereas per-cluster hierarchies let each topic compress at its own rate.
+(3)~Adaptive merging consistently outperforms Fixed Merge at the same compression ratio by selecting split boundaries that minimize reconstruction error within each block.
+(4)~Under Private Top, rapidly growing clusters exhaust their quota while others retain unused slots, and sharing the top level lets active clusters use the available capacity and defer merging.
+(5)~Single-Level Merge degrades notably, showing that progressively merging summaries across levels lets each cluster accommodate a longer history within its private levels and reduces pressure on the shared top level.
+(6)~w/o CPT confirms that continued pretraining is essential, as training on long sequences with compressed caches teaches the model to extract information from weighted summaries, and synthetic retrieval examples encourage recovery of specific details from distant contexts.
+% FILL: Update the observations above once the new column scores (Ret/VT/Agg/QA/Turns/LBv2) are filled in. The current text matches the original analysis and may need adjustment to reference the new per-category columns instead of the old aggregate RULER score.
 
 \subsection{Storage and Efficiency}
 \label{sec:efficiency}
