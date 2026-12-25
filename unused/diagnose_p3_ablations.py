@@ -3,7 +3,8 @@
 python -m unused.diagnose_p3_ablations
 python -m unused.diagnose_p3_ablations --root /path/to/evaluate --lengths 128k --pairs
 
-Default: inspect headers at 128K through 1M and stream paired samples at 128K.
+Default: print a pasteable summary for 128K through 1M, pairing samples at 128K.
+Use --verbose to include paths, individual tasks and raw tier counters.
 Use --pairs with no lengths for the fast header-only pass. Counts are per file:
 the long-task file also contains requests unrelated to Turns.
 """
@@ -145,7 +146,7 @@ def inspect_report(path, arm, length):
     return Report(path, h, scores, counts, tier)
 
 
-def choose(directories, arm, length):
+def choose(directories, arm, length, *, emit=print):
     """Prefer full-size task coverage to a newer smoke run. Never average different files."""
     candidates = defaultdict(list)
     for directory in directories:
@@ -153,7 +154,7 @@ def choose(directories, arm, length):
             try:
                 report = inspect_report(path, arm, length)
             except (OSError, KeyError, ValueError, TypeError) as exc:
-                print(f"SKIP {path}: {exc}")
+                emit(f"SKIP {path}: {exc}")
                 continue
             for stage, tasks in (("ruler", set(RULER)), ("long", set(LB2) | {f"niah_turns_{length}"})):
                 found = tasks.intersection(report.scores)
@@ -165,7 +166,7 @@ def choose(directories, arm, length):
     for stage, options in candidates.items():
         selected[stage] = max(options, key=lambda pair: pair[0])[1]
         if len(options) > 1:
-            print(f"NOTE {arm} {length}/{stage}: selected 1 of {len(options)} by coverage, then timestamp")
+            emit(f"NOTE {arm} {length}/{stage}: selected 1 of {len(options)} by coverage, then timestamp")
     return selected
 
 
@@ -280,7 +281,7 @@ def exact_mcnemar(up, down):
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(up, down) + 1)) / (1 << n))
 
 
-def paired_stats(full, other, length, draws, detail=False):
+def paired_stats(full, other, length, draws, detail=False, *, emit=print):
     """Task-stratified paired bootstrap. Each task retains its metric's original weight."""
     rng = np.random.default_rng(20261224)
     delta, boot = {}, {}
@@ -288,7 +289,7 @@ def paired_stats(full, other, length, draws, detail=False):
         try:
             d = differences(full[task], other[task], task)
         except ValueError as exc:
-            print(f"  SKIP {exc}")
+            emit(f"  SKIP {exc}")
             continue
         delta[task] = d
         # Sample differences by their frequencies, including fractional credit and ties.
@@ -310,51 +311,149 @@ def paired_stats(full, other, length, draws, detail=False):
     return result
 
 
-def run_length(paths, length, draws, paired):
-    arms = MODES if length == "128k" else ("Full", "A4", "A5")
-    available = {arm: choose(paths[arm], arm, length) for arm in arms}
+def tier_text(report):
+    if not report or not report.tier:
+        return "NA"
+    top = report.tier
+    rate = top["merge_fraction"]
+    merged = f"{rate:.2%}" if rate is not None else "无插入"
+    if top["merges"] and rate < 0.00005:
+        merged = "<0.01%"
+    return f"{merged}/{top['end_fill']:.1%}/{top['over_quota_ratio']:.1%}"
+
+
+def brief(length, available, comparisons, paired, problems, qa_p):
+    """Only show differences that passed the relevant checks. Never pool the two files."""
+    metrics = ("Ret", "VT", "Agg", "QA", "Turns", "R12")
+    rows = []
+    a5 = comparisons.get("A5", {})
+    deltas = [f"{m} {a5[m][0]:+.2f}" for m in metrics if m in a5]
+    mode = "配对" if paired else "仅汇总"
+    if deltas:
+        rows.append(f"{length.upper()} {mode}  " + "  ".join(deltas))
+    else:
+        rows.append(f"{length.upper()} 无可用的 A5 对照")
+    if paired and deltas:
+        if all(m in a5 for m in metrics[:5]):
+            wins = sum(a5[m][0] > 0 for m in metrics[:5])
+            higher = [m for m in metrics[:5] if a5[m][1] > 0]
+            lower = [m for m in metrics[:5] if a5[m][2] < 0]
+            size = available["A5"]["ruler"].header["cache_budget"]["persistent_cache_bytes"]
+            rows.insert(0, f"{length.upper()} 同预算 {size / 2**30:.3f} GiB，A5 有 {wins}/5 项得分更高。"
+                        f"配对区间全正 {','.join(higher) or '无'}，全负 {','.join(lower) or '无'}。")
+        ci = [f"{m}[{a5[m][1]:+.2f},{a5[m][2]:+.2f}]" for m in metrics if m in a5]
+        if "Turns" in a5:
+            _, _, _, n, up, down = a5["Turns"]
+            ci.append(f"Turns {n}篇 ↑{up} ↓{down}")
+        if qa_p is not None:
+            ci.append(f"QA McNemar p={qa_p:.3g}")
+        rows.append("  95% CI（未校正）" + " ".join(ci))
+    if length == "128k" and paired:
+        # Secondary contrasts chosen for the ablation questions, regardless of sign.
+        focus = (("A1", "Ret"), ("A1", "Turns"), ("A2", "VT"), ("A2", "Ret"),
+                 ("A3", "Ret"), ("A4", "Ret"), ("A6", "Ret"), ("A6", "QA"))
+        other = []
+        for arm, name in focus:
+            if name in comparisons[arm]:
+                point, lo, hi = comparisons[arm][name][:3]
+                other.append(f"{arm}/{name}{point:+.1f}" + ("*" if lo > 0 or hi < 0 else ""))
+        if other:
+            rows.append("  其他变体−Full（*区间不含0） " + " ".join(other))
+    if length == "128k":
+        tiers = [f"{arm} {tier_text(available[arm].get('ruler'))}" for arm in ("Full", "A4", "A5")]
+        rows.append("  RULER 顶层（合并/插入、末态占用、超额簇） " + "  ".join(tiers))
+    else:
+        top = available["A5"].get("ruler")
+        if top and top.tier:
+            rows[0] += "  A5顶层合并/插入 " + tier_text(top).split("/")[0]
     for arm, reports in available.items():
         for stage, report in reports.items():
-            show(report, arm, length, stage)
+            expected = ruler_tasks(LENGTHS[length]) if stage == "ruler" else [f"niah_turns_{length}"]
+            if any(report.counts.get(t) != 100 for t in expected):
+                problems.add(f"{stage}缺项或非100题")
+            if stage == "long":
+                n = sum(report.counts.get(t, 0) for t in LB2)
+                if n != 503 or not report.counts.keys() >= set(LB2):
+                    problems.add(f"LB2 {n}/503")
+            elif report.header.get("prompt_range", (0, 0, 0))[2]:
+                problems.add("RULER有截断")
+            if report.tier and (report.header.get("ulysses_size") or 1) > 1:
+                problems.add("顶层仅组首分片")
+    if problems:
+        rows.append("  注意 " + "、".join(sorted(problems)[:6]) + (" 等" if len(problems) > 6 else ""))
+    return rows
+
+
+def run_length(paths, length, draws, paired, verbose):
+    problems = set()
+    comparisons = defaultdict(dict)
+    qa_p = None
+
+    def emit(line):
+        if verbose:
+            print(line, flush=True)
+        if line.strip().startswith("SKIP"):
+            problems.add("有文件或样本被跳过")
+        if line.startswith("NOTE"):
+            problems.add("多份报告按覆盖率和时间选择")
+
+    arms = MODES if length == "128k" else ("Full", "A4", "A5")
+    available = {arm: choose(paths[arm], arm, length, emit=emit) for arm in arms}
+    if verbose:
+        for arm, reports in available.items():
+            for stage, report in reports.items():
+                show(report, arm, length, stage)
     if not any(available.values()):
-        print(f"{length}: no reports")
-        return False
+        reason = "没有有效报告" if problems else "未找到报告"
+        return False, [f"{length.upper()} {reason}"]
     ok = True
     for stage in ("ruler", "long"):
         full = available["Full"].get(stage)
         if not full:
-            print(f"{length}/{stage}: missing Full, cannot pair")
+            problems.add(f"缺Full/{stage}")
+            emit(f"{length}/{stage}: missing Full, cannot pair")
             ok = False
             continue
         rows = None
         for arm in list(arms)[1:]:
             other = available[arm].get(stage)
             if not other:
-                print(f"{length}/{stage}: missing {arm}")
+                problems.add(f"缺{arm}/{stage}")
+                emit(f"{length}/{stage}: missing {arm}")
                 ok = False
                 continue
             try:
                 check_pair(full, other, arm)
-                print(f"{length}/{stage} {arm} vs Full: budget OK", flush=True)
+                emit(f"{length}/{stage} {arm} vs Full: budget OK")
                 if not paired:
+                    before, after = summarize(full, length), summarize(other, length)
+                    for metric in before.keys() & after.keys():
+                        comparisons[arm][metric] = ((after[metric] - before[metric]) * 100,)
                     continue
                 if rows is None:
                     rows = scores_by_doc(full, length)
                 variant_rows = scores_by_doc(other, length)
-                stats = paired_stats(rows, variant_rows, length, draws, detail=arm == "A5")
+                stats = paired_stats(rows, variant_rows, length, draws, detail=arm == "A5", emit=emit)
+                comparisons[arm].update(stats)
                 for name, (point, lo, hi, n, up, down) in stats.items():
                     extra = ""
                     if name == "QA" and all(s in (0, 1) for data in (rows, variant_rows)
                                             for _, s in data["ruler_qa_hotpot"].values()):
-                        extra = f" exact_McNemar_p={exact_mcnemar(up, down):.5g}"
-                    print(f"  {name:18s} {point:+6.2f} [{lo:+6.2f},{hi:+6.2f}] n={n} up={up} down={down}{extra}")
+                        p = exact_mcnemar(up, down)
+                        if arm == "A5":
+                            qa_p = p
+                        extra = f" exact_McNemar_p={p:.5g}"
+                    emit(f"  {name:18s} {point:+6.2f} [{lo:+6.2f},{hi:+6.2f}] n={n} up={up} down={down}{extra}")
                 if not summarize(full, length).keys() <= stats.keys() or not stats:
-                    print("  INCOMPLETE paired metrics")
+                    problems.add(f"{arm}/{stage}配对不全")
+                    emit("  INCOMPLETE paired metrics")
                     ok = False
             except (ValueError, KeyError, TypeError, OSError) as exc:
-                print(f"  SKIP {arm} vs Full {stage}: {exc}")
+                reason = "配置或预算不符" if str(exc).startswith("missing or mismatched") else "样本异常"
+                problems.add(f"{arm}/{stage}{reason}")
+                emit(f"  SKIP {arm} vs Full {stage}: {exc}")
                 ok = False
-    return ok
+    return ok, brief(length, available, comparisons, paired, problems, qa_p)
 
 
 def main(argv=None):
@@ -363,17 +462,24 @@ def main(argv=None):
     parser.add_argument("--lengths", nargs="+", choices=LENGTHS, default=["128k", "256k", "512k", "1m"])
     parser.add_argument("--pairs", nargs="*", choices=LENGTHS, default=["128k"], help="lengths to stream for pairing")
     parser.add_argument("--draws", type=int, default=5000)
+    parser.add_argument("--verbose", action="store_true", help="show full diagnostics before the summary")
     args = parser.parse_args(argv)
     if args.draws < 100:
         parser.error("--draws must be >= 100")
     paths = locations(args.root)
-    print("Search roots:", *dict.fromkeys(str(d.parent) for dirs in paths.values() for d in dirs))
-    print("Variant minus Full, pp [paired 95% bootstrap CI, unadjusted]. up/down = documents with higher/lower scores.")
-    print("R12 = 12 common RULER tasks. R13 adds SQuAD. QA = HotpotQA. LB2 = sample-weighted.")
-    status = [run_length(paths, name, args.draws, name in args.pairs) for name in args.lengths]
-    if not all(status):
-        print("INCOMPLETE: review missing files or unpaired results above.")
-    return 0 if all(status) else 1
+    if args.verbose:
+        print("Search roots:", *dict.fromkeys(str(d.parent) for dirs in paths.values() for d in dirs))
+        print("Variant minus Full, pp [paired 95% bootstrap CI, unadjusted]. up/down = documents with higher/lower scores.")
+        print("R12 = 12 common RULER tasks. R13 adds SQuAD. QA = HotpotQA. LB2 = sample-weighted.")
+    results = [run_length(paths, name, args.draws, name in args.pairs, args.verbose) for name in args.lengths]
+    complete = all(ok for ok, _ in results)
+    print("=== P3 消融摘要 | A5 (Flat Merge) − Full，单位 pp，R12 为共同 12 项 ===")
+    for _, lines in results:
+        print(*lines, sep="\n")
+    if not complete:
+        print("INCOMPLETE 部分结果缺失或未通过核验，详见 --verbose")
+    print("=== 摘要结束 ===")
+    return 0 if complete else 1
 
 
 if __name__ == "__main__":

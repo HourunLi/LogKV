@@ -44,7 +44,7 @@ def test_read_and_pair_full_run(tmp_path, capsys):
     for arm in diag.MODES:
         for stage in ("ruler", "long"):
             write_report(tmp_path, arm, stage, old=arm == "Full")
-    assert diag.main(["--root", str(tmp_path), "--lengths", "128k", "--draws", "100"]) == 0
+    assert diag.main(["--root", str(tmp_path), "--lengths", "128k", "--draws", "100", "--verbose"]) == 0
     out = capsys.readouterr().out
     assert "INCOMPLETE" not in out and "SKIP" not in out
     assert "top_tier unavailable (not zero)" in out and '"end_fill": 1.0' in out
@@ -137,7 +137,49 @@ def test_longer_lengths_header_only(tmp_path, capsys):
     for arm in ("Full", "A4", "A5"):
         for stage in ("ruler", "long"):
             write_report(tmp_path, arm, stage, length="512k")
-    assert diag.main(["--root", str(tmp_path), "--lengths", "512k", "--pairs"]) == 0
+    assert diag.main(["--root", str(tmp_path), "--lengths", "512k", "--pairs", "--verbose"]) == 0
     out = capsys.readouterr().out
     assert "R12=" in out and "R13=" not in out
     assert "up=" not in out and "budget OK" in out
+
+
+def test_default_summary_is_short_and_has_no_paths(tmp_path, capsys):
+    for length in ("128k", "256k", "512k", "1m"):
+        for arm in (diag.MODES if length == "128k" else ("Full", "A4", "A5")):
+            for stage in ("ruler", "long"):
+                write_report(tmp_path, arm, stage, length=length)
+    assert diag.main(["--root", str(tmp_path), "--draws", "100"]) == 0
+    out = capsys.readouterr().out
+    assert len(out.splitlines()) <= 15 and str(tmp_path) not in out
+    assert "A5 有 4/5 项得分更高" in out and "QA McNemar p=1" in out
+    assert "128K 配对" in out and "Ret +25.00" in out and "Turns 4篇 ↑4 ↓0" in out
+    assert "A2/VT" in out and "Full NA" in out and "A5 0.65%/100.0%/0.0%" in out
+    assert "512K 仅汇总" in out and "LB2 80/503" in out and "非100题" in out
+    assert "niah_single_1" not in out
+
+
+def test_summary_does_not_display_rejected_comparison(tmp_path, capsys):
+    for arm in ("Full", "A4", "A5"):
+        path = write_report(tmp_path, arm, length="256k")
+        write_report(tmp_path, arm, "long", length="256k")
+    data = json.loads(path.read_text())
+    data["cache_budget"]["persistent_cache_bytes"] += 1
+    path.write_text(json.dumps(data, indent=2))
+    assert diag.main(["--root", str(tmp_path), "--lengths", "256k"]) == 1
+    out = capsys.readouterr().out
+    assert "配置或预算不符" in out and "Ret +" not in out and "Turns +25.00" in out
+    assert "INCOMPLETE" in out
+
+
+def test_summary_does_not_infer_wins_when_pairing_fails(tmp_path, capsys):
+    for arm in diag.MODES:
+        for stage in ("ruler", "long"):
+            path = write_report(tmp_path, arm, stage)
+            if arm == "A5" and stage == "ruler":
+                report = json.loads(path.read_text())
+                report["results"]["samples"]["niah_single_1"][0]["prompt_hash"] = "wrong"
+                path.write_text(json.dumps(report, indent=2))
+    assert diag.main(["--root", str(tmp_path), "--lengths", "128k", "--draws", "100"]) == 1
+    out = capsys.readouterr().out
+    assert "A5/ruler配对不全" in out and "项得分更高" not in out
+    assert "Ret[" not in out and "Turns[" in out
