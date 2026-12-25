@@ -111,18 +111,18 @@ The NIAH Turns column averages four turns. Within a session, accuracy is roughly
 \label{tab:modules}
 \small
 \setlength{\tabcolsep}{3pt}
-\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrrr@{}}
+\begin{tabular*}{\columnwidth}{@{\extracolsep{\fill}}lrrrrr@{}}
 \toprule
-Variant & Ret.$\uparrow$ & VT$\uparrow$ & Agg.$\uparrow$ & QA$\uparrow$ & Turns$\uparrow$ & LB~v2$\uparrow$ \\
+Variant & Ret.$\uparrow$ & VT$\uparrow$ & Agg.$\uparrow$ & QA$\uparrow$ & Turns$\uparrow$ \\
 \midrule
-\textbf{\method{}} & 49.5 & 93.4 & 45.4 & 20.0 & 40.0 & 29.4 \\
+\textbf{\method{}} & 49.5 & 93.4 & 45.4 & 20.0 & 40.0 \\
 \midrule
-w/o Pool           & 27.0 & 95.6 & 41.8 & 15.0 & 18.0 & 30.0 \\
-w/o Cluster        & 36.0 & 38.0 & 43.2 & 18.0 & 30.0 & 31.8 \\
-Fixed Merge        & 44.7 & 95.4 & 44.9 & 20.0 & 36.2 & 30.8 \\
-Private Top        & 48.8 & 93.8 & 45.5 & 22.0 & 41.5 & 30.2 \\
-Flat Merge         & 52.0 & 94.8 & 45.8 & 24.0 & 48.2 & 32.2 \\
-w/o CPT            & 42.6 & 94.8 & 38.5 & 28.0 & 39.0 & 29.0 \\
+w/o Pool           & 27.0 & 95.6 & 41.8 & 15.0 & 18.0 \\
+w/o Cluster        & 36.0 & 38.0 & 43.2 & 18.0 & 30.0 \\
+Fixed Merge        & 44.7 & 95.4 & 44.9 & 20.0 & 36.2 \\
+Private Top        & 48.8 & 93.8 & 45.5 & 22.0 & 41.5 \\
+Flat Merge         & 52.0 & 94.8 & 45.8 & 24.0 & 48.2 \\
+w/o CPT            & 42.6 & 94.8 & 38.5 & 28.0 & 39.0 \\
 \bottomrule
 \end{tabular*}
 \end{table}
@@ -143,7 +143,9 @@ Table~\ref{tab:modules} shows that \method{} outperforms all six variants at 128
 (4)~Under Private Top, rapidly growing clusters exhaust their quota while others retain unused slots, and sharing the top level lets active clusters use the available capacity and defer merging.
 (5)~Flat Merge degrades notably, showing that progressively merging summaries across levels lets each cluster accommodate a longer history within its private levels and reduces pressure on the shared top level.
 (6)~w/o CPT confirms that continued pretraining is essential, as training on long sequences with compressed caches teaches the model to extract information from weighted summaries, and synthetic retrieval examples encourage recovery of specific details from distant contexts.
-% FILL: Update the observations above once the new column scores (Ret/VT/Agg/QA/Turns/LBv2) are filled in. The current text matches the original analysis and may need adjustment to reference the new per-category columns instead of the old aggregate RULER score.
+% FILL: The observations above are the original analysis and do not match the filled scores
+% (Ret/VT/Agg/QA/Turns). Rewrite once the merge-depth diagnostic settles whether the private
+% levels saturate at 128K. LongBench v2 is excluded: all seven variants fall within its noise.
 
 \subsection{Storage and Efficiency}
 \label{sec:efficiency}
