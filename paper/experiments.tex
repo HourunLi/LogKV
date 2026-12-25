@@ -118,7 +118,7 @@ Variant & Ret.$\uparrow$ & VT$\uparrow$ & Agg.$\uparrow$ & QA$\uparrow$ & Turns$
 \textbf{\method{}} & \pending & \pending & \pending & \pending & \pending & \pending \\
 \midrule
 w/o Pool           & \pending & \pending & \pending & \pending & \pending & \pending \\
-w/o Clustering     & \pending & \pending & \pending & \pending & \pending & \pending \\
+w/o Cluster     & \pending & \pending & \pending & \pending & \pending & \pending \\
 Fixed Merge        & \pending & \pending & \pending & \pending & \pending & \pending \\
 Private Top        & \pending & \pending & \pending & \pending & \pending & \pending \\
 Flat Merge & \pending & \pending & \pending & \pending & \pending & \pending \\
@@ -130,7 +130,7 @@ w/o CPT            & \pending & \pending & \pending & \pending & \pending & \pen
 We evaluate six ablated variants at 128K, all within the same byte budget as the full configuration (Table~\ref{tab:modules}).
 All variants except w/o CPT share the adapted \method{} checkpoint; each removes one mechanism, isolating its contribution.
 (1)~\textbf{w/o Pool} removes the dynamic exact pool ($P{=}0$) and reallocates its bytes to the hierarchy, testing whether queries benefit from attending to individual tokens rather than summaries alone.
-(2)~\textbf{w/o Clustering} removes semantic clustering ($K{=}1$), testing whether per-topic compression hierarchies improve over a single shared one.
+(2)~\textbf{w/o Cluster} removes semantic clustering ($K{=}1$), testing whether per-topic compression hierarchies improve over a single shared one.
 (3)~\textbf{Fixed Merge} replaces adaptive merging with fixed $2{\mid}2$ pairwise splits, testing whether data-dependent split selection matters.
 (4)~\textbf{Private Top} replaces the shared top level with $K$ independent ones, testing whether cross-cluster capacity sharing helps.
 (5)~\textbf{Flat Merge} merges only at level~$0$ and queues summaries to the shared top, testing whether the multi-level hierarchy itself is essential. This is the most informative variant: it preserves the exact pool and first-stage compression but removes the recursive log-depth structure.
@@ -138,7 +138,7 @@ All variants except w/o CPT share the adapted \method{} checkpoint; each removes
 
 Table~\ref{tab:modules} shows that \method{} outperforms all six variants at 128K, from which we draw six key observations.
 (1)~w/o Pool shows the largest degradation on retrieval tasks, confirming that queries benefit from attending to individual tokens rather than summaries alone.
-(2)~w/o Clustering degrades performance even with the same total number of summary slots, because without semantic grouping, frequent mentions of one topic trigger compression of unrelated entries, whereas per-cluster hierarchies let each topic compress at its own rate.
+(2)~w/o Cluster degrades performance even with the same total number of summary slots, because without semantic grouping, frequent mentions of one topic trigger compression of unrelated entries, whereas per-cluster hierarchies let each topic compress at its own rate.
 (3)~Adaptive merging consistently outperforms Fixed Merge at the same compression ratio by selecting split boundaries that minimize reconstruction error within each block.
 (4)~Under Private Top, rapidly growing clusters exhaust their quota while others retain unused slots, and sharing the top level lets active clusters use the available capacity and defer merging.
 (5)~Flat Merge degrades notably, showing that progressively merging summaries across levels lets each cluster accommodate a longer history within its private levels and reduces pressure on the shared top level.
