@@ -146,6 +146,33 @@ def test_single_stage_keeps_first_split_and_forwards_oldest_summaries(device):
 
 
 @torch.inference_mode()
+def test_private_recursion_precedes_shared_tier_pressure():
+    # One active cluster, three private pages of four rows, 16 shared slots.
+    full, single = (cache_for(**P3, ablation=mode) for mode in ("none", "single_stage"))
+    full.tier_insertions = single.tier_insertions = 0
+    block = block128([0] * 100, "cpu")
+    start = 0
+    for stop, full_counts, single_counts in [
+        (20, (0, 0), (0, 0)),
+        (36, (2, 0), (8, 0)),
+        (60, (8, 0), (20, 4)),
+        (100, (18, 2), (40, 24)),
+    ]:
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        for cache, expected in ((full, full_counts), (single, single_counts)):
+            cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
+            stats = tier_stats([cache])
+            assert (stats["insertions"], stats["merges"]) == expected
+            assert cache.level_w.sum() == stop
+            assert cache.level_sum_wp.sum() == sum(range(stop))
+        if stop == 20:
+            # Same empty top tier, but two recursively merged rows vs four first-stage rows.
+            assert full.level_w[0, 0, 0, 2].tolist() == [4, 4, 0, 0]
+            assert single.level_w[0, 0, 0, 2].tolist() == [2, 2, 2, 2]
+        start = stop
+
+
+@torch.inference_mode()
 def test_ablation_prefill_decode_conservation_and_default_parity():
     torch.manual_seed(53)
     model = GPT(Config(block_size=128, n_layer=2, n_embd=64, n_head=2, head_size=128, n_query_groups=2,
