@@ -34,11 +34,22 @@ def training(tmp_path):
         _CHECKPOINT_META_FILENAME="checkpoint_meta.yaml", _STEP_CHECKPOINT_RE=re.compile(r"step_\d+"),
         fabric=fabric, checkpoint_dir=tmp_path, tok_dir=tmp_path, save_path=tmp_path / "run",
         config_obj={}, asdict=dict, global_step=400, data_epoch=1, max_steps=2000, num_epochs=1,
-        dense_recipe={"selection_size": 16000}, state={"model": torch.ones(2), "optimizer": {"step": 400}},
+        dense_recipe={"selection_size": 16000}, dense_flash_probe=False,
+        state={"model": torch.ones(2), "optimizer": {"step": 400}},
     )
     exec(compile(ast.Module(nodes, []), "demo.py", "exec"), scope)
     pair = compile(ast.Module(interval.body, []), "demo.py", "exec")
     return scope, lambda: exec(pair, scope)
+
+
+def test_smoke_only_saves_evaluation_weights(training):
+    scope, _ = training
+    scope.update(dense_flash_probe=True, model=scope["state"]["model"], max_steps=1)
+    root = scope["save_path"]
+    scope["_save_training_checkpoint"](root, global_step=1, data_epoch=1, finished=True, kind="final", atomic_model=True)
+    assert scope["_checkpoint_is_ready"](root / "lit_model.pth")
+    saved = torch.load(root / "lit_model.pth", weights_only=True)
+    torch.testing.assert_close(saved, {"model": scope["model"]})
 
 
 @pytest.mark.parametrize("reject_rename", [False, True])

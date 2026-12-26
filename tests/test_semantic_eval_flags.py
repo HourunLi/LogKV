@@ -56,6 +56,11 @@ def test_ulysses_yamls_pass_parallelism_and_outer_prefill_to_eval():
         args = _eval_arguments(config, "eval.sh")
         size, chunk = ("8", "0") if config.stem == "eval_ulysses_k48" else ("1", "32768")
         assert args[args.index("--ulysses_size") + 1] == size, config.name
+        if config.stem == "eval_ulysses_dense_smoke":
+            # Dense selects its own prefill size from the current length.
+            assert args[args.index("--log_kv_dense_mode") + 1] == "true"
+            assert "--eval_prefill_chunk" not in args
+            continue
         assert args[args.index("--eval_prefill_chunk") + 1] == chunk, config.name
 
 

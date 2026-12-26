@@ -37,6 +37,7 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         expected_batch = {
             "arc_ulysses_256k_dense.yaml": 8,
             "arc_ulysses_256k_dense_smoke.yaml": 1,
+            "eval_ulysses_dense_smoke.yaml": 1,
             "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
             "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml": 8,
             "arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml": 2,
@@ -89,10 +90,31 @@ def test_dense_ulysses_matches_p3_training_and_isolates_smoke():
         "global_batch_size": 1,
         "max_steps": 1,
         "auto_resume": False,
-        "save_ckpt": False,
+        "save_ckpt": True,
         "enable_tensorboard": False,
         "smoke_memory_log": True,
+        "dense_flash_probe": True,
+        "post_train_eval_config": "eval_ulysses_dense_smoke.yaml",
+        "eval_suites": ["turns"],
     }
+
+
+def test_dense_smoke_evaluates_saved_weights_with_per_length_yarn():
+    from long_eval_plan import plan
+
+    train = resolve(QWEN8B / "arc_ulysses_256k_dense_smoke.yaml")
+    evaluation = resolve(QWEN8B / train["post_train_eval_config"])
+    assert evaluation["save_path"] == train["save_path"]
+    assert evaluation["eval_tag"] == "dense_smoke" and evaluation["log_kv_dense_mode"]
+    assert evaluation["ulysses_size"] == evaluation["long_limit"] == 1
+    assert evaluation["eval_main"] is False
+    assert evaluation["benchmark"] == evaluation["niah_benchmark"] == "none"
+    passes = plan(",".join(evaluation["eval_lengths"]), ",".join(evaluation["eval_suites"]),
+                  base_overrides=evaluation["config_overrides"])
+    assert [p["main"] for p in passes] == [["niah_turns_32k"], ["niah_turns_128k"], ["niah_turns_256k"]]
+    assert all(not p["niah"] for p in passes)
+    rope = [p["config_overrides"]["rope_adjustments"] for p in passes]
+    assert rope[0] is None and [r["factor"] for r in rope[1:]] == [4, 8]
 
 
 def test_a6_uses_base_weights_and_preserves_full_p3_inference():

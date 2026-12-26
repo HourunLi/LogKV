@@ -160,10 +160,10 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 
 ### Qwen3-8B-Base 256K Dense CPT
 
-在 ModelArts 的 `Ulysses` 仓库根目录，每个节点执行一次对应命令。两个入口只训练，使用现有 `torch218`，关闭 TensorBoard，按步写入 `training_metrics.jsonl`。
+在 ModelArts 的 `Ulysses` 仓库根目录，每个节点执行一次对应命令。两个入口都使用现有 `torch218`，关闭 TensorBoard，按步写入 `training_metrics.jsonl`。正式入口只训练。
 
 ```bash
-# 单机 8 张 A800，验证一条完整 256K 序列的前向、反向和 AdamW 更新
+# 单机 8 张 A800，比较 Flash 复用前后并更新一次，然后评测 32K、128K 和 256K
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_dense_smoke.yaml
 
 # 8 节点 × 8 张 A800，正式训练 2,000 步
@@ -176,7 +176,15 @@ bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_dense.yaml
 正式训练每 8 卡处理一条完整序列，8 组并行，每步 2,097,152 个输入 token，共 4,194,304,000 个。
 使用 BF16、FSDP FULL_SHARD、逐层激活检查点和分块交叉熵。CUDA 上完整因果 GQA 仅允许 Flash SDPA，后端不可用时会报错。
 
-Smoke 取正式序列的第一条，输出到 `ckpt-logKV/qwen8b-256k-ulysses-dense-smoke`，记录主机和显存峰值，不保存权重。
+Smoke 每次从 Base 开始，只取正式序列的第一条。先预热一次前向和反向，再用同一条 256K 样本和相同权重分别测量常规重算与 Flash 输出复用。
+每次测量前清空梯度，只有最后一轮梯度用于唯一一次 AdamW 更新。若估算余量不足或检查点不支持复用，会告警并沿用常规重算的梯度。
+在 `ckpt-logKV/qwen8b-256k-ulysses-dense-smoke/training_metrics.jsonl` 的最后一行查看 `dense_flash_probe`。
+`baseline` 与 `reuse` 含最慢卡的前反向秒数、全局吞吐、GPU 分配和预留峰值、容器内存分段采样峰值、损失及梯度范数。
+成功复用时 `reuse.saved` 与 `reuse.reused` 均为 36，`speedup` 只比较两次前反向。跳过时记录 `skipped`，不计算加速比。
+常规训练步计时只计一次取数、最终前反向和一次更新。单次对照未覆盖 64 卡稳态吞吐。
+
+Smoke 只保存更新后的模型权重和配置，供单卡 Dense 评测。每档只运行一条 `niah_turns`，不跑 main。
+结果位于该目录的 `evaluate/dense_smoke/long32k`、`long128k`、`long256k`。重复启动会重写 smoke 权重，不要同时运行多个 smoke。
 正式训练每 400 步保存一次，最终权重位于 `ckpt-logKV/qwen8b-256k-ulysses-dense/lit_model.pth`。
 中断后用原命令续训，恢复时会核对 `checkpoint_meta.yaml` 中的 Dense 训练参数、LitData 索引和选块哈希。
 
@@ -186,7 +194,7 @@ Smoke 取正式序列的第一条，输出到 `ckpt-logKV/qwen8b-256k-ulysses-de
 正式作业每次启动或恢复后先跑两步常规重算，让 AdamW 状态完成分配。第 2 步结束时，取所有卡中最小的估算显存余量。
 若余量至少是全部 Flash 输出及反向所需 log-sum-exp 存储量的两倍，且逐层检查点支持选择性重算，
 则从第 3 步开始保留这些张量，省去反向时的 Flash 前向重算。当前 36 层共约 9.14 GiB/卡，触发阈值约 18.28 GiB。
-一步 smoke 只覆盖常规重算路径。实际峰值还受 CUDA 工作区、通信和分配器影响。
+Smoke 在首次更新前额外为两份 AdamW 动量预留空间。实际峰值还受 CUDA 工作区、通信和分配器影响。
 
 在 `training_metrics.jsonl` 中查看 `train/flash_reuse_layers`（0 或 36）、`train/step_time_s`、`train/tokens_per_sec`、
 `train/peak_memory_reserved_bytes` 和 `train/min_estimated_cuda_headroom_bytes`。Linux cgroup 可读时，

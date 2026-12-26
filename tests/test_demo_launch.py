@@ -112,9 +112,17 @@ def test_resave_tokenizer_from_latest_checkpoint(tmp_path):
 
 
 @pytest.mark.parametrize("smoke,step,expected,interrupted", [
-    (True, None, 0, False), (False, 400, 1, False), (False, 2000, 0, False), (False, 2000, 1, True),
+    (True, 1, 0, False), (True, None, 1, False), (True, "failed", 17, False), (True, 2, 1, False),
+    (False, 400, 1, False), (False, 2000, 0, False), (False, 2000, 1, True),
 ])
-def test_dense_ulysses_launcher_checks_data_and_stops_before_eval(tmp_path, smoke, step, expected, interrupted):
+def test_dense_ulysses_launcher_checks_data_and_evaluates_only_fresh_smoke(tmp_path, smoke, step, expected, interrupted):
+    if smoke:
+        (tmp_path / "lit_model.pth").write_bytes(b"old")
+        (tmp_path / "checkpoint_meta.yaml").write_text("global_step: 1\nfinished: true\ndense_ulysses: {selection_size: 16000}\n")
+    (tmp_path / "eval.sh").write_text(
+        'test -z "$EVAL_LENGTHS$EVAL_MAIN$LIMIT$MAIN_ONLY" || exit 97\n'
+        'echo RUN_EVAL "$1" "$EVAL_CHECKPOINT_DIR" "$GPUS_PER_NODE" "$LITGPT_EXPECTED_WORLD_SIZE" "$EVAL_SUITES"\n'
+    )
     if interrupted:
         (tmp_path / ".dense_checkpoint_in_progress").write_text("saving")
         (tmp_path / "lit_model.pth").write_bytes(b"incomplete")
@@ -122,6 +130,7 @@ def test_dense_ulysses_launcher_checks_data_and_stops_before_eval(tmp_path, smok
     source = (ROOT / "majob.sh").read_text()
     config = "arc_ulysses_256k_dense" + ("_smoke" if smoke else "") + ".yaml"
     settings = source[source.index("LAUNCH_SETTINGS="):source.index('eval SAVE_DIR=')]
+    settings += source[source.index("read -r LOG_KV_B"):source.index("check_tensorboard()")]
     checks = source[source.index("checkpoint_exists()"):source.index("has_tokenizer()")]
     stage = source[source.index("check_cpt_dataset()"):source.index("BARRIER_DIR=")]
     # Use real inherited settings and completion checks, substituting GPU training and the data probe.
@@ -129,14 +138,14 @@ def test_dense_ulysses_launcher_checks_data_and_stops_before_eval(tmp_path, smok
 CONFIG_FILE=$1
 SAVE_DIR=$2
 PYTHON_BIN=$3
-SAVE_CKPT=$4
-MAX_STEPS=$5
-SAVED_STEP=$6
-TRAIN_ONLY=true
+SAVED_STEP=$4
 BENCHMARKS=debug
-ENABLE_TENSORBOARD=false
 NODE_RANK=0
+NUM_NODES=1
+GPUS_PER_NODE=8
+export LITGPT_EXPECTED_WORLD_SIZE=8
 """ + settings + checks + """
+SMOKE_MEMORY_LOG=false
 checkpoint_step_label() { echo checking; }
 ensure_checkpoint_tokenizer() { return 0; }
 sleep() { :; }
@@ -145,8 +154,11 @@ probe() {
         grep -q 'dataset.select_cpt_blocks' || return 1
         echo "CHECK_DATA $4"
     elif [ "$2" = torch.distributed.run ]; then
-        echo RUN_TRAINING
+        echo RUN_TRAINING "$GPUS_PER_NODE" "$LITGPT_EXPECTED_WORLD_SIZE"
+        if [ "$SAVED_STEP" = failed ]; then return 17; fi
+        if [ "$SAVED_STEP" = None ]; then return 0; fi
         if [ "$SAVE_CKPT" = true ]; then
+            if [ "$MAX_STEPS" = 1 ]; then rm "$SAVE_DIR/.dense_checkpoint_in_progress" || return 98; fi
             echo weights > "$SAVE_DIR/lit_model.pth"
             printf 'global_step: %s\\nfinished: true\\ndense_ulysses: {selection_size: 16000}\\n' "$SAVED_STEP" > "$SAVE_DIR/checkpoint_meta.yaml"
         fi
@@ -157,13 +169,16 @@ probe() {
 PYTHON_BIN=probe
 """ + stage + "exit 98"
     run = subprocess.run(["bash", "-c", shell, "majob.sh", str(ROOT / "exp/qwen8b-32k" / config),
-                          str(tmp_path), sys.executable, str(not smoke).lower(), "1" if smoke else "2000", str(step)],
-                         capture_output=True, text=True,
-                         env={**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"})
+                          str(tmp_path), sys.executable, str(step)], cwd=tmp_path, capture_output=True, text=True,
+                         env={**os.environ, "EVAL_SUITES": "ruler", "EVAL_LENGTHS": "1m", "MAIN_ONLY": "1",
+                              "EVAL_MAIN": "1", "LIMIT": "100", "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"})
     assert run.returncode == expected, run.stdout + run.stderr
-    assert "CHECK_DATA train\nRUN_TRAINING" in run.stdout
-    assert ("CHECK_DATA verify" in run.stdout) == (not smoke and expected == 0)
-    assert ("本次只训练" in run.stdout) == (expected == 0)
+    assert "CHECK_DATA train\nRUN_TRAINING 8 8" in run.stdout
+    assert ("CHECK_DATA verify" in run.stdout) == (expected == 0)
+    assert ("本次只训练" in run.stdout) == (not smoke and expected == 0)
+    eval_config = ROOT / "exp/qwen8b-32k/eval_ulysses_dense_smoke.yaml"
+    evaluations = [line for line in run.stdout.splitlines() if line.startswith("RUN_EVAL")]
+    assert evaluations == ([f"RUN_EVAL {eval_config} {tmp_path} 1 1 turns"] if smoke and expected == 0 else [])
 
 
 def test_dense_completed_checkpoint_rechecks_recipe_and_weight_size(tmp_path, monkeypatch):
@@ -218,7 +233,7 @@ def test_semantic_fast_enables_auto_resume():
 @pytest.mark.parametrize('smoke_memory_log', [False, True])
 def test_majob_preserves_training_failure_before_output_check(tmp_path, status, artifact, expected, smoke_memory_log):
     source = (ROOT / 'majob.sh').read_text()
-    stage = source[source.index('if checkpoint_exists "${SAVE_DIR}/lit_model.pth" && checkpoint_finished; then'):
+    stage = source[source.index('if [ "${DENSE_SMOKE}" != true ] && checkpoint_exists'):
                    source.index('BARRIER_DIR=')]
     shell = f'TEST_TRAIN_STATUS={status}\nSMOKE_MEMORY_LOG={str(smoke_memory_log).lower()}\n' + '''
 CONFIG_FILE="config with spaces.yaml"

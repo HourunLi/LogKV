@@ -1,6 +1,6 @@
 """Read host memory charged to the training container (all its local ranks)."""
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 
 def memory_scope(proc=Path("/proc/self")):
@@ -56,6 +56,8 @@ class ContainerMemory:
         self.kernel_peak = (self.scope / self.peak).is_file()
         self.high = 0
         self.run_high = 0
+        self.window_high = 0
+        self.lock = Lock()
         self.done = Event()
         self.sample()
         print(f"Host memory cgroup={self.scope} limit_bytes={self.limit} "
@@ -64,11 +66,14 @@ class ContainerMemory:
         self.worker = Thread(target=self.monitor, daemon=True)
         self.worker.start()
 
-    def sample(self):
-        current = int((self.scope / self.current).read_text())
-        self.run_high = max(self.run_high, current)
-        peak = int((self.scope / self.peak).read_text()) if self.kernel_peak else current
-        self.high = max(self.high, peak)
+    def sample(self, *, reset_window=False):
+        with self.lock:
+            current = int((self.scope / self.current).read_text())
+            self.window_high = current if reset_window else max(self.window_high, current)
+            self.run_high = max(self.run_high, current)
+            peak = int((self.scope / self.peak).read_text()) if self.kernel_peak else current
+            self.high = max(self.high, peak)
+            return self.window_high
 
     def monitor(self):
         seconds = 0

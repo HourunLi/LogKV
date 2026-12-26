@@ -9,6 +9,10 @@ expected_world_size: 8
 global_batch_size: 1
 max_steps: 1
 auto_resume: false
-save_ckpt: false
+save_ckpt: true
 enable_tensorboard: false
 smoke_memory_log: true
+dense_flash_probe: true
+
+post_train_eval_config: eval_ulysses_dense_smoke.yaml
+eval_suites: [turns]

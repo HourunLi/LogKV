@@ -1,5 +1,11 @@
+import ast
 from copy import deepcopy
+import json
+import math
+from pathlib import Path
+import time
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -8,6 +14,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from litgpt.config import Config
 from litgpt.dense_checkpoint import enable_flash_reuse, flash_result_bytes
+from litgpt.log_kv_timing import logkv_begin_step, logkv_take_host_stats, logkv_timed
 from litgpt.model import Block, GPT
 
 
@@ -52,3 +59,49 @@ def test_checkpoint_reuses_only_flash_results_with_sufficient_memory(device):
     normal = run(2 * cost - 1)
     reuse = run(2 * cost)
     torch.testing.assert_close(reuse, normal, rtol=0 if device == "cpu" else .02, atol=0 if device == "cpu" else 1e-4)
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_smoke_keeps_a_single_backward_for_adam(wrapped):
+    # Load the actual probe without initializing demo.py's BF16 global defaults or dataset dependencies.
+    tree = ast.parse((Path(__file__).parents[1] / "demo.py").read_text())
+    nodes = [n for n in tree.body if getattr(n, "name", "") in ("_probe_dense_flash", "_training_speed_metrics")]
+    scope = dict(torch=torch, time=time, math=math, json=json, Block=Block,
+                 logkv_begin_step=logkv_begin_step, logkv_take_host_stats=logkv_take_host_stats)
+    exec(compile(ast.Module(nodes, []), "demo.py", "exec"), scope)
+    cfg = Config.from_name("Qwen3-8B-Base", n_layer=2, block_size=32, n_embd=64, head_size=32,
+                           n_head=2, n_query_groups=2, intermediate_size=96, vocab_size=64, padded_vocab_size=64)
+    model = GPT(cfg).float()
+    if wrapped:
+        apply_activation_checkpointing(model, check_fn=lambda m: isinstance(m, Block))
+    tokens = torch.arange(32).unsqueeze(0)
+    optim = torch.optim.AdamW(model.parameters())
+    fabric = Mock(device=torch.device("cpu"), world_size=1, global_rank=0)
+    fabric.all_reduce.side_effect = lambda value, reduce_op: value
+    monitor = Mock()
+    monitor.sample.side_effect = [100, 300, 100, 200]
+    passes = []
+
+    def run():
+        assert not optim.state and all(p.grad is None for p in model.parameters())
+        loss = model(tokens).float().square().mean()
+        loss.backward()
+        passes.append([p.grad.clone() for p in model.parameters()])
+        return loss.item()
+
+    logkv_begin_step()
+    with logkv_timed("data"):
+        pass
+    _, layers, info, data, _ = scope["_probe_dense_flash"](fabric, model, optim, cfg, monitor, run)
+    logkv_take_host_stats()
+    assert data["data_n"] == 1 and len(passes) == (3 if wrapped else 2)
+    assert info["baseline"]["host_sampled_peak_bytes"] == 300
+    if wrapped:
+        assert layers == info["reuse"]["saved"] == info["reuse"]["reused"] == 2
+        assert info["reuse"]["host_sampled_peak_bytes"] == 200
+        assert info["speedup"] > 0
+    else:
+        assert not layers and "skipped" in info and "speedup" not in info
+    torch.testing.assert_close([p.grad for p in model.parameters()], passes[0], atol=0, rtol=0)
+    optim.step()
+    assert all(state["step"].item() == 1 for state in optim.state.values())

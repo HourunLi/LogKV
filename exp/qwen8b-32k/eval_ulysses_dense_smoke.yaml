@@ -1,0 +1,8 @@
+config: arc_ulysses_256k_dense_smoke.yaml
+eval_tag: dense_smoke
+ulysses_size: 1
+eval_main: false
+eval_lengths: [32k, 128k, 256k]
+long_limit: 1
+# Clear the checkpoint's 8x YaRN at 32K. Longer passes set their own factor.
+config_overrides: {rope_adjustments: null}

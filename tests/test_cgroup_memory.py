@@ -31,6 +31,10 @@ def test_container_memory(tmp_path, monkeypatch, capsys, version):
     assert f"{usage}: 40" in output and f"{events}: oom_kill 2" in output
     monitor = ContainerMemory()
     (mount / usage).write_text("60")
+    assert monitor.sample() == 60
+    (mount / usage).write_text("30")
+    assert monitor.sample(reset_window=True) == 30
+    assert monitor.sample() == 30
     assert monitor.finish() == {"train/container_memory_limit_bytes": 100,
                                 "train/container_host_peak_bytes": 60 if v2 else 80,
                                 "train/container_host_sampled_run_peak_bytes": 60,

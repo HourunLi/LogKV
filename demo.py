@@ -132,6 +132,79 @@ def _training_speed_metrics(fabric, *, elapsed_s: float, tokens: int, samples: i
     return metrics
 
 
+def _probe_dense_flash(fabric, model, optimizer, config, monitor, forward_backward):
+    """Measure both passes on one 8-way batch. Only the last backward feeds AdamW."""
+    from litgpt.dense_checkpoint import enable_flash_reuse, flash_result_bytes
+
+    cuda = fabric.device.type == "cuda"
+    data_stats = logkv_take_host_stats()
+    fabric.print("Dense smoke: warming up one forward/backward without an optimizer update.", flush=True)
+    forward_backward()
+    logkv_take_host_stats()
+    results = {}
+    counts = dict(saved=0, reused=0)
+    cost = flash_result_bytes(config, 1, fabric.world_size)
+    layers = 0
+    for phase in ("baseline", "reuse"):
+        optimizer.zero_grad(set_to_none=True)
+        if cuda:
+            torch.cuda.synchronize(fabric.device)
+            torch.cuda.reset_peak_memory_stats(fabric.device)
+        if monitor:
+            monitor.sample(reset_window=True)
+        logkv_begin_step(profile_cuda=cuda, device=fabric.device)
+        fabric.barrier()
+        started = time.perf_counter()
+        loss = forward_backward()
+        if cuda:
+            torch.cuda.synchronize(fabric.device)
+        elapsed = time.perf_counter() - started
+        host = monitor.sample() if monitor else None
+        stats = _training_speed_metrics(
+            fabric, elapsed_s=elapsed, tokens=config.block_size // fabric.world_size,
+            samples=int(fabric.global_rank == 0), dense=True,
+        )
+        # FULL_SHARD gradients are disjoint after backward. Reduce their norm without gathering them.
+        squares = torch.zeros((), device=fabric.device, dtype=torch.float32)
+        for p in model.parameters():
+            if p.grad is not None:
+                squares += torch.linalg.vector_norm(p.grad, dtype=torch.float32).square()
+        norm = fabric.all_reduce(squares, reduce_op="sum").sqrt().item()
+        if not math.isfinite(norm):
+            raise FloatingPointError(f"Non-finite Dense smoke gradient norm in {phase}")
+        report = results[phase] = dict(
+            forward_backward_s=stats["train/step_time_s"], tokens_per_sec=stats["train/tokens_per_sec"],
+            peak_allocated_bytes=stats.get("train/peak_memory_allocated_bytes"),
+            peak_reserved_bytes=stats.get("train/peak_memory_reserved_bytes"),
+            host_sampled_peak_bytes=host, loss=loss, grad_norm=norm,
+        )
+        if phase == "reuse":
+            hits = torch.tensor([counts["saved"], counts["reused"]], device=fabric.device)
+            valid = fabric.all_reduce((hits == config.n_layer).all().int(), reduce_op="min")
+            if not valid.item():
+                raise RuntimeError(f"Expected {config.n_layer} Flash saves and reuses on every rank, local {counts}")
+            report.update(counts)
+            if not math.isclose(results["baseline"]["loss"], loss, rel_tol=1e-5, abs_tol=1e-6):
+                raise RuntimeError(f"Dense smoke loss changed with Flash reuse: {results}")
+            results["speedup"] = results["baseline"]["forward_backward_s"] / report["forward_backward_s"]
+        fabric.print(f"Dense smoke {phase}: {json.dumps(report)}", flush=True)
+        if phase == "baseline":
+            # The only AdamW update comes later, so reserve room for both BF16 moments here.
+            moments = 2 * sum(p.numel() * p.element_size() for p in model.parameters())
+            room = stats["train/min_estimated_cuda_headroom_bytes"] - moments if cuda else 2 * cost
+            layers = enable_flash_reuse(model, Block, cost, room, probe=counts)
+            enabled = torch.tensor(int(layers == config.n_layer), device=fabric.device)
+            if not fabric.all_reduce(enabled, reduce_op="min").item():
+                layers = 0
+                results["skipped"] = "insufficient headroom" if room < 2 * cost else "incompatible checkpoint wrappers"
+                fabric.print(f"WARNING: Dense smoke Flash reuse skipped ({results['skipped']}). Using baseline gradients.")
+                break
+            logkv_take_host_stats()
+    if "speedup" in results:
+        fabric.print(f"Dense smoke forward/backward speedup: {results['speedup']:.3f}x")
+    return loss, layers, results, data_stats, elapsed
+
+
 def _checkpoint_exists(path: Path) -> bool:
     # FSDP/DCP checkpoints may be directories named lit_model.pth; non-FSDP
     # checkpoints are regular files.
@@ -759,6 +832,7 @@ def main(
     synthetic_questions: str = "1,3",
     synthetic_kinds: str | None = None,
     smoke_memory_log: bool = False,
+    dense_flash_probe: bool = False,
     log_kv_profile_steps: list[int] | None = None,
     activation_checkpointing: bool = True,
     checkpoint_input_offload: bool = False,
@@ -1051,6 +1125,12 @@ def main(
     )
     fabric.print("Tensorboard root:", tensorboard_root)
     dense_ulysses = ulysses is not None and log_kv_dense_mode
+    dense_flash_probe = _o("dense_flash_probe", dense_flash_probe)
+    if dense_flash_probe and not (
+        dense_ulysses and use_fsdp and fsdp_low_memory and activation_checkpointing
+        and max_steps == global_batch_size == 1 and not auto_resume and resume_dir is None
+    ):
+        raise ValueError("dense_flash_probe requires a fresh one-step Dense Ulysses FULL_SHARD run with one sample")
     container_memory = None
     memory_log = _o("smoke_memory_log", smoke_memory_log)
     if (fabric.global_rank == 0 and memory_log) or (dense_ulysses and fabric.local_rank == 0):
@@ -1377,7 +1457,8 @@ def main(
             interval_file = Path(interval_dir) / "lit_model.pth"
             source = fabric.broadcast(interval_file if fabric.global_rank == 0 and interval_file.is_file() else None)
         if source is None:
-            fabric.save(str(save_file), state)
+            # A fresh smoke never resumes. Its evaluation only needs weights, not the two AdamW moments.
+            fabric.save(str(save_file), {"model": model} if dense_flash_probe else state)
         elif fabric.global_rank == 0:
             shutil.copyfile(source, save_file)
             if save_file.stat().st_size != source.stat().st_size:
@@ -1681,26 +1762,39 @@ def main(
 
         # FSDP no_sync retains full gradients; synchronized shards still accumulate until optimizer.step().
         with fabric.no_backward_sync(model, enabled=is_accumulating and not (use_fsdp and fsdp_low_memory)):
-            # Dense uses ordinary causal attention; LogKV uses streaming replay.
-            # Both reuse the chunked LM-head loss to avoid full-sequence logits.
-            with logkv_timed("forward"):
-                loss = model(inputs, targets=targets, loss_chunk_size=entropy_chunk_size, **loss_kwargs)
-                mean_loss = loss.detach()
-                if ulysses is not None:
-                    mean_loss = mean_loss.clone()
-                    if log_kv_dense_mode:
-                        torch.distributed.all_reduce(mean_loss)
-                        mean_loss /= fabric.world_size
-                        if not math.isfinite(mean_loss.item()):
-                            raise FloatingPointError(f"Non-finite Dense Ulysses loss at step {global_step + 1}")
-                    else:
-                        torch.distributed.all_reduce(mean_loss, group=ulysses.group)
-                        mean_loss /= ulysses.size
-                step_stats.accumulate(loss=mean_loss.item())
+            def forward_backward():
+                # Dense uses ordinary causal attention; LogKV uses streaming replay.
+                # Both reuse the chunked LM-head loss to avoid full-sequence logits.
+                with logkv_timed("forward"):
+                    loss = model(inputs, targets=targets, loss_chunk_size=entropy_chunk_size, **loss_kwargs)
+                    mean_loss = loss.detach()
+                    if ulysses is not None:
+                        mean_loss = mean_loss.clone()
+                        if log_kv_dense_mode:
+                            torch.distributed.all_reduce(mean_loss)
+                            mean_loss /= fabric.world_size
+                            if not math.isfinite(mean_loss.item()):
+                                raise FloatingPointError(f"Non-finite Dense Ulysses loss at step {global_step + 1}")
+                        else:
+                            torch.distributed.all_reduce(mean_loss, group=ulysses.group)
+                            mean_loss /= ulysses.size
+                    value = mean_loss.item()
 
-            loss = loss / gradient_accumulation_steps
-            with logkv_timed("backward"):
-                fabric.backward(loss)
+                loss = loss / gradient_accumulation_steps
+                with logkv_timed("backward"):
+                    fabric.backward(loss)
+                return value
+
+            if dense_flash_probe:
+                data_elapsed = time.perf_counter() - step_start_time
+                value, flash_reuse_layers, probe_results, data_stats, elapsed = _probe_dense_flash(
+                    fabric, model, optimizer, config_obj, container_memory, forward_backward,
+                )
+                # Count data, the backward that supplies gradients, and the optimizer exactly once.
+                step_start_time = time.perf_counter() - data_elapsed - elapsed
+            else:
+                value = forward_backward()
+            step_stats.accumulate(loss=value)
 
         if not is_accumulating:
             current_lr = get_lr(global_step, total_steps, warmup_steps, learning_rate, min_lr)
@@ -1712,6 +1806,8 @@ def main(
                 optimizer.zero_grad(set_to_none=True)
 
             kv = logkv_take_host_stats()
+            if dense_flash_probe:
+                kv["data_s"], kv["data_n"] = data_stats["data_s"], data_stats["data_n"]
             if fabric.device.type == "cuda" and not kv["cuda_profiled"]:
                 torch.cuda.synchronize(fabric.device)
             step_time = time.perf_counter() - step_start_time
@@ -1802,6 +1898,7 @@ def main(
                         "step": global_step + 1, "run_start_step": run_start_step,
                         "timestamp": now.isoformat(), "world_size": fabric.world_size,
                         **timing_metrics, **host_metrics, **cache_diagnostics,
+                        **({"dense_flash_probe": probe_results} if dense_flash_probe else {}),
                     }) + "\n")
             for name, val in avgs.items():
                 fabric.log(f"train/{name}", val, step=global_step + 1)

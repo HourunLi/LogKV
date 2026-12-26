@@ -148,12 +148,14 @@ def load(path):
 path = sys.argv[1]
 cfg = load(path)
 eval_config = cfg.get("post_train_eval_config")
-dense_train_only = (cfg.get("log_kv_dense_mode") and int(cfg.get("ulysses_size") or 1) > 1
-                    and cfg.get("train_only") and not eval_config)
+dense_ulysses = cfg.get("log_kv_dense_mode") and int(cfg.get("ulysses_size") or 1) > 1
+dense_smoke = dense_ulysses and cfg.get("dense_flash_probe")
 for name, value in (
     ("RAW_SAVE_DIR", cfg.get("save_path") or ""),
     ("CONFIG_WORLD_SIZE", cfg.get("expected_world_size") or ""),
-    ("DENSE_TRAIN_ONLY", str(bool(dense_train_only)).lower()),
+    ("DENSE_ULYSSES", str(bool(dense_ulysses)).lower()),
+    ("DENSE_TRAIN_ONLY", str(bool(dense_ulysses and cfg.get("train_only") and not eval_config)).lower()),
+    ("DENSE_SMOKE", str(bool(dense_smoke)).lower()),
     ("POST_TRAIN_EVAL_CONFIG", os.path.join(os.path.dirname(path), eval_config) if eval_config else ""),
     ("CONFIG_POST_TRAIN_EVAL_SUITES", ",".join(cfg.get("eval_suites") or [])),
 ):
@@ -173,6 +175,10 @@ echo "✅ 成功提取模型保存路径: ${SAVE_DIR}"
 
 if [ -n "${CONFIG_WORLD_SIZE}" ] && [ "${CONFIG_WORLD_SIZE}" != "$((NUM_NODES * GPUS_PER_NODE))" ]; then
     echo "❌ ${CONFIG_FILE} 要求 ${CONFIG_WORLD_SIZE} 张卡，当前为 ${NUM_NODES} 节点 × ${GPUS_PER_NODE} 卡。" >&2
+    exit 1
+fi
+if [ "${DENSE_SMOKE}" = true ] && [ "${NUM_NODES}" != 1 ]; then
+    echo "❌ Dense smoke 需要单机 8 卡。" >&2
     exit 1
 fi
 if [ -n "${POST_TRAIN_EVAL_CONFIG}" ] && [ ! -f "${POST_TRAIN_EVAL_CONFIG}" ]; then
@@ -351,10 +357,10 @@ checkpoint_exists() {
 }
 
 checkpoint_finished() {
-    if [ "${DENSE_TRAIN_ONLY}" = true ] && { [ "${SAVE_CKPT}" != true ] || [ -e "${SAVE_DIR}/.dense_checkpoint_in_progress" ]; }; then
+    if [ "${DENSE_ULYSSES}" = true ] && { [ "${SAVE_CKPT}" != true ] || [ -e "${SAVE_DIR}/.dense_checkpoint_in_progress" ]; }; then
         return 1
     fi
-    python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" "${POST_TRAIN_EVAL_CONFIG}" "${DENSE_TRAIN_ONLY}" <<'EOF'
+    python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" "${POST_TRAIN_EVAL_CONFIG}" "${DENSE_ULYSSES}" <<'EOF'
 import os
 import sys
 
@@ -415,7 +421,7 @@ EOF
 }
 
 checkpoint_step_label() {
-    if [ "${DENSE_TRAIN_ONLY}" = true ] && [ -e "${SAVE_DIR}/.dense_checkpoint_in_progress" ]; then
+    if [ "${DENSE_ULYSSES}" = true ] && [ -e "${SAVE_DIR}/.dense_checkpoint_in_progress" ]; then
         echo "Dense 根目录保存未完成，将查找完整的 step checkpoint"
         return
     fi
@@ -598,7 +604,7 @@ if cfg.get("ulysses_size", 1) > 1:
 PY_CPT_DATASET
 }
 
-if checkpoint_exists "${SAVE_DIR}/lit_model.pth" && checkpoint_finished; then
+if [ "${DENSE_SMOKE}" != true ] && checkpoint_exists "${SAVE_DIR}/lit_model.pth" && checkpoint_finished; then
     echo "================================================="
     if [ "${DENSE_TRAIN_ONLY}" = true ]; then
         echo "检测到目标步数，正在核对已有 Dense checkpoint 与本次配置。"
@@ -616,6 +622,10 @@ else
 
     if [ -n "${POST_TRAIN_EVAL_CONFIG}" ] || [ "${DENSE_TRAIN_ONLY}" = true ]; then
         check_cpt_dataset train || exit 1
+    fi
+    if [ "${DENSE_SMOKE}" = true ]; then
+        # Only a completed save in demo.py clears this marker, even when old smoke weights exist.
+        mkdir -p "${SAVE_DIR}" && touch "${SAVE_DIR}/.dense_checkpoint_in_progress" || exit 1
     fi
 
     if [ "${ENABLE_TENSORBOARD}" == "true" ]; then
@@ -681,7 +691,7 @@ if [ "${SAVE_CKPT}" == "true" ] && ! checkpoint_exists "${SAVE_DIR}/lit_model.pt
     exit 1
 fi
 
-if [ "${DENSE_TRAIN_ONLY}" = true ] && [ "${SAVE_CKPT}" = true ]; then
+if [ "${DENSE_ULYSSES}" = true ] && [ "${SAVE_CKPT}" = true ]; then
     if ! checkpoint_finished; then
         echo "❌ Dense Ulysses 未保存目标步数的最终 checkpoint。$(checkpoint_step_label)" >&2
         exit 1
@@ -703,11 +713,17 @@ if [ "${DENSE_TRAIN_ONLY}" = true ]; then
 fi
 
 if [ -n "${POST_TRAIN_EVAL_CONFIG}" ]; then
-    if ! checkpoint_finished; then
+    if [ "${DENSE_ULYSSES}" != true ] && ! checkpoint_finished; then
         echo "❌ CPT 尚未保存最终 checkpoint，跳过评测。$(checkpoint_step_label)" >&2
         exit 1
     fi
     echo "🧭 [Node ${NODE_RANK}] CPT 已完成，按 ${POST_TRAIN_EVAL_CONFIG} 启动评测。"
+    if [ "${DENSE_SMOKE}" = true ]; then
+        # Each length has a single request and Dense evaluation uses a full model per rank.
+        GPUS_PER_NODE=1
+        export LITGPT_EXPECTED_WORLD_SIZE=1
+        unset EVAL_LENGTHS EVAL_SUITES EVAL_MAIN MAIN_ONLY NIAH_ONLY LIMIT LONG_EVAL_LIMIT YARN_MODE DIAG_ARGS
+    fi
     # eval.sh prepends the runtime paths and resolves the torchrun rank from the original node index.
     PATH="${PATH#/usr/local/cuda-12.8/bin:}" \
         LD_LIBRARY_PATH="${LD_LIBRARY_PATH#/usr/lib/x86_64-linux-gnu:/usr/local/cuda-12.8/lib64:}" \
