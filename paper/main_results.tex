@@ -1,49 +1,48 @@
 \begin{table*}[t]
 \centering
-\caption{Main results across three context lengths.
-Each RULER column follows one of the four official task categories~\citep{ruler}:
-Retrieval averages the eight single- and multi-target needle tasks (NIAH-8),
-Multi-hop Tracing reports variable tracking (VT),
-Aggregation averages common-word extraction and frequent-word extraction (CWE/FWE),
-and QA reports HotpotQA alone because SQuAD is excluded above 256K\@.
-LongBench~v2 (LB~v2) reports the overall four-choice accuracy weighted by question count.
-The three lengths are the native context window (32K), the CPT training length (256K),
-and $4\times$ extrapolation (1M).
-D/C is the dense-to-compressed byte ratio at 1M\@.
-All baselines run under a query-agnostic protocol: the cache is compressed before the question is seen.
-Inputs at 512K and 1M use extended RULER protocols (Appendix~\ref{app:evaluation}).
-Full KV records OOM at 1M when the cache exceeds device memory, not zero.}
+\captionsetup{skip=4pt}
+\caption{Scores (\%) at 32K, 256K, and 1M. NIAH-8 averages eight retrieval tasks. Aggregation averages CWE and FWE. At 1M we extend RULER inputs as described in Appendix~\ref{app:evaluation}.}
 \label{tab:main}
-\footnotesize
-\setlength{\tabcolsep}{1.5pt}
-\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}l rrr rrr rrr rrr rrr r@{}}
+\fontsize{10pt}{10.8pt}\selectfont
+\setlength{\aboverulesep}{1.7pt}
+\setlength{\belowrulesep}{1.7pt}
+\setlength{\tabcolsep}{1.2pt}
+\renewcommand{\pending}{\makebox[1.75em]{\textcolor{slate!40}{\textemdash}}}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}l ccc ccc ccc ccc ccc@{}}
 \toprule
-& \multicolumn{12}{c}{RULER~\citep{ruler}} & \multicolumn{3}{c}{LB~v2~\citep{longbenchv2}} & \\
+& \multicolumn{12}{c}{RULER} & \multicolumn{3}{c}{LongBench~v2} \\
 \cmidrule(lr){2-13}\cmidrule(lr){14-16}
-& \multicolumn{3}{c}{NIAH-8$\uparrow$}
-& \multicolumn{3}{c}{VT$\uparrow$}
-& \multicolumn{3}{c}{Agg$\uparrow$}
-& \multicolumn{3}{c}{HotpotQA$\uparrow$}
-& \multicolumn{3}{c}{Overall$\uparrow$}
-& D/C$\uparrow$ \\
-\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}\cmidrule(lr){14-16}\cmidrule(l){17-17}
+& \multicolumn{3}{c}{NIAH-8}
+& \multicolumn{3}{c}{VT}
+& \multicolumn{3}{c}{Aggregation}
+& \multicolumn{3}{c}{HotpotQA}
+& \multicolumn{3}{c}{Overall} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}\cmidrule(lr){14-16}
 Method
-& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
-& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
-& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
-& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
-& \scriptsize 32K & \scriptsize 256K & \scriptsize 1M
-& \scriptsize 1M \\
+& 32K & 256K & 1M
+& 32K & 256K & 1M
+& 32K & 256K & 1M
+& 32K & 256K & 1M
+& 32K & 256K & 1M \\
 \midrule
-Full KV        & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
-Sliding window & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
-StreamingLLM   & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
-H$_2$O        & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
-SnapKV         & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
-PyramidKV      & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+Full KV & 93.9 & 35.8 & {\footnotesize OOM} & 99.0 & 83.8 & {\footnotesize OOM} & 71.5 & 32.6 & {\footnotesize OOM} & 42.0 & 16.0 & {\footnotesize OOM} & 31.4 & 27.8 & {\footnotesize OOM} \\
 \midrule
-\method{} w/o CPT & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
-\textbf{\method{}} & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+StreamingLLM & 67.2 & 7.6 & 0.4 & 75.6 & 17.0 & 2.4 & 66.2 & 24.4 & 18.7 & 36.0 & 17.0 & 8.0 & 33.0 & 30.6 & 30.4 \\
+H$_2$O & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+SnapKV & 32.0 & 14.6 & 1.3 & 99.4 & 74.4 & 0.6 & 73.1 & 30.3 & 3.3 & 48.0 & 20.0 & 7.0 & 31.6 & 29.6 & 28.2 \\
+PyramidKV & 29.0 & 14.2 & 1.9 & 99.0 & 80.2 & 7.8 & 68.3 & 21.7 & 5.3 & 44.0 & 17.0 & 11.0 & 32.0 & 29.0 & 27.6 \\
+ChunkKV & 56.2 & 15.9 & 10.4 & 99.4 & 82.0 & 1.8 & 69.7 & 26.9 & 7.2 & 45.0 & 15.0 & 3.0 & 32.4 & 29.0 & 29.2 \\
+Cascading KV Cache & 40.9 & 4.2 & 2.2 & 71.2 & 5.0 & 0.0 & 76.0 & 31.2 & 10.5 & 46.0 & 15.0 & 5.0 & 31.6 & 28.2 & 27.4 \\
+KVzip & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+CentroidKV & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+BalanceKV & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+TurboQuant 4-bit NC & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\midrule
+Infini-Attention & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+Log-Linear Attention & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+DeepSeek-V4-Flash variant & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending & \pending \\
+\midrule
+\textbf{\method{}} & 81.6 & 26.4 & 16.1 & 97.0 & 87.2 & 53.4 & 49.8 & 35.4 & 23.2 & 32.0 & 20.0 & 16.0 & 29.8 & 31.4 & 29.4 \\
 \bottomrule
 \end{tabular*}
 \end{table*}
