@@ -158,6 +158,28 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 让 `eval.sh` 评测本次 `save_path` 下的权重。已有完成产物时，重跑同一命令直接进入评测。
 单独运行 `eval.sh` 时可用 `EVAL_CHECKPOINT_DIR` 指向要评测的 CPT 目录。
 
+### Qwen3-8B-Base 256K Dense CPT
+
+在 ModelArts 的 `Ulysses` 仓库根目录，每个节点执行一次对应命令。两个入口只训练，使用现有 `torch218`，关闭 TensorBoard，按步写入 `training_metrics.jsonl`。
+
+```bash
+# 单机 8 张 A800，验证一条完整 256K 序列的前向、反向和 AdamW 更新
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_dense_smoke.yaml
+
+# 8 节点 × 8 张 A800，正式训练 2,000 步
+bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_dense.yaml
+```
+
+正式配置继承 [P3 使用的 K12 零池 CPT](exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml)，从原始 Qwen3-8B-Base 初始化。
+复用 `longcontext/prolong/v2/8b_filtered` 的 256K LitData 缓存、seed 42 和按块 ID 确定的合成检索插入（概率 0.3，每次 2–8 个事实、1–3 个问题）。
+两份配置都预检并选择 16,000 个不同块。可对照 P3 日志中的 `Ulysses block selection` 哈希核对选块顺序。
+正式训练每 8 卡处理一条完整序列，8 组并行，每步 2,097,152 个输入 token，共 4,194,304,000 个。
+使用 BF16、FSDP FULL_SHARD、逐层激活检查点和分块交叉熵。CUDA 上完整因果 GQA 仅允许 Flash SDPA，后端不可用时会报错。
+
+Smoke 取正式序列的第一条，输出到 `ckpt-logKV/qwen8b-256k-ulysses-dense-smoke`，记录主机和显存峰值，不保存权重。
+正式训练每 400 步保存一次，最终权重位于 `ckpt-logKV/qwen8b-256k-ulysses-dense/lit_model.pth`。
+中断后用原命令续训，恢复时会核对 `checkpoint_meta.yaml` 中的 Dense 训练参数、LitData 索引和选块哈希。
+
 ### K12 零池 CPT 自带的评测
 
 正式配置先跑完整主线和主线 NIAH，再跑 32K、64K、128K、256K、512K、1M 六档。每档模型窗口为目标长度加

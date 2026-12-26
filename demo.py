@@ -157,6 +157,7 @@ def _write_checkpoint_metadata(
     finished: bool,
     kind: str,
     in_progress: bool = False,
+    dense_ulysses: dict | None = None,
 ) -> None:
     checkpoint_dir = _normal_path(checkpoint_dir)
     completed_epochs = max(0, min(int(num_epochs), int(data_epoch) - 1))
@@ -171,6 +172,8 @@ def _write_checkpoint_metadata(
         "in_progress": bool(in_progress),
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
+    if dense_ulysses is not None:
+        metadata["dense_ulysses"] = dense_ulysses
     with open(checkpoint_dir / _CHECKPOINT_META_FILENAME, "w", encoding="utf-8") as f:
         yaml.safe_dump(metadata, f, sort_keys=False)
 
@@ -544,6 +547,28 @@ def _coerce_yaml_sci_floats(cfg: dict) -> dict:
     return {
         k: float(v) if isinstance(v, str) and _SCI_FLOAT_RE.fullmatch(v) else v
         for k, v in cfg.items()
+    }
+
+
+def dense_ulysses_recipe(settings, tok_dir, block_ids):
+    """Identify a dense run from the effective training arguments or its inherited YAML."""
+    import hashlib
+
+    defaults = inspect.signature(main).parameters
+
+    def arg(key):
+        value = settings.get(key)
+        return defaults[key].default if value is None else value
+
+    chunks = Path(litdata_chunks_dir(tok_dir, arg("data_dir"), arg("dataset_dir"), arg("context_length")))
+    keys = ("context_length", "rope_adjustments", "data_shuffle_seed", "synthetic_retrieval_prob",
+            "synthetic_facts", "synthetic_questions", "synthetic_kinds", "global_batch_size", "max_steps",
+            "warmup_steps", "learning_rate", "min_lr", "weight_decay")
+    return {
+        **{key: arg(key) for key in keys},
+        "base": str(arg("resume_dir") or arg("ckpt_dir") or f"checkpoints/{arg('arch_name')}"),
+        "litdata": str(chunks), "index_sha256": hashlib.sha256((chunks / "index.json").read_bytes()).hexdigest(),
+        "selection_size": len(block_ids), "block_ids_sha256": block_hash(block_ids),
     }
 
 
@@ -959,9 +984,10 @@ def main(
     if ulysses_size != 1:
         from litgpt.ulysses import Ulysses
 
-        if (log_kv_dense_mode or not log_kv_shared_tier or log_kv_alpha_exact_tokens
+        if ((not log_kv_dense_mode and not log_kv_shared_tier) or log_kv_alpha_exact_tokens
                 or log_kv_surprisal_precomputed or data_mix_yaml or context_length % ulysses_size):
-            raise ValueError("Ulysses requires divisible sequence shards, a single dataset, and shared-tier LogKV with Alpha spans disabled")
+            raise ValueError("Ulysses requires divisible shards, a single dataset, no Alpha spans or precomputed "
+                             "surprisal, and either dense attention or shared-tier LogKV")
         ulysses = Ulysses(ulysses_size, config_obj.n_query_groups)
     if use_fsdp and fsdp_low_memory:
         fabric.print("FSDP low-memory mode: FULL_SHARD; gradients synchronized/sharded every micro-batch.")
@@ -1190,6 +1216,7 @@ def main(
     if isinstance(loaded_global_step, torch.Tensor):
         loaded_global_step = loaded_global_step.item()
     global_step = int(loaded_global_step)
+    dense_recipe = None
     subset_digest = None
     subset_slots = None
     if log_kv_surprisal_precomputed:
@@ -1205,7 +1232,16 @@ def main(
         if ulysses is not None:
             size = requested if ulysses_selection_size is None else int(ulysses_selection_size)
             block_ids = train_dataset.select_cpt_blocks(size, requested)
-            fabric.print(f"Ulysses block selection: {size} blocks, sha256={block_hash(block_ids)}")
+            selection_hash = block_hash(block_ids)
+            fabric.print(f"Ulysses block selection: {size} blocks, sha256={selection_hash}")
+            if log_kv_dense_mode:
+                # A LogKV checkpoint has compatible parameter shapes. Bind resume to the
+                # dense training recipe and to the same ordered LitData selection.
+                dense_recipe = dense_ulysses_recipe(locals(), tok_dir, block_ids)
+                if resume_ckpt_path is not None:
+                    previous = _read_checkpoint_metadata(resume_ckpt_path.parent)
+                    if previous.get("dense_ulysses") != dense_recipe or not 0 <= global_step <= max_steps:
+                        raise ValueError(f"Dense Ulysses resume recipe or step mismatch: {resume_ckpt_path}")
         else:
             block_ids = np.load(root / "block_ids.npy", allow_pickle=False)
             if block_hash(block_ids) != subset_digest:
@@ -1251,6 +1287,7 @@ def main(
                     finished=finished,
                     kind=kind,
                     in_progress=True,
+                    dense_ulysses=dense_recipe,
                 )
         fabric.barrier()
 
@@ -1284,6 +1321,7 @@ def main(
                 num_epochs=num_epochs,
                 finished=finished,
                 kind=kind,
+                dense_ulysses=dense_recipe,
             )
         fabric.barrier()
         return str(checkpoint_dir_path)
@@ -1506,6 +1544,8 @@ def main(
                     loss_kwargs["loss_denominator"] = (targets != -100).sum().clamp_min(1) / ulysses.size
                     inputs, targets = inputs[:, local].contiguous(), targets[:, local].contiguous()
         except StopIteration:
+            if ulysses is not None and log_kv_dense_mode:
+                raise RuntimeError(f"Dense Ulysses data exhausted at step {global_step}/{max_steps}")
             data_epoch += 1
             if data_epoch > num_epochs:
                 fabric.print(f"Data exhausted after {num_epochs} epochs, step={global_step}/{max_steps}. Stopping.")
@@ -1534,8 +1574,14 @@ def main(
                 mean_loss = loss.detach()
                 if ulysses is not None:
                     mean_loss = mean_loss.clone()
-                    torch.distributed.all_reduce(mean_loss, group=ulysses.group)
-                    mean_loss /= ulysses.size
+                    if log_kv_dense_mode:
+                        torch.distributed.all_reduce(mean_loss)
+                        mean_loss /= fabric.world_size
+                        if not math.isfinite(mean_loss.item()):
+                            raise FloatingPointError(f"Non-finite Dense Ulysses loss at step {global_step + 1}")
+                    else:
+                        torch.distributed.all_reduce(mean_loss, group=ulysses.group)
+                        mean_loss /= ulysses.size
                 step_stats.accumulate(loss=mean_loss.item())
 
             loss = loss / gradient_accumulation_steps
@@ -1567,6 +1613,11 @@ def main(
             })
             now = datetime.now()
             avgs = step_stats.averages()
+            if ulysses is not None and log_kv_dense_mode:
+                if (speed_metrics["train/samples"] != global_batch_size
+                        or speed_metrics["train/tokens"] != global_batch_size * context_length):
+                    raise RuntimeError("Dense Ulysses step did not consume the configured sample and token budget")
+                speed_metrics.update({"train/loss": avgs["loss"], "train/learning_rate": current_lr})
             metrics_txt = " | ".join(f"{k}: {v:.4f}" for k, v in sorted(avgs.items()))
             if metrics_txt:
                 metrics_txt = metrics_txt + " | "

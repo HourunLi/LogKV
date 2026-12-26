@@ -7,6 +7,7 @@ https://github.com/EleutherAI/gpt-neox/tree/main/megatron/model.
 """
 
 import math
+from contextlib import nullcontext
 from functools import partial
 from typing import Any
 
@@ -1375,19 +1376,21 @@ class CausalSelfAttention(nn.Module):
             # k, v: (B, nh_k, input_pos_maxp1, hs)
             # If input_pos_maxp1 is None -> max_seq_length
 
-        if isinstance(mask, CausalBias):
+        dense_ulysses = ulysses is not None and input_pos is None
+        if dense_ulysses and (self.apply_sliding_window_attention or self.config.attention_logit_softcapping is not None):
+            raise ValueError("Dense Ulysses requires full causal attention without logit softcapping")
+        if dense_ulysses or isinstance(mask, CausalBias):
             # Use native GQA so the full prefix stays at its KV-head count.
             # On CUDA, require Flash instead of permitting a quadratic math fallback.
             scale = 1.0 / math.sqrt(self.config.attention_scores_scalar or head_size)
             scale *= self.mscale * self.mscale
             attn_mask = None if T == 1 else mask
-            if q.is_cuda:
-                with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
-                    y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=scale,
-                                                       enable_gqa=n_query_groups != n_head)
-            else:
-                y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, scale=scale,
-                                                   enable_gqa=n_query_groups != n_head)
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION) if q.is_cuda else nullcontext():
+                y = F.scaled_dot_product_attention(
+                    q, k, v, attn_mask=attn_mask, scale=scale, is_causal=dense_ulysses, enable_gqa=n_query_groups != n_head
+                )
+            if dense_ulysses:
+                return self._project_attention(y)
             return self.proj(y.transpose(1, 2).reshape(B, T, head_size * n_head))
 
         # Grouped queries: balance the number of heads across all three matrices.
@@ -1550,9 +1553,9 @@ class CausalSelfAttention(nn.Module):
             args.append(k_raw)
             args.append(span_ends)
         y = LogKVStreamTrainingAttention.apply(*args)  # (B, n_head, T, hs)
-        return self._project_log_kv(y)
+        return self._project_attention(y)
 
-    def _project_log_kv(self, y, *, decoding=False):
+    def _project_attention(self, y, *, decoding=False):
         ulysses = getattr(self, "ulysses", None)
         if ulysses is not None:
             if decoding:
@@ -1803,7 +1806,7 @@ class CausalSelfAttention(nn.Module):
             start = end
 
         y = torch.cat(outputs, dim=2)  # (B, n_head, T, v_dim)
-        return self._project_log_kv(y, decoding=defer_last_single and T == 1)
+        return self._project_attention(y, decoding=defer_last_single and T == 1)
 
     def scaled_dot_product_attention(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor | None = None

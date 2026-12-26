@@ -1,6 +1,7 @@
 """Check actual Fabric topology arguments without importing training dependencies."""
 
 import ast
+import sys
 from pathlib import Path
 from datetime import timedelta
 from types import SimpleNamespace
@@ -49,7 +50,7 @@ def test_fabric_devices_follow_launcher():
             assert devices * nodes == int(env["WORLD_SIZE"])
 
 
-def _batch_setup():
+def _batch_setup(scope):
     tree = ast.parse((Path(__file__).resolve().parents[1] / "demo.py").read_text())
     main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
     start = next(index for index, node in enumerate(main.body)
@@ -58,14 +59,16 @@ def _batch_setup():
     stop = next(index for index, node in enumerate(main.body)
                 if any(isinstance(child, ast.Constant) and child.value == "Tensorboard root:"
                        for child in ast.walk(node)))
-    return compile(ast.Module(body=main.body[start + 1:stop], type_ignores=[]), "demo.py", "exec")
+    scope.update(_o=lambda name, default: default, ulysses_selection_size=None)
+    scope.setdefault("ulysses_size", 1)
+    exec(compile(ast.Module(body=main.body[start + 1:stop], type_ignores=[]), "demo.py", "exec"), scope)
 
 
 @pytest.mark.parametrize("world_size,expected", [(1, 32), (2, 16), (4, 8), (8, 4)])
 def test_accumulation_preserves_global_batch(world_size, expected):
     fabric = SimpleNamespace(world_size=world_size, print=Mock())
     scope = dict(fabric=fabric, global_batch_size=32, micro_batch_size=1, use_fsdp=False, fsdp_low_memory=False)
-    exec(_batch_setup(), scope)
+    _batch_setup(scope)
     assert scope["gradient_accumulation_steps"] == expected
     assert expected * world_size * scope["micro_batch_size"] == scope["global_batch_size"]
     log = fabric.print.call_args.args[0]
@@ -89,4 +92,24 @@ def test_invalid_batches_fail_before_model_loading(global_batch, micro_batch, wo
     scope = dict(fabric=SimpleNamespace(world_size=world_size, print=Mock()),
                  global_batch_size=global_batch, micro_batch_size=micro_batch, use_fsdp=False, fsdp_low_memory=False)
     with pytest.raises(ValueError, match=error):
-        exec(_batch_setup(), scope)
+        _batch_setup(scope)
+
+
+@pytest.mark.parametrize("world_size", [8, 64])
+def test_ulysses_dense_batch_and_logkv_guard(monkeypatch, world_size):
+    groups = world_size // 8
+    make_group = Mock(return_value=SimpleNamespace(groups=groups))
+    monkeypatch.setitem(sys.modules, "litgpt.ulysses", SimpleNamespace(Ulysses=make_group))
+    scope = dict(fabric=SimpleNamespace(world_size=world_size, print=Mock()), ulysses_size=8,
+                 config_obj=SimpleNamespace(n_query_groups=8), context_length=262144,
+                 use_fsdp=True, fsdp_low_memory=True, global_batch_size=groups, micro_batch_size=1,
+                 log_kv_dense_mode=True, log_kv_shared_tier=False, log_kv_alpha_exact_tokens=0,
+                 log_kv_surprisal_precomputed=None, data_mix_yaml=None)
+    _batch_setup(scope)
+    make_group.assert_called_once_with(8, 8)
+    assert scope["gradient_accumulation_steps"] == 1
+    for change in (dict(log_kv_dense_mode=False), dict(context_length=262143), dict(data_mix_yaml="mix.yaml"),
+                   dict(log_kv_alpha_exact_tokens=1), dict(log_kv_surprisal_precomputed="cache")):
+        with pytest.raises(ValueError, match="Ulysses requires"):
+            _batch_setup({**scope, **change})
+    make_group.assert_called_once()

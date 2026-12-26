@@ -59,6 +59,8 @@ def test_training_attention_mode(dense):
 @pytest.mark.parametrize("dense", [False, True])
 def test_dense_skips_routing_replay(dense):
     main, scope = _main_and_defaults()
+    enabled = next(node for node in main.body if isinstance(node, ast.Assign)
+                   and getattr(node.targets[0], "id", "") == "checkpoint_replay_enabled")
     replay = next(node for node in main.body
                   if isinstance(node, ast.If) and _calls(node, "enable_logkv_checkpoint_replay"))
     enable_replay = Mock(return_value=2)
@@ -66,7 +68,7 @@ def test_dense_skips_routing_replay(dense):
                  log_kv_semantic_clusters=True, log_kv_cluster_k_max=12,
                  model=Mock(), Block=object, fabric=SimpleNamespace(print=Mock()),
                  enable_logkv_checkpoint_replay=enable_replay)
-    _execute([replay], scope)
+    _execute([enabled, replay], scope)
     assert enable_replay.call_count == int(not dense)
 
 

@@ -111,6 +111,98 @@ def test_resave_tokenizer_from_latest_checkpoint(tmp_path):
     assert (latest / "config.json").read_text() == "{}"
 
 
+@pytest.mark.parametrize("smoke,step,expected", [(True, None, 0), (False, 400, 1), (False, 2000, 0)])
+def test_dense_ulysses_launcher_checks_data_and_stops_before_eval(tmp_path, smoke, step, expected):
+    source = (ROOT / "majob.sh").read_text()
+    config = "arc_ulysses_256k_dense" + ("_smoke" if smoke else "") + ".yaml"
+    settings = source[source.index("LAUNCH_SETTINGS="):source.index('eval SAVE_DIR=')]
+    checks = source[source.index("checkpoint_exists()"):source.index("has_tokenizer()")]
+    stage = source[source.index("check_cpt_dataset()"):source.index("BARRIER_DIR=")]
+    # Use real inherited settings and completion checks, substituting GPU training and the data probe.
+    shell = """
+CONFIG_FILE=$1
+SAVE_DIR=$2
+PYTHON_BIN=$3
+SAVE_CKPT=$4
+MAX_STEPS=$5
+SAVED_STEP=$6
+TRAIN_ONLY=true
+BENCHMARKS=debug
+ENABLE_TENSORBOARD=false
+NODE_RANK=0
+""" + settings + checks + """
+checkpoint_step_label() { echo checking; }
+ensure_checkpoint_tokenizer() { return 0; }
+sleep() { :; }
+probe() {
+    if [ "$1" = - ]; then
+        grep -q 'dataset.select_cpt_blocks' || return 1
+        echo "CHECK_DATA $4"
+    elif [ "$2" = torch.distributed.run ]; then
+        echo RUN_TRAINING
+        if [ "$SAVE_CKPT" = true ]; then
+            echo weights > "$SAVE_DIR/lit_model.pth"
+            printf 'global_step: %s\\nfinished: true\\ndense_ulysses: {selection_size: 16000}\\n' "$SAVED_STEP" > "$SAVE_DIR/checkpoint_meta.yaml"
+        fi
+    else
+        return 99
+    fi
+}
+PYTHON_BIN=probe
+""" + stage + "exit 98"
+    run = subprocess.run(["bash", "-c", shell, "majob.sh", str(ROOT / "exp/qwen8b-32k" / config),
+                          str(tmp_path), sys.executable, str(not smoke).lower(), "1" if smoke else "2000", str(step)],
+                         capture_output=True, text=True,
+                         env={**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"})
+    assert run.returncode == expected, run.stdout + run.stderr
+    assert "CHECK_DATA train\nRUN_TRAINING" in run.stdout
+    assert ("CHECK_DATA verify" in run.stdout) == (not smoke and step == 2000)
+    assert ("本次只训练" in run.stdout) == (expected == 0)
+
+
+def test_dense_completed_checkpoint_rechecks_recipe_and_weight_size(tmp_path, monkeypatch):
+    import inspect
+    import numpy as np
+
+    # Execute the launcher verification against a small index without importing GPU dependencies.
+    code = (ROOT / "majob.sh").read_text().split("<<'PY_CPT_DATASET'\n", 1)[1].split("\nPY_CPT_DATASET", 1)[0]
+    tree = ast.parse((ROOT / "demo.py").read_text())
+    helpers = {"_checkpoint_exists", "_read_checkpoint_metadata", "block_hash", "dense_ulysses_recipe"}
+    demo = SimpleNamespace(Path=Path, yaml=yaml, np=np, inspect=inspect, main=lambda: None,
+                           _CHECKPOINT_META_FILENAME="checkpoint_meta.yaml",
+                           litdata_chunks_dir=lambda *args: tmp_path, expand_env_vars=lambda x: x,
+                           _coerce_yaml_sci_floats=lambda x: x)
+    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in helpers]
+    exec(compile(ast.Module(nodes, []), "demo.py", "exec"), vars(demo))
+    cfg = dict(ulysses_size=8, max_steps=2000, global_batch_size=8, ckpt_dir="base", resume_dir="",
+               data_dir="data", dataset_dir="data", context_length=262144, rope_adjustments={},
+               data_shuffle_seed=42, synthetic_retrieval_prob=.3, synthetic_kinds="all",
+               synthetic_facts="2,8", synthetic_questions="1,3", warmup_steps=100,
+               learning_rate=5e-6, min_lr=3e-6, weight_decay=.1)
+    blocks = np.arange(16000)
+    demo._load_yaml_config = lambda *args: cfg
+    demo.build_train_dataset = lambda **kw: SimpleNamespace(select_cpt_blocks=lambda *args: blocks)
+    monkeypatch.setitem(sys.modules, "demo", demo)
+    monkeypatch.setattr(sys, "argv", ["-", "dense.yaml", str(tmp_path), "verify"])
+    (tmp_path / "index.json").write_text("{}")
+    weights = tmp_path / "lit_model.pth"
+    weights.write_bytes(b"weights")
+    saved = demo.dense_ulysses_recipe(cfg, "base", blocks)
+    (tmp_path / "checkpoint_meta.yaml").write_text(yaml.safe_dump(dict(dense_ulysses=saved)))
+    exec(code, {})
+    for key, value in (("data_shuffle_seed", 43), ("synthetic_retrieval_prob", 0.0)):
+        with monkeypatch.context() as patch:
+            patch.setitem(cfg, key, value)
+            with pytest.raises(SystemExit, match="recipe mismatch"):
+                exec(code, {})
+    blocks[0], blocks[1] = 1, 0
+    with pytest.raises(SystemExit, match="recipe mismatch"):
+        exec(code, {})
+    weights.write_bytes(b"")
+    with pytest.raises(SystemExit, match="missing or empty"):
+        exec(code, {})
+
+
 def test_semantic_fast_enables_auto_resume():
     config = yaml.safe_load((ROOT / 'exp/qwen1.7b-32k/arc_semantic_fast.yaml').read_text())
     assert config['auto_resume'] is True

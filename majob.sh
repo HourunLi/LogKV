@@ -148,9 +148,12 @@ def load(path):
 path = sys.argv[1]
 cfg = load(path)
 eval_config = cfg.get("post_train_eval_config")
+dense_train_only = (cfg.get("log_kv_dense_mode") and int(cfg.get("ulysses_size") or 1) > 1
+                    and cfg.get("train_only") and not eval_config)
 for name, value in (
     ("RAW_SAVE_DIR", cfg.get("save_path") or ""),
     ("CONFIG_WORLD_SIZE", cfg.get("expected_world_size") or ""),
+    ("DENSE_TRAIN_ONLY", str(bool(dense_train_only)).lower()),
     ("POST_TRAIN_EVAL_CONFIG", os.path.join(os.path.dirname(path), eval_config) if eval_config else ""),
     ("CONFIG_POST_TRAIN_EVAL_SUITES", ",".join(cfg.get("eval_suites") or [])),
 ):
@@ -348,7 +351,8 @@ checkpoint_exists() {
 }
 
 checkpoint_finished() {
-    python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" "${POST_TRAIN_EVAL_CONFIG}" <<'EOF'
+    if [ "${DENSE_TRAIN_ONLY}" = true ] && [ "${SAVE_CKPT}" != true ]; then return 1; fi
+    python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" "${POST_TRAIN_EVAL_CONFIG}" "${DENSE_TRAIN_ONLY}" <<'EOF'
 import os
 import sys
 
@@ -356,7 +360,8 @@ import yaml
 
 
 save_dir = sys.argv[1]
-require_final_step = bool(sys.argv[4])
+dense_ulysses = sys.argv[5] == "true"
+require_final_step = bool(sys.argv[4]) or dense_ulysses
 try:
     max_steps = int(float(sys.argv[2] or 0))
 except (TypeError, ValueError):
@@ -381,6 +386,8 @@ try:
     global_step = int(meta.get("global_step", -1))
 except (TypeError, ValueError):
     global_step = -1
+if dense_ulysses and (not meta.get("dense_ulysses") or global_step != max_steps):
+    sys.exit(1)
 if require_final_step:
     sys.exit(0 if max_steps > 0 and global_step >= max_steps and meta.get("finished", False) else 1)
 try:
@@ -430,7 +437,11 @@ print(
 EOF
 }
 
-if [ "${TRAIN_ONLY}" = true ] && [ -z "${POST_TRAIN_EVAL_CONFIG}" ]; then
+if [ "${DENSE_TRAIN_ONLY}" = true ]; then
+    BENCHMARKS=none
+    NIAH_BENCHMARKS=none
+    EVAL_LENGTHS=none
+elif [ "${TRAIN_ONLY}" = true ] && [ -z "${POST_TRAIN_EVAL_CONFIG}" ]; then
     BENCHMARKS=${BENCHMARKS:-none}
     NIAH_BENCHMARKS=${NIAH_BENCHMARKS:-none}
     EVAL_LENGTHS=${EVAL_LENGTHS:-none}
@@ -548,11 +559,48 @@ ensure_checkpoint_tokenizer() {
 #  调高后仍然误判"已完成"直接跳过训练；必须叠加 checkpoint_finished 的
 #  global_step/epoch 比较）
 # ==============================================================================
+check_cpt_dataset() {
+    "${PYTHON_BIN}" - "${CONFIG_FILE}" "${SAVE_DIR}" "$1" <<'PY_CPT_DATASET'
+import sys
+from pathlib import Path
+
+from demo import _load_yaml_config, build_train_dataset, expand_env_vars
+
+cfg = expand_env_vars(_load_yaml_config(sys.argv[1], ""))
+if cfg.get("ulysses_size", 1) > 1:
+    required = cfg["max_steps"] * cfg["global_batch_size"]
+    tok_dir = cfg.get("tokenizer_dir") or cfg.get("resume_dir") or cfg["ckpt_dir"]
+    dataset = build_train_dataset(
+        context_length=cfg["context_length"], seed=cfg.get("data_shuffle_seed", 42),
+        tok_dir=tok_dir,
+        data_dir=cfg["data_dir"], dataset_dir=cfg.get("dataset_dir", "data"),
+        data_mix_yaml=cfg.get("data_mix_yaml"), indexed=True,
+    )
+    selection_size = cfg.get("ulysses_selection_size")
+    selected = dataset.select_cpt_blocks(required if selection_size is None else selection_size, required)
+    if sys.argv[3] == "verify":
+        from demo import _checkpoint_exists, _coerce_yaml_sci_floats, _read_checkpoint_metadata, dense_ulysses_recipe
+
+        root = Path(sys.argv[2])
+        if not _checkpoint_exists(root / "lit_model.pth"):
+            raise SystemExit(f"Dense Ulysses checkpoint missing or empty: {root}")
+        expected = dense_ulysses_recipe(_coerce_yaml_sci_floats(cfg), tok_dir, selected)
+        if _read_checkpoint_metadata(root).get("dense_ulysses") != expected:
+            raise SystemExit(f"Dense Ulysses checkpoint recipe mismatch: {root}")
+    suffix = f" from a selection of {len(selected):,}" if cfg.get("log_kv_dense_mode") else ""
+    print(f"CPT dataset preflight passed: {required:,} distinct blocks{suffix}")
+PY_CPT_DATASET
+}
+
 if checkpoint_exists "${SAVE_DIR}/lit_model.pth" && checkpoint_finished; then
     echo "================================================="
-    echo "⏩ [Node ${NODE_RANK}] 阶段一跳过：检测到已完成的 checkpoint 于 ${SAVE_DIR}/lit_model.pth"
+    if [ "${DENSE_TRAIN_ONLY}" = true ]; then
+        echo "检测到目标步数，正在核对已有 Dense checkpoint 与本次配置。"
+    else
+        echo "⏩ [Node ${NODE_RANK}] 阶段一跳过：检测到已完成的 checkpoint 于 ${SAVE_DIR}/lit_model.pth"
+    fi
     echo "⏩ checkpoint 状态：$(checkpoint_step_label)"
-    echo "⏩ 直接进入评测阶段！"
+    if [ "${DENSE_TRAIN_ONLY}" != true ]; then echo "⏩ 直接进入评测阶段！"; fi
     echo "================================================="
 else
     echo "================================================="
@@ -560,25 +608,8 @@ else
     echo "⏩ checkpoint 状态：$(checkpoint_step_label)"
     echo "================================================="
 
-    if [ -n "${POST_TRAIN_EVAL_CONFIG}" ]; then
-        "${PYTHON_BIN}" - "${CONFIG_FILE}" <<'PY_CPT_DATASET' || exit 1
-import sys
-
-from demo import _load_yaml_config, build_train_dataset, expand_env_vars
-
-cfg = expand_env_vars(_load_yaml_config(sys.argv[1], ""))
-if cfg.get("ulysses_size", 1) > 1:
-    required = cfg["max_steps"] * cfg["global_batch_size"]
-    dataset = build_train_dataset(
-        context_length=cfg["context_length"], seed=cfg.get("data_shuffle_seed", 42),
-        tok_dir=cfg.get("tokenizer_dir") or cfg.get("resume_dir") or cfg["ckpt_dir"],
-        data_dir=cfg["data_dir"], dataset_dir=cfg.get("dataset_dir", "data"),
-        data_mix_yaml=cfg.get("data_mix_yaml"), indexed=True,
-    )
-    selection_size = cfg.get("ulysses_selection_size")
-    dataset.select_cpt_blocks(required if selection_size is None else selection_size, required)
-    print(f"CPT dataset preflight passed: {required:,} distinct blocks")
-PY_CPT_DATASET
+    if [ -n "${POST_TRAIN_EVAL_CONFIG}" ] || [ "${DENSE_TRAIN_ONLY}" = true ]; then
+        check_cpt_dataset train || exit 1
     fi
 
     if [ "${ENABLE_TENSORBOARD}" == "true" ]; then
@@ -626,7 +657,7 @@ PY_CPT_DATASET
     echo "🎉 [Node ${NODE_RANK}] 阶段一（训练）结束"
 
     # 强制操作系统彻底回收显存
-    sleep 15
+    if [ "${DENSE_TRAIN_ONLY}" != true ]; then sleep 15; fi
 fi
 
 # ==============================================================================
@@ -644,12 +675,25 @@ if [ "${SAVE_CKPT}" == "true" ] && ! checkpoint_exists "${SAVE_DIR}/lit_model.pt
     exit 1
 fi
 
+if [ "${DENSE_TRAIN_ONLY}" = true ] && [ "${SAVE_CKPT}" = true ]; then
+    if ! checkpoint_finished; then
+        echo "❌ Dense Ulysses 未保存目标步数的最终 checkpoint。$(checkpoint_step_label)" >&2
+        exit 1
+    fi
+    check_cpt_dataset verify || exit 1
+fi
+
 if checkpoint_exists "${SAVE_DIR}/lit_model.pth"; then
     if ! ensure_checkpoint_tokenizer; then
         echo "❌ 致命错误：${SAVE_DIR} 下有 lit_model.pth，但没有 tokenizer.json/tokenizer.model。"
         echo "   请在 ${CONFIG_FILE} 中设置 tokenizer_dir 指向基座模型 tokenizer 目录，或手动复制 tokenizer 文件。"
         exit 1
     fi
+fi
+
+if [ "${DENSE_TRAIN_ONLY}" = true ]; then
+    echo "Dense Ulysses CPT 已完成，本次只训练。"
+    exit 0
 fi
 
 if [ -n "${POST_TRAIN_EVAL_CONFIG}" ]; then

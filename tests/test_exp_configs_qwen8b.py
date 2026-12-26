@@ -35,6 +35,8 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         batch16 = ("arc_v2_", "eval_v2_final", "arc_ulysses_", "eval_ulysses_", "eval_ablation_")
         expected_batch = 16 if name.startswith(batch16) else 128
         expected_batch = {
+            "arc_ulysses_256k_dense.yaml": 8,
+            "arc_ulysses_256k_dense_smoke.yaml": 1,
             "arc_ulysses_256k_k12_gb8_2k.yaml": 8,
             "arc_ulysses_256k_k24_gb8_2k_copy_pool.yaml": 8,
             "arc_ulysses_256k_k24_copy_pool_smoke_16gpu.yaml": 2,
@@ -55,6 +57,42 @@ def test_each_8b_config_loads_without_other_model_configs(name, tmp_path):
         assert cfg["log_kv_dense_mode"] is True
     leftovers = [f"{k}={v}" for k, v in cfg.items() if "1.7b" in str(v).lower()]
     assert not leftovers, leftovers
+
+
+def test_dense_ulysses_matches_p3_training_and_isolates_smoke():
+    p3 = resolve(QWEN8B / "arc_ulysses_256k_k12_gb8_2k.yaml")
+    dense = resolve(QWEN8B / "arc_ulysses_256k_dense.yaml")
+    smoke = resolve(QWEN8B / "arc_ulysses_256k_dense_smoke.yaml")
+    for key in ("expid", "save_path", "merged_state_staging_dir", "tensorboard_root"):
+        outputs = {cfg.pop(key) for cfg in (p3, dense, smoke)}
+        assert len(outputs) == 3 and all(outputs)
+    assert dense == {
+        **p3,
+        "log_kv_dense_mode": True,
+        "log_kv_semantic_clusters": False,
+        "log_kv_shared_tier": False,
+        "log_kv_semantic_replay_updates": False,
+        "checkpoint_reuse_attention_output": False,
+        "checkpoint_input_offload": False,
+        "checkpoint_input_gpu_layers": 0,
+        "checkpoint_route_gpu_layers": 0,
+        "enable_tensorboard": False,
+        "post_train_eval_config": None,
+    }
+    assert dense["train_only"] and dense["save_ckpt"] and dense["auto_resume"] and dense["resume_dir"] is None
+    assert (dense["context_length"], dense["synthetic_retrieval_prob"]) == (262144, 0.3)
+    assert (dense["expected_world_size"], dense["ulysses_size"], dense["global_batch_size"]) == (64, 8, 8)
+    assert dense["ulysses_selection_size"] == dense["global_batch_size"] * dense["max_steps"] == 16000
+    assert smoke == {
+        **dense,
+        "expected_world_size": 8,
+        "global_batch_size": 1,
+        "max_steps": 1,
+        "auto_resume": False,
+        "save_ckpt": False,
+        "enable_tensorboard": False,
+        "smoke_memory_log": True,
+    }
 
 
 def test_a6_uses_base_weights_and_preserves_full_p3_inference():
