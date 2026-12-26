@@ -1,4 +1,4 @@
-"""8B configurations are self-contained and support 64 distributed training ranks."""
+"""8B configurations are self-contained and support distributed training."""
 
 import ast
 import os
@@ -69,6 +69,7 @@ def test_dense_ulysses_matches_p3_training_and_isolates_smoke():
         assert len(outputs) == 3 and all(outputs)
     assert dense == {
         **p3,
+        "expected_world_size": 32,
         "log_kv_dense_mode": True,
         "log_kv_semantic_clusters": False,
         "log_kv_shared_tier": False,
@@ -82,7 +83,7 @@ def test_dense_ulysses_matches_p3_training_and_isolates_smoke():
     }
     assert dense["train_only"] and dense["save_ckpt"] and dense["auto_resume"] and dense["resume_dir"] is None
     assert (dense["context_length"], dense["synthetic_retrieval_prob"]) == (262144, 0.3)
-    assert (dense["expected_world_size"], dense["ulysses_size"], dense["global_batch_size"]) == (64, 8, 8)
+    assert (dense["expected_world_size"], dense["ulysses_size"], dense["global_batch_size"]) == (32, 8, 8)
     assert dense["ulysses_selection_size"] == dense["global_batch_size"] * dense["max_steps"] == 16000
     assert smoke == {
         **dense,

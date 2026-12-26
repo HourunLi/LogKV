@@ -166,14 +166,15 @@ Mac 可用 `python -m pytest -q tests/test_ulysses.py` 检查小模型的双进�
 # 单机 8 张 A800，比较 Flash 复用前后并更新一次，然后评测 32K、128K 和 256K
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_dense_smoke.yaml
 
-# 8 节点 × 8 张 A800，正式训练 2,000 步
+# 4 节点 × 8 张 A800，正式训练 2,000 步
 bash majob.sh exp/qwen8b-32k/arc_ulysses_256k_dense.yaml
 ```
 
 正式配置继承 [P3 使用的 K12 零池 CPT](exp/qwen8b-32k/arc_ulysses_256k_k12_gb8_2k.yaml)，从原始 Qwen3-8B-Base 初始化。
 复用 `longcontext/prolong/v2/8b_filtered` 的 256K LitData 缓存、seed 42 和按块 ID 确定的合成检索插入（概率 0.3，每次 2–8 个事实、1–3 个问题）。
 两份配置都预检并选择 16,000 个不同块。可对照 P3 日志中的 `Ulysses block selection` 哈希核对选块顺序。
-正式训练每 8 卡处理一条完整序列，8 组并行，每步 2,097,152 个输入 token，共 4,194,304,000 个。
+正式训练每 8 卡处理一条完整序列，4 组并行，累积 2 次梯度再更新一次参数。
+每步仍处理 8 条序列，合计 2,097,152 个输入 token，2,000 步共 4,194,304,000 个。
 使用 BF16、FSDP FULL_SHARD、逐层激活检查点和分块交叉熵。CUDA 上完整因果 GQA 仅允许 Flash SDPA，后端不可用时会报错。
 
 Smoke 每次从 Base 开始，只取正式序列的第一条。先预热一次前向和反向，再用同一条 256K 样本和相同权重分别测量常规重算与 Flash 输出复用。
@@ -181,7 +182,7 @@ Smoke 每次从 Base 开始，只取正式序列的第一条。先预热一次�
 在 `ckpt-logKV/qwen8b-256k-ulysses-dense-smoke/training_metrics.jsonl` 的最后一行查看 `dense_flash_probe`。
 `baseline` 与 `reuse` 含最慢卡的前反向秒数、全局吞吐、GPU 分配和预留峰值、容器内存分段采样峰值、损失及梯度范数。
 成功复用时 `reuse.saved` 与 `reuse.reused` 均为 36，`speedup` 只比较两次前反向。跳过时记录 `skipped`，不计算加速比。
-常规训练步计时只计一次取数、最终前反向和一次更新。单次对照未覆盖 64 卡稳态吞吐。
+Smoke 训练步计时只计一次取数、最终前反向和一次更新。单次对照未覆盖 32 卡正式训练的梯度累积和稳态吞吐。
 
 Smoke 只保存更新后的模型权重和配置，供单卡 Dense 评测。每档只运行一条 `niah_turns`，不跑 main。
 结果位于该目录的 `evaluate/dense_smoke/long32k`、`long128k`、`long256k`。重复启动会重写 smoke 权重，不要同时运行多个 smoke。

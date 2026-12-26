@@ -41,6 +41,7 @@ def test_fabric_devices_follow_launcher():
         ({"LOCAL_WORLD_SIZE": "4", "GROUP_WORLD_SIZE": "1", "WORLD_SIZE": "4"}, 8, (4, 1)),
         ({"LOCAL_WORLD_SIZE": "8", "GROUP_WORLD_SIZE": "1", "WORLD_SIZE": "8"}, 1, (8, 1)),
         ({"LOCAL_WORLD_SIZE": "8", "GROUP_WORLD_SIZE": "2", "WORLD_SIZE": "16"}, 1, (8, 2)),
+        ({"LOCAL_WORLD_SIZE": "8", "GROUP_WORLD_SIZE": "4", "WORLD_SIZE": "32"}, 1, (8, 4)),
         ({"LOCAL_WORLD_SIZE": "1", "GROUP_WORLD_SIZE": "1", "WORLD_SIZE": "1"}, 8, (1, 1)),
     ]:
         scope = {"os": SimpleNamespace(environ=env), "num_devices": configured}
@@ -95,19 +96,19 @@ def test_invalid_batches_fail_before_model_loading(global_batch, micro_batch, wo
         _batch_setup(scope)
 
 
-@pytest.mark.parametrize("world_size", [8, 64])
-def test_ulysses_dense_batch_and_logkv_guard(monkeypatch, world_size):
+@pytest.mark.parametrize("world_size,global_batch,accumulation", [(8, 1, 1), (32, 8, 2), (64, 8, 1)])
+def test_ulysses_dense_batch_and_logkv_guard(monkeypatch, world_size, global_batch, accumulation):
     groups = world_size // 8
     make_group = Mock(return_value=SimpleNamespace(groups=groups))
     monkeypatch.setitem(sys.modules, "litgpt.ulysses", SimpleNamespace(Ulysses=make_group))
     scope = dict(fabric=SimpleNamespace(world_size=world_size, print=Mock()), ulysses_size=8,
                  config_obj=SimpleNamespace(n_query_groups=8), context_length=262144,
-                 use_fsdp=True, fsdp_low_memory=True, global_batch_size=groups, micro_batch_size=1,
+                 use_fsdp=True, fsdp_low_memory=True, global_batch_size=global_batch, micro_batch_size=1,
                  log_kv_dense_mode=True, log_kv_shared_tier=False, log_kv_alpha_exact_tokens=0,
                  log_kv_surprisal_precomputed=None, data_mix_yaml=None)
     _batch_setup(scope)
     make_group.assert_called_once_with(8, 8)
-    assert scope["gradient_accumulation_steps"] == 1
+    assert scope["gradient_accumulation_steps"] == accumulation
     for change in (dict(log_kv_dense_mode=False), dict(context_length=262143), dict(data_mix_yaml="mix.yaml"),
                    dict(log_kv_alpha_exact_tokens=1), dict(log_kv_surprisal_precomputed="cache")):
         with pytest.raises(ValueError, match="Ulysses requires"):
