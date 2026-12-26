@@ -1,4 +1,5 @@
 from copy import deepcopy
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -6,7 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from litgpt.config import Config
-from litgpt.model import GPT
+from litgpt.model import GPT, apply_rope
 from litgpt.ulysses import Ulysses
 
 
@@ -36,8 +37,19 @@ def _dense_training(rank, rendezvous):
         targets[:, :5] = -100  # Unequal valid counts make local mean CE incorrect.
         local_inputs = inputs[:, local].contiguous()
         logits = reference(inputs)
-        with torch.no_grad():
+        rotated = []
+
+        def record_rotation(x, cos, sin):
+            rotated.append(apply_rope(x, cos, sin))
+            return rotated[-1]
+
+        with torch.no_grad(), patch("litgpt.model.apply_rope", record_rotation), \
+                patch.object(F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention) as sdpa:
             actual = sharded(local_inputs)
+            # Full-head RoPE already produced the exact Q/K buffers needed by SDPA.
+            assert sdpa.call_count == config.n_layer
+            for i, call in enumerate(sdpa.call_args_list):
+                assert call.args[0] is rotated[2 * i] and call.args[1] is rotated[2 * i + 1]
             torch.testing.assert_close(actual, logits[:, local], rtol=1e-5, atol=2e-6)
             if rank == 0:
                 torch.testing.assert_close(actual[0], actual[1], rtol=0, atol=0)

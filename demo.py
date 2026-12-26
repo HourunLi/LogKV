@@ -94,20 +94,26 @@ def _normal_path(path: str | os.PathLike) -> Path:
         return Path(os.path.abspath(p))
 
 
-def _training_speed_metrics(fabric, *, elapsed_s: float, tokens: int, samples: int) -> dict:
+def _training_speed_metrics(fabric, *, elapsed_s: float, tokens: int, samples: int, dense=False, monitor=None) -> dict:
     """Sum actual work, use the slowest rank's step time and largest device peak."""
     counts = torch.tensor([tokens, samples], dtype=torch.int64, device=fabric.device)
     is_cuda = fabric.device.type == "cuda"
-    spans = torch.tensor([
+    values = [
         elapsed_s,
         torch.cuda.max_memory_allocated(fabric.device) if is_cuda else 0,
         torch.cuda.max_memory_reserved(fabric.device) if is_cuda else 0,
-    ], dtype=torch.float64, device=fabric.device)
+    ]
+    if dense and is_cuda:
+        free, _ = torch.cuda.mem_get_info(fabric.device)
+        # Discount memory returned to the driver since this step's peak. Negate for the MAX reduction.
+        headroom = free - (values[2] - torch.cuda.memory_reserved(fabric.device))
+        values.extend([-headroom, monitor.run_high if monitor is not None else 0])
+    spans = torch.tensor(values, dtype=torch.float64, device=fabric.device)
     if fabric.world_size > 1:
         counts = fabric.all_reduce(counts, reduce_op="sum")
         spans = fabric.all_reduce(spans, reduce_op="max")
     total_tokens, total_samples = counts.tolist()
-    step_time, peak_allocated, peak_reserved = spans.tolist()
+    step_time, peak_allocated, peak_reserved, *extra = spans.tolist()
     metrics = {
         "train/step_time_s": step_time,
         "train/tokens": total_tokens,
@@ -119,6 +125,10 @@ def _training_speed_metrics(fabric, *, elapsed_s: float, tokens: int, samples: i
     if is_cuda:
         metrics["train/peak_memory_allocated_bytes"] = int(peak_allocated)
         metrics["train/peak_memory_reserved_bytes"] = int(peak_reserved)
+    if extra:
+        metrics["train/min_estimated_cuda_headroom_bytes"] = int(-extra[0])
+        if extra[1]:
+            metrics["train/max_host_sampled_run_peak_bytes"] = int(extra[1])
     return metrics
 
 
@@ -194,7 +204,7 @@ def _replace_path(src: Path, dst: Path) -> None:
 
 
 def _checkpoint_is_ready(checkpoint_path: Path) -> bool:
-    if not _checkpoint_exists(checkpoint_path):
+    if not _checkpoint_exists(checkpoint_path) or (checkpoint_path.parent / ".dense_checkpoint_in_progress").exists():
         return False
     metadata = _read_checkpoint_metadata(checkpoint_path.parent)
     return not bool(metadata.get("in_progress", False))
@@ -395,6 +405,39 @@ def indexed_insertion(rows, indices, kit, prob, seed, facts, questions):
         return rows
     return torch.cat([_with_synthetic_facts(row[None], kit, prob, [seed, int(index)], facts, questions)
                       for index, row in zip(indices, rows)])
+
+
+def _next_dense_batch(loader_iter, ulysses, device, batch_size, context_length):
+    """Share one CPU-prepared LitData block per sequence group, including its final target."""
+    rows = torch.empty((batch_size, context_length + 1), dtype=torch.int32, device=device)
+    status = torch.zeros((), dtype=torch.int32, device=device)
+    error = None
+    if ulysses.rank == 0:
+        try:
+            tokens = next(loader_iter)
+            if tokens.shape != rows.shape:
+                raise ValueError(f"Expected Dense Ulysses batch {tuple(rows.shape)}, got {tuple(tokens.shape)}")
+            if tokens.dtype != torch.int32 and not torch.equal(tokens, tokens.int()):
+                raise ValueError("Dense Ulysses token IDs must fit in int32")
+            rows.copy_(tokens, non_blocking=True)
+        except Exception as exc:
+            error = exc
+            status.fill_(1 if isinstance(exc, StopIteration) else 2)
+
+    # A failed reader must stop *all* groups before any rank enters FSDP forward.
+    torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MAX)
+    result = status.item()
+    if result == 1:
+        raise StopIteration
+    if result:
+        raise RuntimeError("Dense Ulysses data preparation failed on a group leader") from error
+
+    ulysses.broadcast(rows)
+    denominator = (rows[:, 1:] != -100).sum().clamp_min(1) / ulysses.size
+    width = context_length // ulysses.size
+    start = ulysses.rank * width
+    local = rows[:, start:start + width + 1].long()
+    return local[:, :-1].contiguous(), local[:, 1:].contiguous(), denominator
 
 
 def surprisal_settings(cfg):
@@ -1007,13 +1050,28 @@ def main(
         f"global_batch_size={global_batch_size}, gradient_accumulation_steps={gradient_accumulation_steps}"
     )
     fabric.print("Tensorboard root:", tensorboard_root)
+    dense_ulysses = ulysses is not None and log_kv_dense_mode
     container_memory = None
-    if fabric.global_rank == 0 and _o("smoke_memory_log", smoke_memory_log):
+    memory_log = _o("smoke_memory_log", smoke_memory_log)
+    if (fabric.global_rank == 0 and memory_log) or (dense_ulysses and fabric.local_rank == 0):
         from litgpt.cgroup_memory import ContainerMemory
         try:
-            container_memory = ContainerMemory()
+            container_memory = ContainerMemory(periodic=memory_log)
         except OSError as exc:
             print(f"Host memory telemetry unavailable: {exc}", flush=True)
+
+    def _report_dense_io(stage, started):
+        if not dense_ulysses or fabric.device.type != "cuda":
+            return
+        # Checkpoint work is deliberately outside optimizer step timing and peak resets.
+        peaks = torch.tensor([time.perf_counter() - started, torch.cuda.max_memory_allocated(fabric.device),
+                              torch.cuda.max_memory_reserved(fabric.device), container_memory.run_high if container_memory else 0],
+                             dtype=torch.float64, device=fabric.device)
+        seconds, allocated, reserved, host = fabric.all_reduce(peaks, reduce_op="max").tolist()
+        fabric.print(f"Dense {stage}: {seconds:.1f}s, peak CUDA allocated/reserved "
+                     f"{allocated / 2**30:.2f}/{reserved / 2**30:.2f} GiB"
+                     + (f", max sampled host since launch {host / 2**30:.2f} GiB" if host else ""))
+
     # Checkpoint 去向尽早入日志：save_path 为相对路径时跟随作业的 cwd，
     # 训练完“找不到 checkpoint”十有八九是在另一个目录里找。save_ckpt=False
     # 时这里就是唯一会明说“不会保存”的地方。
@@ -1025,6 +1083,7 @@ def main(
     )
 
     fabric.print(f"Model config initialized: {config_obj.name}")
+    load_start = time.perf_counter()
 
     checkpoint_dir = f"checkpoints/{arch_name}"
     if ckpt_dir is not None:
@@ -1103,7 +1162,12 @@ def main(
     load_dir = initial_load_dir
     if resume_ckpt_path is not None:
         fabric.print(f"Resuming full training state from {resume_ckpt_path}...")
-        fabric.load(resume_ckpt_path, state)
+        if dense_ulysses and use_fsdp and resume_ckpt_path.is_file():
+            from litgpt.dense_resume import load_dense_resume
+
+            load_dense_resume(fabric, resume_ckpt_path, state)
+        else:
+            fabric.load(resume_ckpt_path, state)
         load_dir = str(resume_ckpt_path.parent)
         loaded_global_step = state.get("global_step", 0) or 0
         if isinstance(loaded_global_step, torch.Tensor):
@@ -1117,6 +1181,7 @@ def main(
         load_checkpoint(fabric, model, initial_ckpt_path, strict=True)
         fabric.print("Weights loaded successfully.")
 
+    _report_dense_io("initialization and load", load_start)
     if fsdp_low_memory:
         # Apply after restore: checkpoint param groups can re-enable foreach.
         for group in optimizer.param_groups:
@@ -1253,9 +1318,13 @@ def main(
         remaining = block_ids[global_step * global_batch_size:max_steps * global_batch_size]
         sample_rank = fabric.global_rank if ulysses is None else ulysses.index
         local_ids = remaining[sample_rank::sample_groups].tolist()
-        dataloader = DataLoader(Subset(train_dataset, local_ids), batch_size=micro_batch_size,
-                                pin_memory=True, num_workers=min(num_workers, len(local_ids)), drop_last=True)
-        dataloader = fabric.setup_dataloaders(dataloader, use_distributed_sampler=False)
+
+        def _indexed_loader():
+            return DataLoader(Subset(train_dataset, local_ids), batch_size=micro_batch_size,
+                              pin_memory=True, num_workers=min(num_workers, len(local_ids)), drop_last=True)
+
+        if not dense_ulysses:
+            dataloader = fabric.setup_dataloaders(_indexed_loader(), use_distributed_sampler=False)
     else:
         dataloader = StreamingDataLoader(train_dataset, batch_size=micro_batch_size, pin_memory=True,
                                          num_workers=num_workers, drop_last=True)
@@ -1269,32 +1338,50 @@ def main(
         finished: bool,
         kind: str,
         atomic_model: bool = False,
+        interval_dir: str | None = None,
     ) -> str:
+        if dense_recipe is not None and fabric.device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(fabric.device)
+            save_start = time.perf_counter()
         checkpoint_dir_path = _normal_path(checkpoint_dir_path)
         checkpoint_file = checkpoint_dir_path / "lit_model.pth"
         save_file = checkpoint_dir_path / "lit_model.pth.tmp" if atomic_model else checkpoint_file
+        marker = checkpoint_dir_path / ".dense_checkpoint_in_progress"
+
+        def write_metadata(*, in_progress: bool) -> None:
+            # OBS may reject rename. Keep torn YAML and partial model copies out of auto-resume.
+            if dense_recipe is not None and in_progress:
+                marker.write_text(f"{global_step}\n", encoding="utf-8")
+            _write_checkpoint_metadata(
+                checkpoint_dir_path,
+                global_step=global_step, max_steps=max_steps, data_epoch=data_epoch, num_epochs=num_epochs,
+                finished=finished, kind=kind, in_progress=in_progress, dense_ulysses=dense_recipe,
+            )
+            if dense_recipe is not None and not in_progress:
+                marker.unlink()
+
         if fabric.global_rank == 0:
             os.makedirs(checkpoint_dir_path, exist_ok=True)
             if atomic_model:
                 _remove_path(save_file)
             else:
-                _write_checkpoint_metadata(
-                    checkpoint_dir_path,
-                    global_step=global_step,
-                    max_steps=max_steps,
-                    data_epoch=data_epoch,
-                    num_epochs=num_epochs,
-                    finished=finished,
-                    kind=kind,
-                    in_progress=True,
-                    dense_ulysses=dense_recipe,
-                )
+                write_metadata(in_progress=True)
         fabric.barrier()
 
         state["global_step"] = global_step
         state["data_epoch"] = data_epoch
         fabric.print(f"Saving {kind} checkpoint to {checkpoint_file} ...")
-        fabric.save(str(save_file), state)
+        # Reuse the full Dense FSDP snapshot without gathering the model and Adam state again.
+        source = None
+        if dense_recipe is not None and interval_dir is not None:
+            interval_file = Path(interval_dir) / "lit_model.pth"
+            source = fabric.broadcast(interval_file if fabric.global_rank == 0 and interval_file.is_file() else None)
+        if source is None:
+            fabric.save(str(save_file), state)
+        elif fabric.global_rank == 0:
+            shutil.copyfile(source, save_file)
+            if save_file.stat().st_size != source.stat().st_size:
+                raise RuntimeError(f"Incomplete checkpoint copy from {source} to {save_file}")
         fabric.barrier()
 
         if fabric.global_rank == 0:
@@ -1304,7 +1391,19 @@ def main(
                     "检查磁盘配额 / 共享文件系统同步状态。"
                 )
             if atomic_model:
-                _replace_path(save_file, checkpoint_file)
+                if dense_recipe is not None:
+                    write_metadata(in_progress=True)
+                if dense_recipe is not None and save_file.is_file() and not checkpoint_file.is_dir():
+                    try:
+                        os.replace(save_file, checkpoint_file)
+                    except OSError:
+                        checkpoint_file.unlink(missing_ok=True)
+                        shutil.copyfile(save_file, checkpoint_file)
+                        if checkpoint_file.stat().st_size != save_file.stat().st_size:
+                            raise RuntimeError(f"Incomplete checkpoint copy from {save_file} to {checkpoint_file}")
+                        save_file.unlink()
+                else:
+                    _replace_path(save_file, checkpoint_file)
             if not _checkpoint_exists(checkpoint_file):
                 raise RuntimeError(
                     f"fabric.save 已返回，但 {checkpoint_file} 不存在或为空——"
@@ -1313,17 +1412,10 @@ def main(
             _copy_tokenizer_and_configs([checkpoint_dir, tok_dir], str(checkpoint_dir_path))
             with open(checkpoint_dir_path / "model_config.yaml", "w", encoding="utf-8") as f:
                 yaml.dump(asdict(config_obj), f)
-            _write_checkpoint_metadata(
-                checkpoint_dir_path,
-                global_step=global_step,
-                max_steps=max_steps,
-                data_epoch=data_epoch,
-                num_epochs=num_epochs,
-                finished=finished,
-                kind=kind,
-                dense_ulysses=dense_recipe,
-            )
+            write_metadata(in_progress=False)
         fabric.barrier()
+        if dense_recipe is not None and fabric.device.type == "cuda":
+            _report_dense_io(f"{kind} save at step {global_step}", save_start)
         return str(checkpoint_dir_path)
 
     fabric.print("Starting Continue Pretraining...")
@@ -1468,6 +1560,8 @@ def main(
 
     optimizer.zero_grad(set_to_none=True)
     step_active = False
+    if dense_ulysses and fabric.device.type == "cuda":
+        profile_steps.update(range(global_step + 1, min(global_step + 3, max_steps) + 1))
     fabric.print(
         f"Training timing: host counters every optimizer step; CUDA profile steps={sorted(profile_steps)}. "
         "Stage breakdowns are rank 0 only; throughput uses all ranks and synchronized step boundaries. "
@@ -1483,20 +1577,36 @@ def main(
     if isinstance(loaded_data_epoch, torch.Tensor):
         loaded_data_epoch = loaded_data_epoch.item()
     data_epoch = int(loaded_data_epoch)
-    loader_iter = iter(dataloader)
     run_start_step = global_step
+    flash_reuse_layers = 0
     run_time_s = 0.0
     run_tokens = 0
     speed_log_path = _normal_path(save_path) / "training_metrics.jsonl"
     if fabric.global_rank == 0:
         speed_log_path.parent.mkdir(parents=True, exist_ok=True)
     fabric.print(f"Training speed metrics: {speed_log_path} (appended; cumulative values cover this run only)")
-    synthetic_kit = None
-    if synthetic_retrieval_prob > 0:
+
+    def _make_synthetic_kit():
+        if synthetic_retrieval_prob == 0:
+            return None
         from litgpt.synthetic_retrieval import KINDS, RetrievalKit
         from litgpt.tokenizer import Tokenizer
-        synthetic_kit = RetrievalKit.from_tokenizer(
+        return RetrievalKit.from_tokenizer(
             Tokenizer(tok_dir), tuple(synthetic_kinds.split(",")) if synthetic_kinds else KINDS)
+
+    if dense_ulysses:
+        # Defer tokenizer and worker startup so readers report failures through the same collective.
+        def _dense_rows():
+            batches = iter(_indexed_loader())
+            kit = _make_synthetic_kit()
+            for indices, rows in batches:
+                yield indexed_insertion(rows, indices.tolist(), kit, synthetic_retrieval_prob,
+                                        data_shuffle_seed, synthetic_facts, synthetic_questions)
+
+        loader_iter = _dense_rows() if ulysses.rank == 0 else None
+    else:
+        loader_iter = iter(dataloader)
+        synthetic_kit = _make_synthetic_kit()
 
     if log_kv_surprisal_precomputed:
         bits = np.load(root / "bits.npy", mmap_mode="r", allow_pickle=False)
@@ -1520,31 +1630,35 @@ def main(
             step_active = True
         try:
             with logkv_timed("data", cuda=False):
-                train_data = next(loader_iter)
-                if log_kv_surprisal_precomputed or ulysses is not None:
-                    indices, train_data = train_data
-                    train_data = indexed_insertion(train_data, indices.tolist(), synthetic_kit, synthetic_retrieval_prob,
-                                                  data_shuffle_seed, synthetic_facts, synthetic_questions)
-                    if log_kv_surprisal_precomputed:
-                        for row, (index, ids) in enumerate(zip(indices.tolist(), train_data.cpu().numpy())):
-                            slot = subset_slots[index] if subset_slots is not None else index
-                            if block_hash(ids) != hashes[slot].decode():
-                                raise ValueError(f"precomputed token hash mismatch for block {index}")
-                            stream.add(row, 0, bits[slot, :-1], ids[:-1])
-                elif synthetic_kit is not None:
-                    train_data = _with_synthetic_facts(train_data, synthetic_kit, synthetic_retrieval_prob,
-                                                       [data_shuffle_seed, fabric.global_rank, data_epoch,
-                                                        micro_batch_idx], synthetic_facts, synthetic_questions)
-                inputs = train_data[:, 0:context_length].contiguous().long()
-                targets = train_data[:, 1:context_length + 1].contiguous().long()
                 loss_kwargs = {}
-                if ulysses is not None:
-                    local_length = context_length // ulysses.size
-                    local = slice(ulysses.rank * local_length, (ulysses.rank + 1) * local_length)
-                    loss_kwargs["loss_denominator"] = (targets != -100).sum().clamp_min(1) / ulysses.size
-                    inputs, targets = inputs[:, local].contiguous(), targets[:, local].contiguous()
+                if dense_ulysses:
+                    inputs, targets, loss_kwargs["loss_denominator"] = _next_dense_batch(
+                        loader_iter, ulysses, fabric.device, micro_batch_size, context_length)
+                else:
+                    train_data = next(loader_iter)
+                    if log_kv_surprisal_precomputed or ulysses is not None:
+                        indices, train_data = train_data
+                        train_data = indexed_insertion(train_data, indices.tolist(), synthetic_kit, synthetic_retrieval_prob,
+                                                      data_shuffle_seed, synthetic_facts, synthetic_questions)
+                        if log_kv_surprisal_precomputed:
+                            for row, (index, ids) in enumerate(zip(indices.tolist(), train_data.cpu().numpy())):
+                                slot = subset_slots[index] if subset_slots is not None else index
+                                if block_hash(ids) != hashes[slot].decode():
+                                    raise ValueError(f"precomputed token hash mismatch for block {index}")
+                                stream.add(row, 0, bits[slot, :-1], ids[:-1])
+                    elif synthetic_kit is not None:
+                        train_data = _with_synthetic_facts(train_data, synthetic_kit, synthetic_retrieval_prob,
+                                                           [data_shuffle_seed, fabric.global_rank, data_epoch,
+                                                            micro_batch_idx], synthetic_facts, synthetic_questions)
+                    inputs = train_data[:, 0:context_length].contiguous().long()
+                    targets = train_data[:, 1:context_length + 1].contiguous().long()
+                    if ulysses is not None:
+                        local_length = context_length // ulysses.size
+                        local = slice(ulysses.rank * local_length, (ulysses.rank + 1) * local_length)
+                        loss_kwargs["loss_denominator"] = (targets != -100).sum().clamp_min(1) / ulysses.size
+                        inputs, targets = inputs[:, local].contiguous(), targets[:, local].contiguous()
         except StopIteration:
-            if ulysses is not None and log_kv_dense_mode:
+            if dense_ulysses:
                 raise RuntimeError(f"Dense Ulysses data exhausted at step {global_step}/{max_steps}")
             data_epoch += 1
             if data_epoch > num_epochs:
@@ -1603,6 +1717,7 @@ def main(
             step_time = time.perf_counter() - step_start_time
             speed_metrics = _training_speed_metrics(
                 fabric, elapsed_s=step_time, tokens=step_tokens, samples=step_samples,
+                dense=dense_ulysses, monitor=container_memory,
             )
             run_time_s += speed_metrics["train/step_time_s"]
             run_tokens += speed_metrics["train/tokens"]
@@ -1613,11 +1728,22 @@ def main(
             })
             now = datetime.now()
             avgs = step_stats.averages()
-            if ulysses is not None and log_kv_dense_mode:
+            if dense_ulysses:
                 if (speed_metrics["train/samples"] != global_batch_size
                         or speed_metrics["train/tokens"] != global_batch_size * context_length):
                     raise RuntimeError("Dense Ulysses step did not consume the configured sample and token budget")
                 speed_metrics.update({"train/loss": avgs["loss"], "train/learning_rate": current_lr})
+                speed_metrics["train/flash_reuse_layers"] = flash_reuse_layers
+                # The first backward precedes Adam state allocation. Size reuse from a full steady-state step.
+                if (fabric.device.type == "cuda" and use_fsdp and activation_checkpointing
+                        and global_step == run_start_step + 1 and global_step + 1 < max_steps):
+                    from litgpt.dense_checkpoint import enable_flash_reuse, flash_result_bytes
+
+                    cost = flash_result_bytes(config_obj, micro_batch_size, ulysses.size)
+                    room = speed_metrics["train/min_estimated_cuda_headroom_bytes"]
+                    flash_reuse_layers = enable_flash_reuse(model, Block, cost, room)
+                    fabric.print(f"Dense Ulysses next step: reusing {flash_reuse_layers} Flash outputs, "
+                                 f"estimated headroom {room / 2**30:.2f} GiB, all-layer cost {cost / 2**30:.2f} GiB")
             metrics_txt = " | ".join(f"{k}: {v:.4f}" for k, v in sorted(avgs.items()))
             if metrics_txt:
                 metrics_txt = metrics_txt + " | "
@@ -1668,7 +1794,7 @@ def main(
                     cache_diagnostics["logkv_cache_diagnostics"] = kv["cache_diagnostics"]
                     print(f"LogKV cache diagnostics: {json.dumps(kv['cache_diagnostics'])}", flush=True)
                 host_metrics = {}
-                if container_memory is not None and global_step + 1 == max_steps:
+                if container_memory is not None and global_step + 1 == max_steps and not (dense_ulysses and save_ckpt):
                     host_metrics = container_memory.finish()
                     print(f"Host memory at step completion: {host_metrics}", flush=True)
                 with speed_log_path.open("a", encoding="utf-8") as speed_log:
@@ -1708,6 +1834,7 @@ def main(
                     finished=False,
                     kind="latest",
                     atomic_model=True,
+                    interval_dir=step_save_path,
                 )
                 fabric.print(f"Latest checkpoint updated at {latest_save_path}")
 
@@ -1728,6 +1855,9 @@ def main(
         if fabric.global_rank == 0:
             fabric.print(f"Tokenizer and model_config written to {save_path}")
             fabric.print("Done.")
+
+    if dense_ulysses and save_ckpt and container_memory is not None:
+        print(f"[rank {fabric.global_rank}] Host memory including final save: {container_memory.finish()}", flush=True)
 
     if run_eval in ("after", "both"):
         _run_eval(save_path, eval_benchmark)

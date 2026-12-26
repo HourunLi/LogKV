@@ -146,7 +146,7 @@ def test_training_loop_profiles_global_steps_and_excludes_checkpoint_time(tmp_pa
         global_step=2, max_steps=4, training_finished=False, step_active=False,
         profile_steps={3}, micro_batch_idx=0, gradient_accumulation_steps=2,
         loader_iter=iter([torch.ones(1, 5)] * 4), context_length=4, data_epoch=1, num_epochs=1, synthetic_kit=None,
-        log_kv_dense_mode=False, use_fsdp=use_fsdp, fsdp_low_memory=low_memory, ulysses=None,
+        log_kv_dense_mode=False, use_fsdp=use_fsdp, fsdp_low_memory=low_memory, ulysses=None, dense_ulysses=False,
         fabric=fabric, model=model, optimizer=optimizer, step_stats=step_stats,
         log_kv_second_order_warmup_steps=0, log_kv_second_order_scale=0., entropy_chunk_size=4,
         get_log_kv_second_order_scale=lambda *args: 0., get_lr=lambda *args: .1,
@@ -217,6 +217,32 @@ def test_training_speed_uses_actual_global_tokens_and_slowest_rank():
     assert metrics["train/tokens_per_sec"] == 5
     assert metrics["train/tokens_per_sec_per_device"] == 2.5
     assert metrics["train/samples_per_sec"] == 1.25
+
+
+def test_dense_headroom_uses_tightest_rank_and_peak_reservation():
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "demo.py").read_text())
+    helper = next(node for node in tree.body if getattr(node, "name", "") == "_training_speed_metrics")
+    cuda = Mock()
+    cuda.max_memory_allocated.return_value = 30
+    cuda.max_memory_reserved.return_value = 45
+    cuda.memory_reserved.return_value = 40
+    cuda.mem_get_info.return_value = (35, 80)
+    scope = {"torch": SimpleNamespace(cuda=cuda, int64=torch.int64, float64=torch.float64,
+                                     tensor=lambda values, **kw: torch.tensor(values, dtype=kw["dtype"]))}
+    exec(compile(ast.Module([helper], []), "demo.py", "exec"), scope)
+
+    def reduce(value, reduce_op):
+        if reduce_op == "sum":
+            return value * 2
+        assert reduce_op == "max" and value.tolist() == [2., 30., 45., -30., 90.]
+        return torch.maximum(value, value.new_tensor([1., 31., 50., -25., 95.]))
+
+    fabric = SimpleNamespace(device=torch.device("cuda"), world_size=2, all_reduce=reduce)
+    metrics = scope["_training_speed_metrics"](fabric, elapsed_s=2., tokens=8, samples=1,
+                                               dense=True, monitor=SimpleNamespace(run_high=90))
+    assert metrics["train/min_estimated_cuda_headroom_bytes"] == 25
+    assert metrics["train/max_host_sampled_run_peak_bytes"] == 95
+    assert metrics["train/peak_memory_reserved_bytes"] == 50
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

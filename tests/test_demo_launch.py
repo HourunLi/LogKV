@@ -111,8 +111,14 @@ def test_resave_tokenizer_from_latest_checkpoint(tmp_path):
     assert (latest / "config.json").read_text() == "{}"
 
 
-@pytest.mark.parametrize("smoke,step,expected", [(True, None, 0), (False, 400, 1), (False, 2000, 0)])
-def test_dense_ulysses_launcher_checks_data_and_stops_before_eval(tmp_path, smoke, step, expected):
+@pytest.mark.parametrize("smoke,step,expected,interrupted", [
+    (True, None, 0, False), (False, 400, 1, False), (False, 2000, 0, False), (False, 2000, 1, True),
+])
+def test_dense_ulysses_launcher_checks_data_and_stops_before_eval(tmp_path, smoke, step, expected, interrupted):
+    if interrupted:
+        (tmp_path / ".dense_checkpoint_in_progress").write_text("saving")
+        (tmp_path / "lit_model.pth").write_bytes(b"incomplete")
+        (tmp_path / "checkpoint_meta.yaml").write_text("global_step: 2000\nfinished: true\ndense_ulysses: {selection_size: 16000}\n")
     source = (ROOT / "majob.sh").read_text()
     config = "arc_ulysses_256k_dense" + ("_smoke" if smoke else "") + ".yaml"
     settings = source[source.index("LAUNCH_SETTINGS="):source.index('eval SAVE_DIR=')]
@@ -156,7 +162,7 @@ PYTHON_BIN=probe
                          env={**os.environ, "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}"})
     assert run.returncode == expected, run.stdout + run.stderr
     assert "CHECK_DATA train\nRUN_TRAINING" in run.stdout
-    assert ("CHECK_DATA verify" in run.stdout) == (not smoke and step == 2000)
+    assert ("CHECK_DATA verify" in run.stdout) == (not smoke and expected == 0)
     assert ("本次只训练" in run.stdout) == (expected == 0)
 
 

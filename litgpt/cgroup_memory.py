@@ -50,7 +50,8 @@ def report_memory():
 
 
 class ContainerMemory:
-    def __init__(self):
+    def __init__(self, *, periodic=True):
+        self.periodic = periodic
         self.scope, self.limit, (_, self.current, self.peak) = memory_scope()
         self.kernel_peak = (self.scope / self.peak).is_file()
         self.high = 0
@@ -74,7 +75,7 @@ class ContainerMemory:
         while not self.done.wait(1):
             self.sample()
             seconds += 1
-            if seconds % 30 == 0:
+            if self.periodic and seconds % 30 == 0:
                 print(f"Host memory cgroup peak_bytes={self.high} limit_bytes={self.limit} "
                       f"sampled_run_peak_bytes={self.run_high}", flush=True)
 

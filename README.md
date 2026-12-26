@@ -180,6 +180,20 @@ Smoke 取正式序列的第一条，输出到 `ckpt-logKV/qwen8b-256k-ulysses-de
 正式训练每 400 步保存一次，最终权重位于 `ckpt-logKV/qwen8b-256k-ulysses-dense/lit_model.pth`。
 中断后用原命令续训，恢复时会核对 `checkpoint_meta.yaml` 中的 Dense 训练参数、LitData 索引和选块哈希。
 
+**Dense 训练的速度与内存检查**
+
+每组只由一张卡对应的进程读取并插入合成检索样本，随后广播含最后一个预测目标的完整 token 序列。
+正式作业每次启动或恢复后先跑两步常规重算，让 AdamW 状态完成分配。第 2 步结束时，取所有卡中最小的估算显存余量。
+若余量至少是全部 Flash 输出及反向所需 log-sum-exp 存储量的两倍，且逐层检查点支持选择性重算，
+则从第 3 步开始保留这些张量，省去反向时的 Flash 前向重算。当前 36 层共约 9.14 GiB/卡，触发阈值约 18.28 GiB。
+一步 smoke 只覆盖常规重算路径。实际峰值还受 CUDA 工作区、通信和分配器影响。
+
+在 `training_metrics.jsonl` 中查看 `train/flash_reuse_layers`（0 或 36）、`train/step_time_s`、`train/tokens_per_sec`、
+`train/peak_memory_reserved_bytes` 和 `train/min_estimated_cuda_headroom_bytes`。Linux cgroup 可读时，
+`train/max_host_sampled_run_peak_bytes` 是各节点从启动至当前的最大容器内存采样值，采样间隔 1 秒。
+加载和保存的耗时、峰值单独输出到日志。每个中间保存点只收集一次完整 FSDP 状态，复制为独立的最新权重。
+单文件续训使用内存映射，要求挂载支持 mmap。映射的文件页也可能计入容器内存。
+
 ### K12 零池 CPT 自带的评测
 
 正式配置先跑完整主线和主线 NIAH，再跑 32K、64K、128K、256K、512K、1M 六档。每档模型窗口为目标长度加

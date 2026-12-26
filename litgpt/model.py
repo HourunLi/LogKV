@@ -1261,6 +1261,7 @@ class CausalSelfAttention(nn.Module):
         B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (n_embd)
 
         ulysses = getattr(self, "ulysses", None)
+        dense_ulysses = ulysses is not None and input_pos is None and not self.training_log_kv
         decode = ulysses is not None and input_pos is not None and input_pos.size(-1) == 1
         local_projection = decode and not (self.config.norm_qk and self.config.norm_qk_type == "olmo2")
         query_size = n_head * head_size
@@ -1307,7 +1308,8 @@ class CausalSelfAttention(nn.Module):
             if not decode:
                 q, k, v = ulysses.sequence_to_heads(q, k, v)
                 T = q.size(2) if input_pos is None else input_pos.size(-1)
-                q, k, v = (x[:, :, :T] for x in (q, k, v))
+                if not dense_ulysses:
+                    q, k, v = (x[:, :, :T] for x in (q, k, v))
             elif not local_projection:
                 q, k, v = (x.chunk(ulysses.size, dim=1)[ulysses.rank] for x in (q, k, v))
 
@@ -1321,14 +1323,12 @@ class CausalSelfAttention(nn.Module):
         # key when merging slots, so the merged position sub-channel becomes the
         # expected rotation over the span ("expected RoPE") — no per-token state.
 
-        if self.config.rope_interleave:
-            q_roped = apply_rope_interleave(q[..., :rope_n_elem], cos, sin)
-            k_roped = apply_rope_interleave(k[..., :rope_n_elem], cos, sin)
-        else:
-            q_roped = apply_rope(q[..., :rope_n_elem], cos, sin)
-            k_roped = apply_rope(k[..., :rope_n_elem], cos, sin)
+        rope = apply_rope_interleave if self.config.rope_interleave else apply_rope
+        dense_full_rope = dense_ulysses and rope_n_elem == q.size(-1)
+        q_roped = rope(q if dense_full_rope else q[..., :rope_n_elem], cos, sin)
+        k_roped = rope(k if dense_full_rope else k[..., :rope_n_elem], cos, sin)
         log_kv_forward = self.training_log_kv if input_pos is None else isinstance(self.kv_cache, LogStructuredKVCache)
-        if log_kv_forward and rope_n_elem == q.size(-1):
+        if dense_full_rope or (log_kv_forward and rope_n_elem == q.size(-1)):
             # The rotary output already covers the entire head.
             q, k = q_roped, k_roped
         else:
@@ -1376,7 +1376,6 @@ class CausalSelfAttention(nn.Module):
             # k, v: (B, nh_k, input_pos_maxp1, hs)
             # If input_pos_maxp1 is None -> max_seq_length
 
-        dense_ulysses = ulysses is not None and input_pos is None
         if dense_ulysses and (self.apply_sliding_window_attention or self.config.attention_logit_softcapping is not None):
             raise ValueError("Dense Ulysses requires full causal attention without logit softcapping")
         if dense_ulysses or isinstance(mask, CausalBias):

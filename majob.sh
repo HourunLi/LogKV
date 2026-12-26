@@ -351,7 +351,9 @@ checkpoint_exists() {
 }
 
 checkpoint_finished() {
-    if [ "${DENSE_TRAIN_ONLY}" = true ] && [ "${SAVE_CKPT}" != true ]; then return 1; fi
+    if [ "${DENSE_TRAIN_ONLY}" = true ] && { [ "${SAVE_CKPT}" != true ] || [ -e "${SAVE_DIR}/.dense_checkpoint_in_progress" ]; }; then
+        return 1
+    fi
     python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" "${POST_TRAIN_EVAL_CONFIG}" "${DENSE_TRAIN_ONLY}" <<'EOF'
 import os
 import sys
@@ -413,6 +415,10 @@ EOF
 }
 
 checkpoint_step_label() {
+    if [ "${DENSE_TRAIN_ONLY}" = true ] && [ -e "${SAVE_DIR}/.dense_checkpoint_in_progress" ]; then
+        echo "Dense 根目录保存未完成，将查找完整的 step checkpoint"
+        return
+    fi
     python - "${SAVE_DIR}" "${MAX_STEPS}" "${NUM_EPOCHS}" <<'EOF'
 import os
 import sys
