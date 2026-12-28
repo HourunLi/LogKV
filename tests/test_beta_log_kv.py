@@ -190,14 +190,39 @@ def test_shared_beta_mass_constraint_variance_and_replay(device):
     if device == "cuda":
         from litgpt.log_kv_updates_triton import shared_beta
         stats.zero_()
-        out, chosen = shared_beta(block, None, 64, stats)
-        replay, _ = shared_beta(block, chosen, 64, stats)
+        # The first-order kernel takes the 13 ladder fields, without the Torch-only variance.
+        out, chosen = shared_beta(block[:13], None, 64, stats)
+        replay, _ = shared_beta(block[:13], chosen, 64, stats)
         assert chosen.tolist() == cuts.tolist()
         assert stats.tolist() == [3, 1]
-        for first, second, third in zip(ref, out, replay):
+        for first, second, third in zip(ref[:13], out, replay, strict=True):
             if first is not None:
                 torch.testing.assert_close(first, second)
                 torch.testing.assert_close(second, third, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("index_dtype,base", [(torch.int32, 2**30), (torch.int64, 2**33)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA"))])
+def test_shared_beta_masked_metadata(device, index_dtype, base):
+    # An empty half, a live half, and a two-row tail with one masked position.
+    block = list(entry_block([0] * 6, [0, 0, 1, 1, 0, 2], device))
+    block[0], block[1] = (x.repeat(1, 16) for x in block[:2])
+    pos = torch.arange(6, dtype=index_dtype, device=device) + base
+    block[8], block[9], block[10], block[11] = pos, pos, pos.long() * block[2].long(), pos
+    block[12] = block[2] == 0
+    layout = make_layout([6], device)
+    ref, cuts = merge_blocks(block, [6], mass_limit=4, layout=layout)
+    assert ref[8].tolist() == [0, base + 2, base + 5]
+    assert ref[9].tolist() == [0, base + 3, base + 5]
+    assert ref[10].tolist() == [0, 2 * base + 5, 2 * base + 10]
+    assert ref[11].tolist() == [base, base + 2, base + 4]
+    if device == "cuda":
+        from litgpt.log_kv_updates_triton import shared_beta
+
+        out, chosen = shared_beta(block, None, 4, layout=layout)
+        torch.testing.assert_close(chosen, cuts)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")

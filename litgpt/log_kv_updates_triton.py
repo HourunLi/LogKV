@@ -263,6 +263,9 @@ def _beta_merge(F, S, O, SI, GI, PI, VI, LAYOUT, CUTS, CUT_STATS, NS, NP, NV, NG
         # registers; preserve the same four-row reduction order as K/V.
         for f in tl.static_range(3, 8):
             x = tl.reshape(_read(F[f], S[f], SI, GI, index, NS, zero, valid, 1), (4,))
+            if f == 3 or f == 4 or f == 6:
+                # Direct INT8 stores positions and arrival order in int32; the masked extrema use int64 sentinels.
+                x = x.to(tl.int64)
             for side in tl.static_range(2):
                 member = left if side == 0 else right
                 mass = ml if side == 0 else mr
