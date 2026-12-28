@@ -234,44 +234,48 @@ def _merge_private(cache, fused, compact, lengths, layout, depth, replay):
 
 def _roll_private(cache, pending, fields, fused, row_counts):
     """Make room for a fresh L0 only on lanes with a full L0 and more arrivals."""
-    from litgpt.log_kv_cache import _upload_indices
+    from litgpt.log_kv_cache import _upload
 
     width, capacity = cache.B, cache.L_alloc - 1
-    merges, shifts, spills, clear = {}, [], [], []
+    merges, spills, clear = {}, [], []
+    cache._deferred_pages_dirty = True
     for lane, start, stop in pending:
         base = cache._semantic_lane_base(*lane)
+        physical = cache._deferred_pages[lane]
         # L0 is always the newest, unmerged page. Beta's asymmetric cuts mean
         # page depth cannot be inferred from individual row weights.
-        pages = [0, *cache._deferred_depths.get(lane, ())]
-        shift = len(pages)
-        if len(pages) < capacity:
-            cache._set_semantic_level_count(*lane, len(pages), width)
+        depths = [0, *cache._deferred_depths.get(lane, ())]
+        if len(depths) < capacity:
+            reuse = len(depths)
+            cache._set_semantic_level_count(*lane, reuse, width)
         else:
             # Depths increase with age. Take the oldest two of the first run
             # containing a pair, or spill the oldest page when all are unique.
-            shift = next((i for i in range(len(pages) - 1) if pages[i] == pages[i + 1]), None)
-            if shift is None:
-                shift = len(pages) - 1
-                spills.append((lane, base + shift * width))
-                pages.pop()
+            reuse = next((i for i in range(capacity - 1) if depths[i] == depths[i + 1]), capacity - 1)
+            if reuse == capacity - 1:
+                spills.append((lane, base + physical[reuse] * width))
+                depths.pop()
             else:
-                depth = pages[shift]
-                while shift + 2 < len(pages) and pages[shift + 2] == depth:
-                    shift += 1
-                merges.setdefault(depth, []).append((lane, base + shift * width))
-                pages[shift:shift + 2] = [depth + 1]
-        page = base // width
-        shifts.extend(range(page, page + shift))
+                depth = depths[reuse]
+                while reuse + 2 < capacity and depths[reuse + 2] == depth:
+                    reuse += 1
+                older = base + physical[reuse + 1] * width
+                newer = base + physical[reuse] * width
+                merges.setdefault(depth, []).append((lane, (older, newer)))
+                depths[reuse:reuse + 2] = [depth + 1]
+        # Keep the result in the older page and recycle the free page as logical L0.
+        free = physical[reuse]
+        physical[1:reuse + 1] = physical[:reuse]
+        physical[0] = free
         # A complete next write overwrites all of L0. A5 may leave an odd tail empty.
         if stop - start < width or cache.ablation == "deferred_flat":
-            clear.append(page)
-        cache._deferred_depths[lane] = pages
+            clear.append(base // width + free)
+        cache._deferred_depths[lane] = depths
         cache._set_semantic_level_count(*lane, 0, 0)
 
     device = fields[0].device
     for depth, jobs in merges.items():
-        # Physical indices increase toward older pages. Beta consumes oldest first.
-        src = [(p, p + width) for _, base in jobs for p in (base + width, base)]
+        src = [(p, p + width) for _, pair in jobs for p in pair]
         lengths = np.full(len(jobs), 2 * width, dtype=np.int64)
         layout = make_layout(lengths, "cpu").numpy().ravel()
         take, dst, metadata = cache._semantic_index_tensors(device, src, src[::2], extra=layout)
@@ -290,33 +294,26 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         _append_tier(cache, [lane for lane, _ in spills], [width] * len(spills),
                      None, fused, [], None, source=take)
 
-    # Shift only pages newer than the merge, copying codes and scales verbatim.
-    if not shifts and not clear:
+    if not clear:
         return
-    move, empty = _upload_indices(device, [np.asarray(shifts, dtype=np.int64), np.asarray(clear, dtype=np.int64)])
-    dst = move + 1
-    for i, field in enumerate(_int8_fields(cache, fields)):
-        if field is not None:
-            field = field.view(-1, width, *field.shape[1:])
-            if move.numel():
-                field.index_copy_(0, dst, field.index_select(0, move))
-            if clear and (fused is None or i >= len(fields)):
-                field.index_fill_(0, empty, 0)
-    if clear and fused is not None:
+    empty = _upload(np.asarray(clear, dtype=np.int64), device)
+    targets = _int8_fields(cache, fields)
+    if fused is not None:
         fused.clear(fields, None, empty * width, width)
-    if row_counts is not None:
-        row_counts["moved_rows"] += move.numel() * width
+        targets = targets[len(fields):]
+    for field in targets:
+        if field is not None:
+            field.view(-1, width, *field.shape[1:]).index_fill_(0, empty, 0)
 
 
 def _int8_fields(cache, fields):
     return (*fields, cache.level_k_scale.flatten(0, 4), cache.level_v_scale.flatten(0, 4))
 
 
-def _push_flat(cache, fields, lanes, bases, lengths, stage, fused, row_counts):
+def _push_flat(cache, fields, lanes, starts, lengths, stage, fused, row_counts):
     """Treat full upper pages as one FIFO. Only rows leaving the FIFO need decoding."""
     width = cache.B
     # Within each lane pages run oldest to newest, each page in ascending row order.
-    starts = bases[:, None] + np.arange(cache.L_alloc - 2, 0, -1) * width
     ends = starts + width
     src = np.stack((starts, ends), axis=-1)
     dst = src.copy()
@@ -352,7 +349,7 @@ def _append_deferred(cache, lanes, counts, block, fields, fused, row_counts):
             filled = cache._semantic_level_count(*lane, 0)
             n = min(stop - start, cache.B - filled)
             if n:
-                offset = cache._semantic_lane_base(*lane) + filled
+                offset = cache._semantic_lane_base(*lane) + cache._deferred_pages[lane][0] * cache.B + filled
                 src.append((start, start + n))
                 dst.append((offset, offset + n))
                 cache._set_semantic_level_count(*lane, 0, filled + n)
@@ -408,16 +405,18 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     active = np.flatnonzero(counts)
     lengths = np.asarray(counts, dtype=np.int64)[active]
     bases = np.asarray([cache._semantic_lane_base(*lane) for lane in lanes], dtype=np.int64)
+    pages = cache._deferred_pages[tuple(zip(*lanes))] if cache.ablation == "deferred_flat" else None
     for ell in range(cache.L_alloc - 1):
         if not len(active):
             break
         if ell == 1 and cache.ablation == "deferred_flat" and lengths.max() <= cache.B:
-            return _push_flat(cache, fields, [lanes[i] for i in active], bases[active], lengths,
+            starts = bases[active, None] + pages[active, -2:0:-1] * cache.B
+            return _push_flat(cache, fields, [lanes[i] for i in active], starts, lengths,
                               stage, fused, row_counts)
         top = ell == cache.L_alloc - 2
         # A5 uses the same physical pages above level 0 as one FIFO of first-stage summaries.
         merge = not top and (ell == 0 or cache.ablation not in ("single_stage", "deferred_flat"))
-        first = bases[active] + ell * cache.B
+        first = bases[active] + (ell if pages is None else pages[active, ell]) * cache.B
         filled = np.array([cache._semantic_level_count(*lanes[i], ell) for i in active])
         excess = np.maximum(0, filled + lengths - cache.B)
         carry = 2 * ((excess + 1) // 2) if merge else excess

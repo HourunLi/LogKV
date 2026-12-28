@@ -1158,6 +1158,8 @@ class LogStructuredKVCache(nn.Module):
                                                     copy_pool_tokens, simulated_bytes)
                 levels = shared_tier_levels(archived, self.K_max, B_prime)
             needed = n_groups * self.K_max * levels * (B_prime * (kv_bytes + 26) + 2)
+            if deferred:
+                needed += n_groups * self.K_max * levels * 4  # INT32 page offsets for direct decode.
             # Reserve group-local exact metadata in the common expanded envelope.
             metadata_reserve = self.alpha_exact_tokens * (n_groups - 1) * 9 if self.group_budgets else 0
             self.group_metadata_reserve_bytes = batch_size * metadata_reserve
@@ -1338,6 +1340,12 @@ class LogStructuredKVCache(nn.Module):
             torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, dtype=torch.int16, device=device),
             persistent=False,
         )
+        # Counts and depths stay in logical order. The shared top always maps to itself.
+        self._deferred_pages = (np.broadcast_to(np.arange(self.L_alloc, dtype=np.int64), self.level_count.shape).copy()
+                                if deferred else None)
+        self.register_buffer("level_page_offsets", torch.zeros_like(self.level_count, dtype=torch.int32)
+                             if deferred else None, persistent=False)
+        self._deferred_pages_dirty = False
         self.register_buffer(
             "pad_mask",
             torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, dtype=torch.bool, device=device),
@@ -2853,9 +2861,10 @@ class LogStructuredKVCache(nn.Module):
 
     def _semantic_collect_entries(self, b: int, g: int, c: int) -> list[tuple[torch.Tensor, ...]]:
         entries: list[tuple[torch.Tensor, ...]] = []
-        for ell in range(self.L_alloc):
+        pages = self._deferred_pages[b, g, c] if self._deferred_pages is not None else range(self.L_alloc)
+        for ell, page in enumerate(pages):
             count = self._semantic_level_count(b, g, c, ell)
-            entries.extend(self._semantic_slot_entry(b, g, c, ell, idx) for idx in range(count))
+            entries.extend(self._semantic_slot_entry(b, g, c, page, idx) for idx in range(count))
         return sorted(entries, key=lambda entry: int(entry[11].item()))
 
     def _semantic_capacity_target(self) -> float:
@@ -2986,6 +2995,22 @@ class LogStructuredKVCache(nn.Module):
         merge = torch.argsort(((segment >> 1) << shift) + running, stable=True)
         return perm[merge]
 
+    def _semantic_page_offsets(self):
+        """Row displacements for direct INT8 decode in logical page order."""
+        buf = self.level_page_offsets
+        if self._deferred_pages_dirty:
+            offsets = (self._deferred_pages - np.arange(self.L_alloc)) * self.B
+            host = torch.from_numpy(offsets.astype(np.int32))
+            buf.copy_(host.pin_memory() if buf.is_cuda else host, non_blocking=buf.is_cuda)
+            self._deferred_pages_dirty = False
+        return buf
+
+    def _semantic_level0_pages(self, lane_ids):
+        pages = lane_ids * self.L_alloc
+        if self._deferred_pages is not None:
+            pages += self._deferred_pages[..., 0].reshape(-1)[lane_ids]
+        return pages
+
     def _semantic_clear_level0(self, lanes):
         """Empty level 0 of independent clusters; upper levels and cluster scalars stay.
 
@@ -2999,7 +3024,7 @@ class LogStructuredKVCache(nn.Module):
         self._mid_decode_state = None
         ids = np.fromiter(((b * self.n_groups + g) * self.K_max + c for b, g, c in lanes),
                           dtype=np.int64, count=len(lanes))
-        self._semantic_clear_rows(ids * self.L_alloc, 1)
+        self._semantic_clear_rows(self._semantic_level0_pages(ids), 1)
         self._set_semantic_level_counts(lanes, np.arange(len(lanes)), 0, np.zeros(len(lanes), dtype=np.int64))
 
     def _semantic_clear_rows(self, rows, levels):
@@ -3026,6 +3051,8 @@ class LogStructuredKVCache(nn.Module):
         if not lanes:
             return
         if self._deferred_depths is not None:
+            self._deferred_pages[tuple(zip(*lanes))] = np.arange(self.L_alloc)
+            self._deferred_pages_dirty = True
             for lane in lanes:
                 self._deferred_depths.pop(lane, None)
         if self._update_actions is not None:
@@ -4295,7 +4322,9 @@ class LogStructuredKVCache(nn.Module):
         reinsert = self.gamma_level0_reinsert
         if reinsert:
             level_counts = level_counts[:, :1]
-        span_start = (lane_id * n_levels)[:, None] * self.B + np.arange(level_counts.shape[1]) * self.B
+            span_start = self._semantic_level0_pages(lane_id)[:, None] * self.B
+        else:
+            span_start = (lane_id * n_levels)[:, None] * self.B + np.arange(n_levels) * self.B
         src = _spans_to_index_array(np.stack((span_start, span_start + level_counts), -1).reshape(-1, 2))
         old_counts = level_counts.sum(1)
         counts = old_counts + new_len
@@ -7148,8 +7177,9 @@ class LogStructuredKVCache(nn.Module):
             # After the first insertion, keep the original physical layout and mask unused rows by weight.
             counts[..., 0] = self.B
         counts = counts.reshape(-1, self.K_max * self.L_alloc)
-        levels = np.arange(self.L_alloc - 1, -1, -1, dtype=np.int64)
-        starts = ((np.arange(self.K_max, dtype=np.int64)[:, None] * self.L_alloc + levels) * self.B_prime).reshape(-1)
+        levels = (self._deferred_pages[..., ::-1] if self._deferred_pages is not None
+                  else np.arange(self.L_alloc - 1, -1, -1, dtype=np.int64))
+        starts = ((np.arange(self.K_max)[:, None] * self.L_alloc + levels) * self.B_prime).reshape(-1, counts.shape[1])
         sizes = counts.sum(1)
         width = int(sizes.max(initial=0))
         indices = np.full((len(counts), width), -1, dtype=np.int64)
@@ -7547,6 +7577,8 @@ class LogStructuredKVCache(nn.Module):
             self.tier_cluster.fill_(-1)
             if self._deferred_depths is not None:
                 self._deferred_depths.clear()
+                self._deferred_pages[:] = np.arange(self.L_alloc)
+                self._deferred_pages_dirty = True
                 self._deferred_tier_used = {}
             if self.alpha_bplus:
                 self._bplus_owner.clear()

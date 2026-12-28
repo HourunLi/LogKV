@@ -121,8 +121,9 @@ def test_single_stage_matches_full_int8_buffers(length_k, width):
     full = layout("none")
     assert layout("single_stage") == full
     if length_k == 128:
+        page_shape = full["level_count"][0]
         for mode in DEFERRED:
-            assert layout(mode) == full
+            assert layout(mode) == full | {"level_page_offsets": (page_shape, torch.int32, page_shape.numel() * 4)}
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -163,12 +164,19 @@ def test_deferred_compacts_oldest_full_pages_only_under_pressure(device, mode):
     block = block128([10] + [0] * 63, device)
     start = 0
 
+    def check_offsets():
+        offsets = cache._semantic_page_offsets()
+        assert offsets.dtype == torch.int32 and offsets.device == cache.level_w.device
+        starts = np.arange(cache.L_alloc) * cache.B + offsets.cpu().numpy()
+        assert np.array_equal(starts, cache._deferred_pages * cache.B)
+
     def append(stop):
         nonlocal start
         rows = tuple(x[start:stop] if x is not None else None for x in block)
         cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
         assert cache.level_w.sum() == stop
         assert cache.level_sum_wp.sum() == sum(range(stop))
+        check_offsets()
         start = stop
 
     # Page mass in units of B, oldest first. A Beta 1|3 cut is still a depth-1 summary.
@@ -180,21 +188,37 @@ def test_deferred_compacts_oldest_full_pages_only_under_pressure(device, mode):
     for n, expected in enumerate(pages, 4):
         append(n * 4)
         assert not cache._shared_tier_started and cache.tier_insertions == 0
-        assert private.sum(-1).tolist()[::-1] == [4 * x for x in expected]
-        assert cache.level_p_lo[0, 0, 0, 0].tolist() == list(range(start - 4, start))
+        order = cache._deferred_pages[0, 0, 0, :-1].tolist()
+        assert private.sum(-1)[order].tolist()[::-1] == [4 * x for x in expected]
+        assert cache.level_p_lo[0, 0, 0, order[0]].tolist() == list(range(start - 4, start))
         if n == 4:
             assert (private == 1).all()
+            # A stays in its original slot. Merging A+B frees B and leaves C,D in place.
+            d, c, b, a = order
+            assert a == 0
             append(17)
-            assert private[-1].tolist() == [1, 3, 2, 2]
+            assert cache._deferred_pages[0, 0, 0].tolist() == [b, d, c, a, 4]
+            assert private[a].tolist() == [1, 3, 2, 2]
+            assert cache.level_p_lo[0, 0, 0, [c, d]].flatten().tolist() == list(range(8, 16))
+            idx, _, _, valid = cache._semantic_mid_attention_plan()
+            positions = cache.level_p_lo.flatten(2).gather(2, idx)
+            assert positions[valid].tolist() == [0, 1, 4, 6, *range(8, 17)]
+            entries = cache._semantic_collect_entries(0, 0, 0)
+            assert sum(row[2] for row in entries) == 17
+            assert torch.stack([row[8] for row in entries]).tolist() == positions[valid].tolist()
     append(start + 4)
     if mode == "deferred_flat":
         assert cache.tier_insertions == 2
         assert cache.level_w[0, 0, 0, -1, :2].tolist() == [1, 3]
-        assert private.sum(-1).tolist() == [4, 8, 8, 8]
+        order = cache._deferred_pages[0, 0, 0, :-1].tolist()
+        assert private.sum(-1)[order].tolist() == [4, 8, 8, 8]
     else:
+        assert cache._deferred_pages[0, 0, 0, :-1].tolist() == [order[-1], *order[:-1]]
         assert cache.tier_insertions == 4
         assert cache.level_w[0, 0, 0, -1].sum() == 32
     cache.reset_parameters()
+    assert (cache._deferred_pages == np.arange(cache.L_alloc)).all()
+    check_offsets()
     start = 0
     append(16)
     assert (private == 1).all() and not cache._shared_tier_started
@@ -225,19 +249,54 @@ def test_deferred_hierarchical_partial_page_and_first_spill(device):
     assert (pages[:-1] == 1).all()
     # Gamma returns token 4000 late, after a 2048-row burst has opened a 48-row page.
     archive([*range(2000, 4000), *range(4001, 4049)])
-    assert pages.sum(-1).tolist() == [48, 1000, 1000, 2000, 0]
+    order = cache._deferred_pages[0, 0, 0].tolist()
+    assert pages.sum(-1)[order].tolist() == [48, 1000, 1000, 2000, 0]
     assert cache.level_count[0, 0, 0].tolist() == [48, 500, 500, 500, 0]
-    assert cache.level_p_lo[0, 0, 0, 0, :48].tolist() == list(range(4001, 4049))
+    assert order[0] != 0
+    assert cache.level_p_lo[0, 0, 0, order[0], :48].tolist() == list(range(4001, 4049))
     archive([4000, *range(4049, 4500)])
-    assert cache.level_p_lo[0, 0, 0, 0].tolist() == list(range(4000, 4500))
+    assert cache.level_p_lo[0, 0, 0, order[0]].tolist() == list(range(4000, 4500))
     archive(range(4500, 6500))
     archive(range(6500, 7500))
-    assert pages.sum(-1).tolist() == [500, 1000, 2000, 4000, 0]
+    order = cache._deferred_pages[0, 0, 0].tolist()
+    assert pages.sum(-1)[order].tolist() == [500, 1000, 2000, 4000, 0]
     assert not cache._shared_tier_started and cache.tier_insertions == 0
     archive([7500])
     assert cache.tier_insertions == 500 and pages[-1].sum() == 4000
     assert cache.level_sum_wp[0, 0, 0, -1].sum() == sum(range(4000))
     assert cache.level_w.sum() == 7501 and cache.level_sum_wp.sum() == sum(range(7501))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@torch.inference_mode()
+def test_deferred_int8_decode_preserves_softmax_tile_order():
+    pytest.importorskip("triton")
+    from litgpt.log_kv_int8_attention import attention
+
+    torch.manual_seed(29)
+    shape = (2, 2, 2048, 128)
+    opts = dict(F, **P3, B_prime=43, allocate_second_order=False, rope_n_elem=128, device="cuda",
+                dtype=torch.float32, cos_cache=torch.ones(shape[2:], device="cuda"),
+                sin_cache=torch.zeros(shape[2:], device="cuda"))
+    ref, mapped = (LogStructuredKVCache(shape, shape, ablation=mode, **opts)
+                   for mode in ("none", "deferred_hierarchical"))
+    ref.token_count = mapped.token_count = shape[2]
+    assert ref.K_max * ref.L_alloc * ref.B > 512
+    ref.level_w.random_(0, 8)
+    for codes, scales in ((ref.level_k, ref.level_k_scale), (ref.level_v, ref.level_v_scale)):
+        codes.random_(-127, 128)
+        scales.uniform_(0.005, 0.02)
+    for b, g, c in np.ndindex(mapped._deferred_pages.shape[:-1]):
+        lane = b, g, c
+        pages = mapped._deferred_pages[lane]
+        pages[:-1] = np.roll(pages[:-1], b + 2 * g + c)
+        for name in ("level_k", "level_v", "level_k_scale", "level_v_scale", "level_w"):
+            getattr(mapped, name)[lane][pages.tolist()] = getattr(ref, name)[lane]
+    mapped._deferred_pages_dirty = True
+    q = torch.randn(2, 4, 4, 128, device="cuda")
+    k, v = torch.randn(2, 2, 2, 4, 128, device="cuda")
+    args = q, k, v, 128**-0.5, True
+    assert torch.equal(attention(ref, *args), attention(mapped, *args))
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -288,6 +347,13 @@ def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
     for field, total in [(cache.level_w, 113), (cache.level_sum_wp, sum(range(113)))]:
         visible = field.flatten(2).gather(2, idx).masked_fill(~valid, 0)
         assert visible.sum(-1).tolist() == [[total, 0], [0, 0]]
+    hot = cache._deferred_pages[0, 0, 0].copy()
+    assert cache._semantic_page_offsets()[0, 0, 1].any()
+    cache._semantic_clear_clusters([(0, 0, 1)])
+    assert cache._deferred_pages[0, 0, 1].tolist() == list(range(cache.L_alloc))
+    assert not cache._semantic_page_offsets()[0, 0, 1].any()
+    assert np.array_equal(cache._deferred_pages[0, 0, 0], hot)
+    assert cache.level_w.sum() == 100
 
 
 @torch.inference_mode()

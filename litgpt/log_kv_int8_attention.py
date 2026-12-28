@@ -12,12 +12,12 @@ def _read(C, S, row, d, valid, D: tl.constexpr):
 
 
 @triton.jit
-def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, AK, AV, AKS, AVS, POS, VALID, OFF,
+def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, PAGE_OFFSETS, AK, AV, AKS, AVS, POS, VALID, OFF,
                COS, SIN, RK, RV, OUT, LSE, N, A, R, T, QT, SCALE,
                Q0, Q1, Q2, Q3, K0, K1, K2, K3, V0, V1, V2, V3,
                G: tl.constexpr, H: tl.constexpr, D: tl.constexpr, DR: tl.constexpr,
                ACAP: tl.constexpr, GROUP_POOL: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
-               COPY_LOGIT_BIAS: tl.constexpr,
+               COPY_LOGIT_BIAS: tl.constexpr, PAGE_WIDTH: tl.constexpr,
                RCAP: tl.constexpr, CS0: tl.constexpr, CS1: tl.constexpr, SS0: tl.constexpr, SS1: tl.constexpr,
                CAUSAL: tl.constexpr, SPLIT: tl.constexpr, SLICE: tl.constexpr, BQ: tl.constexpr, BK: tl.constexpr):
     qi = tl.program_id(0) * BQ + tl.arange(0, BQ)
@@ -49,6 +49,9 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, AK, AV, AKS, AVS, POS, VALID, OFF
         s = i + tl.arange(0, BK)
         ladder = (s < N) & (s < end)
         row = lane * N + s
+        if PAGE_WIDTH:
+            # Preserve the original softmax tile order across private page rotations.
+            row += tl.load(PAGE_OFFSETS + row // PAGE_WIDTH, ladder, 0)
         mass = tl.load(W + row, ladder, 0)
         ladder = ladder & (mass > 0)
         key = _read(LK, LKS, row, d, ladder, D)
@@ -116,16 +119,17 @@ def attention(cache, q, k, v, scale, causal):
     lse = torch.empty((chunks, b, h, qt), device=q.device, dtype=torch.float32) if split else out
     # A=0 masks all exact-pool reads. Supply existing buffers as unused pointers.
     pool_pos = getattr(cache, "alpha_pos", cache.recent_pos)
+    offsets = cache._semantic_page_offsets() if n else None
     _attention[(triton.cdiv(qt, 16), b*h, chunks)](
         q, k, v, cache.level_k, cache.level_v, cache.level_k_scale, cache.level_v_scale,
-        cache.level_w, getattr(cache, "alpha_k_raw", cache.level_k), getattr(cache, "alpha_v", cache.level_v),
+        cache.level_w, offsets, getattr(cache, "alpha_k_raw", cache.level_k), getattr(cache, "alpha_v", cache.level_v),
         getattr(cache, "alpha_k_raw_scale", cache.level_k_scale), getattr(cache, "alpha_v_scale", cache.level_v_scale),
         pool_pos, getattr(cache, "alpha_valid", cache.pad_mask), getattr(cache, "pool_offsets", pool_pos),
         cache.cos_cache, cache.sin_cache,
         cache.recent_k, cache.recent_v, out, lse, n, a, r, t, qt, scale,
         *q.stride(), *k.stride(), *v.stride(), cache.n_groups, h, dim, cache.rope_n_elem,
         cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets), bool(cache.copy_pool_tokens),
-        cache.copy_pool_logit_bias,
+        cache.copy_pool_logit_bias, cache.B if offsets is not None else 0,
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:
