@@ -322,6 +322,22 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml
 `insertions` 和 `merges` 分别累计整个请求中的顶层插入行数和合并次数。每次合并释放一行，
 因此合并次数等于插入行数减去最终占用行数。A4 的超额比例应为零，若合并次数也为零，该档没有触发配额限制。
 
+## P3 延迟合并消融（128K）
+
+两组复用 Full P3 的 K12 CPT 权重和 128K 全部长评任务，每任务最多 100 条，默认跳过 32K 主线。
+K=24、P=2048、B′=356。以下阈值按每个 KV 组内单簇累计归档的 token 数计算，不含近期窗口和 P3 精确池中的 token。
+两组前期都按整页合并。归档数首次超过 1,424 时，四个私有页已满，最老两页的 712 个单 token 槽压成 356 个摘要槽，腾出一页。
+
+- `deferred_flat` 在归档数超过 2,492 后沿用 A5。第 0 层将超额行数向上取偶，合并相应数量的最老行。一级摘要按先进先出顺序溢出到共享顶层，私有页内不再递归合并。
+- `deferred_hierarchical` 继续按整页合并，优先选取最浅可配对深度中最老的两页。归档数超过 5,340 时，首次将最老的整页转入共享顶层。
+
+两组均记录 `inference_metrics.top_tier`，结果分别写入 `evaluate/ulysses_k12_checkpoint_<模式>/long128k/`。
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_ablation_deferred_flat.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_deferred_hierarchical.yaml
+```
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

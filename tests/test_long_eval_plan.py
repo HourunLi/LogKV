@@ -349,6 +349,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
     assert done.returncode == 0 and len(main) == 1, done.stderr
     done, reference = _launcher(tmp_path, configs / "eval_ulysses_p3_full.yaml")
     assert done.returncode == 0 and len(reference) == 7, done.stderr
+    model = next(line for line in done.stdout.splitlines() if line.startswith("MODEL|"))
     first = reference[0]
     assert first[1:-1] == main[0][1:-1] and "--limit" not in first[1]
     assert first[-1] == original[0][-1]  # Native width and P3 settings for the main line.
@@ -406,6 +407,17 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
                 assert actual == ceiling
             expected["--log_kv_B_prime"] = str(width)
             assert flags(row) == expected
+
+    ref, = [row for row in reference if row[4] == "[131072]"]
+    for mode in ("deferred_flat", "deferred_hierarchical"):
+        done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")
+        assert done.returncode == 0 and len(rows) == 1, done.stderr
+        assert model in done.stdout.splitlines()
+        row, = rows
+        assert Path(row[0]) == Path(first[0]).parent / f"ulysses_k12_checkpoint_{mode}" / "long128k"
+        assert row[1:-1] == ref[1:-1]
+        assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
+        assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
 
 
 def test_the_launcher_runs_one_pass_per_length(tmp_path):

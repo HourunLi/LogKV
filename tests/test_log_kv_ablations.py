@@ -1,9 +1,12 @@
 """Inference-only P3 ablations, including the real group-32 INT8 storage path."""
+import numpy as np
 import pytest
 import torch
 
 from litgpt.config import Config
 from litgpt.log_kv_cache import LogStructuredKVCache
+from litgpt.log_kv_int8 import encode
+from litgpt.log_kv_phase2 import MergeCounts
 from litgpt.log_kv_shared import _tier_plan, tier_stats
 from litgpt.model import GPT
 from test_alpha_bplus import F, cache_for
@@ -12,6 +15,7 @@ from test_beta_log_kv import entry_block
 
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
 P3 = dict(alpha_swap_policy="p3")
+DEFERRED = ("deferred_flat", "deferred_hierarchical")
 
 
 def block128(values, device):
@@ -114,7 +118,11 @@ def test_single_stage_matches_full_int8_buffers(length_k, width):
         return {name: (x.shape, x.dtype, x.untyped_storage().nbytes()) for name, x in cache.named_buffers()
                 if name not in ("cos_cache", "sin_cache")}
 
-    assert layout("single_stage") == layout("none")
+    full = layout("none")
+    assert layout("single_stage") == full
+    if length_k == 128:
+        for mode in DEFERRED:
+            assert layout(mode) == full
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -143,6 +151,143 @@ def test_single_stage_keeps_first_split_and_forwards_oldest_summaries(device):
     assert tier_stats([cache]) == dict(requests=1, clusters=16, over_quota=1, insertions=21, merges=5)
     assert cache.level_w.sum() == 62
     assert cache.level_sum_wp.sum() == sum(range(62))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", DEFERRED)
+@torch.inference_mode()
+def test_deferred_compacts_oldest_full_pages_only_under_pressure(device, mode):
+    cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
+    assert cache.real_int8 and (cache.L_alloc - 1, cache.B) == (4, 4)
+    cache.tier_insertions = 0
+    block = block128([10] + [0] * 63, device)
+    start = 0
+
+    def append(stop):
+        nonlocal start
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
+        assert cache.level_w.sum() == stop
+        assert cache.level_sum_wp.sum() == sum(range(stop))
+        start = stop
+
+    # Page mass in units of B, oldest first. A Beta 1|3 cut is still a depth-1 summary.
+    pages = [(1, 1, 1, 1), (2, 1, 1, 1), (2, 2, 1, 1), (2, 2, 2, 1)]
+    if mode == "deferred_hierarchical":
+        pages += [(4, 2, 1, 1), (4, 2, 2, 1), (4, 4, 1, 1), (4, 4, 2, 1),
+                  (8, 2, 1, 1), (8, 2, 2, 1), (8, 4, 1, 1), (8, 4, 2, 1)]
+    private = cache.level_w[0, 0, 0, :-1]
+    for n, expected in enumerate(pages, 4):
+        append(n * 4)
+        assert not cache._shared_tier_started and cache.tier_insertions == 0
+        assert private.sum(-1).tolist()[::-1] == [4 * x for x in expected]
+        assert cache.level_p_lo[0, 0, 0, 0].tolist() == list(range(start - 4, start))
+        if n == 4:
+            assert (private == 1).all()
+            append(17)
+            assert private[-1].tolist() == [1, 3, 2, 2]
+    append(start + 4)
+    if mode == "deferred_flat":
+        assert cache.tier_insertions == 2
+        assert cache.level_w[0, 0, 0, -1, :2].tolist() == [1, 3]
+        assert private.sum(-1).tolist() == [4, 8, 8, 8]
+    else:
+        assert cache.tier_insertions == 4
+        assert cache.level_w[0, 0, 0, -1].sum() == 32
+    cache.reset_parameters()
+    start = 0
+    append(16)
+    assert (private == 1).all() and not cache._shared_tier_started
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_deferred_hierarchical_partial_page_and_first_spill(device):
+    shape = (1, 1, 16384, 128)
+    opts = dict(F, **P3, ablation="deferred_hierarchical", cluster_k_max=2, B_prime=500,
+                recent_size=2048, semantic_flush_granularity=2048, allocate_second_order=False)
+    cache = LogStructuredKVCache(shape, shape, device=device, dtype=torch.float32, **opts, rope_n_elem=128,
+                                 cos_cache=torch.ones(1, 128, device=device).expand(shape[2:]),
+                                 sin_cache=torch.zeros(1, 128, device=device).expand(shape[2:]))
+    cache.tier_insertions = 0
+
+    def archive(positions):
+        pos = torch.tensor([positions], device=device)
+        kv = torch.ones(1, 1, len(positions), 128, device=device)
+        # Force this entire flush into one cluster, including its first seed.
+        n = len(positions)
+        with cache._semantic_deferred_scalars():
+            cache._semantic_attach_commit(np.zeros((1, 1, n), dtype=np.int8), np.arange(n)[None], np.array([n]),
+                                          kv, kv, pos, [positions], record=False)
+
+    pages = cache.level_w[0, 0, 0]
+    archive(range(2000))
+    assert (pages[:-1] == 1).all()
+    # Gamma returns token 4000 late, after a 2048-row burst has opened a 48-row page.
+    archive([*range(2000, 4000), *range(4001, 4049)])
+    assert pages.sum(-1).tolist() == [48, 1000, 1000, 2000, 0]
+    assert cache.level_count[0, 0, 0].tolist() == [48, 500, 500, 500, 0]
+    assert cache.level_p_lo[0, 0, 0, 0, :48].tolist() == list(range(4001, 4049))
+    archive([4000, *range(4049, 4500)])
+    assert cache.level_p_lo[0, 0, 0, 0].tolist() == list(range(4000, 4500))
+    archive(range(4500, 6500))
+    archive(range(6500, 7500))
+    assert pages.sum(-1).tolist() == [500, 1000, 2000, 4000, 0]
+    assert not cache._shared_tier_started and cache.tier_insertions == 0
+    archive([7500])
+    assert cache.tier_insertions == 500 and pages[-1].sum() == 4000
+    assert cache.level_sum_wp[0, 0, 0, -1].sum() == sum(range(4000))
+    assert cache.level_w.sum() == 7501 and cache.level_sum_wp.sum() == sum(range(7501))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_deferred_flat_direct_tier_fill_matches_ordered_fallback(device):
+    fast, ref = (cache_for(device, **P3, ablation="deferred_flat", cluster_k_max=2) for _ in range(2))
+    ref._deferred_tier_used = None
+    ref._phase2_merges = MergeCounts(ref, boundary=32)
+    lanes = [(0, 0, 1), (0, 1, 0), (0, 1, 1)]
+    block = block128(range(114), device)
+    start = 0
+    # Each lane fills 28 tokens privately. Group 1 then fills its eight shared slots before group 0.
+    for n, used in [(28, {}), (2, {0: 1, 1: 2}), (6, {0: 4, 1: 8}), (2, None)]:
+        stop = start + n * len(lanes)
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        for cache in (fast, ref):
+            with cache._semantic_deferred_scalars():
+                cache._semantic_append_entries_batched(lanes, [n] * len(lanes), rows)
+        assert fast._deferred_tier_used == used
+        for name in ("tier_cluster", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp", "level_order",
+                     "level_k", "level_v", "level_k_scale", "level_v_scale"):
+            assert torch.equal(getattr(fast, name), getattr(ref, name)), name
+        start = stop
+    counts = ref._phase2_merges.finish(ref)
+    assert sum(counts[1]["beta"]) > 0 and sum(counts[1]["tier"]) == 2
+    fast.reset_parameters()
+    assert fast._deferred_tier_used == {} and (fast.tier_cluster == -1).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", DEFERRED)
+@torch.inference_mode()
+def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
+    cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
+    block = block128([0] * 100 + [(-1)**i * i for i in range(100, 113)], device)
+    cache._semantic_append_entries_batched([(0, 0, 0), (0, 1, 0), (0, 0, 1)], [100, 0, 13], block)
+    # The cold cluster remains unmerged even while the other has reached the shared tier.
+    cold = cache.level_w[0, 0, 1, :-1] > 0
+    assert (cache.level_w[0, 0, 1, :-1][cold] == 1).all()
+    pos = cache.level_p_lo[0, 0, 1, :-1][cold].long()
+    assert pos.sort().values.tolist() == list(range(100, 113))
+    codes, scales = encode(block[1][pos])
+    assert torch.equal(cache.level_v[0, 0, 1, :-1][cold], codes)
+    assert torch.equal(cache.level_v_scale[0, 0, 1, :-1][cold], scales)
+    assert (cache.tier_cluster[0, 0] == 0).all()
+    idx, _, _, valid = cache._semantic_mid_attention_plan()
+    assert torch.equal(valid.sum(-1), cache.level_w.flatten(2).count_nonzero(-1))
+    for field, total in [(cache.level_w, 113), (cache.level_sum_wp, sum(range(113)))]:
+        visible = field.flatten(2).gather(2, idx).masked_fill(~valid, 0)
+        assert visible.sum(-1).tolist() == [[total, 0], [0, 0]]
 
 
 @torch.inference_mode()
@@ -212,6 +357,8 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="fixed_pairs")
     run(ablation="fixed_top")
     run(ablation="single_stage")
+    for mode in DEFERRED:
+        run(ablation=mode)
     for before, after in zip(baseline, run(ablation="none")):
         assert torch.equal(before, after)
     # As at 32K, two private levels leave no recursive compaction to disable.

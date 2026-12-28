@@ -157,6 +157,227 @@ def append_bplus(cache, lanes, counts, block):
         append_shared(cache, private, lengths, _take(block, indices[count:]))
 
 
+def _fill_deferred_tier(cache, lanes, lengths, source):
+    """Before the first shared merge, each group's free slots form one contiguous suffix."""
+    from litgpt.log_kv_cache import _ranges_to_index_array, _upload_indices
+
+    used = cache._deferred_tier_used
+    capacity = cache.K_max * cache.B
+    starts, owners = [], []
+    for (b, g, c), n in zip(lanes, lengths):
+        group = b * cache.n_groups + g
+        offset = used.get(group, 0)
+        if offset + n > capacity:
+            return False
+        starts.append(group * capacity + offset)
+        owners.append(c)
+        used[group] = offset + int(n)
+
+    slots = _ranges_to_index_array(starts, lengths)
+    pages, within = np.divmod(slots, cache.B)
+    physical = ((pages + 1) * cache.L_alloc - 1) * cache.B + within
+    dst, tags, clusters = _upload_indices(source.device, [physical, slots, np.repeat(owners, lengths)])
+    for field in _int8_fields(cache, cache._semantic_flat_level_fields()):
+        if field is not None:
+            field.index_copy_(0, dst, field.index_select(0, source))
+    cache.tier_cluster.view(-1).index_copy_(0, tags, clusters.to(cache.tier_cluster.dtype))
+    cache._shared_tier_started = True
+    diagnostics = logkv_cache_diagnostics(cache)
+    if diagnostics is not None:
+        diagnostics.rows["route"]["moved_rows"] += source.numel()
+    return True
+
+
+def _append_tier(cache, tier_lanes, lengths, compact, fused, decisions, replay, *, source=None):
+    if cache.tier_insertions is not None:
+        cache.tier_insertions += len(source) if source is not None else len(compact[0])
+    if cache._deferred_tier_used is not None:
+        if (source is not None and getattr(cache, "_phase2_merges", None) is None
+                and _fill_deferred_tier(cache, tier_lanes, lengths, source)):
+            return
+        # Once an ordered job is queued, later writes must follow it until reset.
+        cache._deferred_tier_used = None
+    if source is not None:
+        compact = ladder_rows(cache, cache._semantic_flat_level_fields(), source)
+    if fused is None:
+        offset = 0
+        for lane, size in zip(tier_lanes, lengths):
+            _tier(cache, lane, _take(compact, slice(offset, offset + size)), decisions, replay)
+            offset += size
+    else:
+        steps = None if replay is None else next(replay)
+        pending = getattr(cache, "_shared_tier_queue", None)
+        if steps is None:
+            steps = torch.empty((len(compact[0]), 2), dtype=torch.int32, device=compact[0].device)
+            decisions.append(steps)
+        job = (tier_lanes, lengths, compact, steps, replay is not None)
+        if getattr(cache, "_phase2_merges", None) is not None:
+            cache._phase2_merges.jobs.append((tier_lanes, lengths, compact[8], steps))
+        if pending is None:
+            fused.shared_tier_batch(cache, [job])
+        else:
+            pending.append(job)
+
+
+def _merge_private(cache, fused, compact, lengths, layout, depth, replay):
+    cuts = None if replay is None else next(replay)
+    stats = getattr(cache, "beta_cut_stats", None)
+    limit = 2 ** (depth + 2)
+    if cache.ablation == "fixed_pairs" and replay is None:
+        # Use the existing cut application in both Torch and Triton. Two-row tails use sentinel 1.
+        cuts = (layout[:, 1] // 2).to(torch.uint8)
+    with logkv_timed("route_beta", enabled=replay is None):
+        if fused is None:
+            return merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats, layout=layout)
+        return fused.shared_beta(compact, cuts, limit, stats, layout=layout)
+
+
+def _roll_private(cache, pending, fields, fused, row_counts):
+    """Make room for a fresh L0 only on lanes with a full L0 and more arrivals."""
+    from litgpt.log_kv_cache import _upload_indices
+
+    width, capacity = cache.B, cache.L_alloc - 1
+    merges, shifts, spills, clear = {}, [], [], []
+    for lane, start, stop in pending:
+        base = cache._semantic_lane_base(*lane)
+        # L0 is always the newest, unmerged page. Beta's asymmetric cuts mean
+        # page depth cannot be inferred from individual row weights.
+        pages = [0, *cache._deferred_depths.get(lane, ())]
+        shift = len(pages)
+        if len(pages) < capacity:
+            cache._set_semantic_level_count(*lane, len(pages), width)
+        else:
+            # Depths increase with age. Take the oldest two of the first run
+            # containing a pair, or spill the oldest page when all are unique.
+            shift = next((i for i in range(len(pages) - 1) if pages[i] == pages[i + 1]), None)
+            if shift is None:
+                shift = len(pages) - 1
+                spills.append((lane, base + shift * width))
+                pages.pop()
+            else:
+                depth = pages[shift]
+                while shift + 2 < len(pages) and pages[shift + 2] == depth:
+                    shift += 1
+                merges.setdefault(depth, []).append((lane, base + shift * width))
+                pages[shift:shift + 2] = [depth + 1]
+        page = base // width
+        shifts.extend(range(page, page + shift))
+        # A complete next write overwrites all of L0. A5 may leave an odd tail empty.
+        if stop - start < width or cache.ablation == "deferred_flat":
+            clear.append(page)
+        cache._deferred_depths[lane] = pages
+        cache._set_semantic_level_count(*lane, 0, 0)
+
+    device = fields[0].device
+    for depth, jobs in merges.items():
+        # Physical indices increase toward older pages. Beta consumes oldest first.
+        src = [(p, p + width) for _, base in jobs for p in (base + width, base)]
+        lengths = np.full(len(jobs), 2 * width, dtype=np.int64)
+        layout = make_layout(lengths, "cpu").numpy().ravel()
+        take, dst, metadata = cache._semantic_index_tensors(device, src, src[::2], extra=layout)
+        compact = ladder_rows(cache, fields, take)
+        layout = metadata.view(-1, 3)
+        stage, cuts = _merge_private(cache, fused, compact, lengths, layout, depth, None)
+        if getattr(cache, "_phase2_merges", None) is not None:
+            cache._phase2_merges.beta(compact, stage, layout, cuts, [lane for lane, _ in jobs], lengths)
+        del compact
+        store_rows(cache, fields, dst, stage)
+        del stage
+        if row_counts is not None:
+            row_counts["computed_rows"] += dst.numel()
+    if spills:
+        (take,) = cache._semantic_index_tensors(device, [(p, p + width) for _, p in spills])
+        _append_tier(cache, [lane for lane, _ in spills], [width] * len(spills),
+                     None, fused, [], None, source=take)
+
+    # Shift only pages newer than the merge, copying codes and scales verbatim.
+    if not shifts and not clear:
+        return
+    move, empty = _upload_indices(device, [np.asarray(shifts, dtype=np.int64), np.asarray(clear, dtype=np.int64)])
+    dst = move + 1
+    for i, field in enumerate(_int8_fields(cache, fields)):
+        if field is not None:
+            field = field.view(-1, width, *field.shape[1:])
+            if move.numel():
+                field.index_copy_(0, dst, field.index_select(0, move))
+            if clear and (fused is None or i >= len(fields)):
+                field.index_fill_(0, empty, 0)
+    if clear and fused is not None:
+        fused.clear(fields, None, empty * width, width)
+    if row_counts is not None:
+        row_counts["moved_rows"] += move.numel() * width
+
+
+def _int8_fields(cache, fields):
+    return (*fields, cache.level_k_scale.flatten(0, 4), cache.level_v_scale.flatten(0, 4))
+
+
+def _push_flat(cache, fields, lanes, bases, lengths, stage, fused, row_counts):
+    """Treat full upper pages as one FIFO. Only rows leaving the FIFO need decoding."""
+    width = cache.B
+    # Within each lane pages run oldest to newest, each page in ascending row order.
+    starts = bases[:, None] + np.arange(cache.L_alloc - 2, 0, -1) * width
+    ends = starts + width
+    src = np.stack((starts, ends), axis=-1)
+    dst = src.copy()
+    src[:, 0, 0] += lengths
+    dst[:, -1, 1] -= lengths
+    spill = np.stack((starts[:, 0], src[:, 0, 0]), axis=-1)
+    tail = np.stack((dst[:, -1, 1], ends[:, -1]), axis=-1)
+    take, move, keep, write = cache._semantic_index_tensors(stage[0].device, spill, src, dst, tail)
+    _append_tier(cache, lanes, lengths, None, fused, [], None, source=take)
+    if move.numel():
+        for field in _int8_fields(cache, fields):
+            if field is not None:
+                field.index_copy_(0, keep, field.index_select(0, move))
+    store_rows(cache, fields, write, stage)
+    if row_counts is not None:
+        row_counts["moved_rows"] += move.numel() + write.numel()
+
+
+def _append_deferred(cache, lanes, counts, block, fields, fused, row_counts):
+    """Fill private pages before merging. Return saturated flat lanes to A5 in input order."""
+    flat = cache.ablation == "deferred_flat"
+    device = block[0].device
+    starts = np.cumsum(counts) - counts
+    active = [(lane, int(start), int(start + n)) for lane, start, n in zip(lanes, starts, counts) if n]
+    fifo = []
+    while active:
+        src, dst, pending = [], [], []
+        for lane, start, stop in active:
+            depths = cache._deferred_depths.get(lane, ())
+            if flat and len(depths) == cache.L_alloc - 2 and all(depths):
+                fifo.append((lane, start, stop))
+                continue
+            filled = cache._semantic_level_count(*lane, 0)
+            n = min(stop - start, cache.B - filled)
+            if n:
+                offset = cache._semantic_lane_base(*lane) + filled
+                src.append((start, start + n))
+                dst.append((offset, offset + n))
+                cache._set_semantic_level_count(*lane, 0, filled + n)
+            if start + n < stop:
+                pending.append((lane, start + n, stop))
+        if src:
+            if sum(b - a for a, b in src) == len(block[0]):
+                (write,) = cache._semantic_index_tensors(device, dst)
+                store_rows(cache, fields, write, block)
+            else:
+                take, write = cache._semantic_index_tensors(device, src, dst)
+                store_rows(cache, fields, write, _take(block, take))
+            if row_counts is not None:
+                row_counts["moved_rows"] += write.numel()
+        if pending:
+            _roll_private(cache, pending, fields, fused, row_counts)
+        active = pending
+    if fifo:
+        if len(fifo) == len(lanes) and sum(b - a for _, a, b in fifo) == len(block[0]):
+            return lanes, counts, block
+        fifo.sort(key=lambda job: job[1])
+        (take,) = cache._semantic_index_tensors(device, [(a, b) for _, a, b in fifo])
+        return [lane for lane, _, _ in fifo], [b - a for _, a, b in fifo], _take(block, take)
+
+
 def append_shared(cache, lanes, counts, block, replay_data=None):
     """Save writes' source rows and discrete decisions. Recompute only arithmetic in replay."""
     record = cache._update_actions is not None
@@ -177,6 +398,12 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     fused = _triton_updates() if _fused_on(block[0]) else None
     fields = cache._semantic_flat_level_fields()
 
+    if cache._deferred_depths is not None:
+        tail = _append_deferred(cache, lanes, counts, block, fields, fused, row_counts)
+        if tail is None:
+            return
+        lanes, counts, block = tail
+
     stage = block
     active = np.flatnonzero(counts)
     lengths = np.asarray(counts, dtype=np.int64)[active]
@@ -184,9 +411,12 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     for ell in range(cache.L_alloc - 1):
         if not len(active):
             break
+        if ell == 1 and cache.ablation == "deferred_flat" and lengths.max() <= cache.B:
+            return _push_flat(cache, fields, [lanes[i] for i in active], bases[active], lengths,
+                              stage, fused, row_counts)
         top = ell == cache.L_alloc - 2
         # A5 uses the same physical pages above level 0 as one FIFO of first-stage summaries.
-        merge = not top and (ell == 0 or cache.ablation != "single_stage")
+        merge = not top and (ell == 0 or cache.ablation not in ("single_stage", "deferred_flat"))
         first = bases[active] + ell * cache.B
         filled = np.array([cache._semantic_level_count(*lanes[i], ell) for i in active])
         excess = np.maximum(0, filled + lengths - cache.B)
@@ -236,42 +466,13 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
         active, lengths = active[over], compact_lengths
         if top:
             tier_lanes = [lanes[i] for i in active]
-            if cache.tier_insertions is not None:
-                cache.tier_insertions += len(compact[0])
-            if fused is None:
-                offset = 0
-                for lane, size in zip(tier_lanes, lengths):
-                    _tier(cache, lane, _take(compact, slice(offset, offset + size)), decisions, replay)
-                    offset += size
-            else:
-                steps = None if replay is None else next(replay)
-                pending = getattr(cache, "_shared_tier_queue", None)
-                if steps is None:
-                    steps = torch.empty((len(compact[0]), 2), dtype=torch.int32, device=take.device)
-                    decisions.append(steps)
-                job = (tier_lanes, lengths, compact, steps, replay is not None)
-                if getattr(cache, "_phase2_merges", None) is not None:
-                    cache._phase2_merges.jobs.append((tier_lanes, lengths, compact[8], steps))
-                if pending is None:
-                    fused.shared_tier_batch(cache, [job])
-                else:
-                    pending.append(job)
+            _append_tier(cache, tier_lanes, lengths, compact, fused, decisions, replay)
             break
         if not merge:
             stage = compact
             continue
-        cuts = None if replay is None else next(replay)
-        stats = getattr(cache, "beta_cut_stats", None)
-        limit = 2 ** (ell + 2)
         layout = metadata[order.size:].view(-1, 3)
-        if cache.ablation == "fixed_pairs" and replay is None:
-            # Use the existing cut application in both Torch and Triton. Two-row tails use sentinel 1.
-            cuts = (layout[:, 1] // 2).to(torch.uint8)
-        with logkv_timed("route_beta", enabled=replay is None):
-            if fused is None:
-                stage, cuts = merge_blocks(compact, lengths, cuts=cuts, mass_limit=limit, cut_stats=stats, layout=layout)
-            else:
-                stage, cuts = fused.shared_beta(compact, cuts, limit, stats, layout=layout)
+        stage, cuts = _merge_private(cache, fused, compact, lengths, layout, ell, replay)
         if getattr(cache, "_phase2_merges", None) is not None:
             cache._phase2_merges.beta(compact, stage, layout, cuts, [lanes[i] for i in active], lengths)
         if row_counts is not None:

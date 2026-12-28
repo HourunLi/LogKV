@@ -787,7 +787,13 @@ class LogStructuredKVCache(nn.Module):
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
-        if ablation not in ("none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage"):
+        deferred = ablation in ("deferred_flat", "deferred_hierarchical")
+        # Full private pages above L0, newest first. Beta's adaptive cuts make row mass an unreliable depth.
+        self._deferred_depths: dict[tuple[int, int, int], list[int]] | None = {} if deferred else None
+        self._deferred_tier_used = {} if deferred else None
+        if not deferred and ablation not in (
+            "none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage"
+        ):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
         if ablation != "none":
             if not shared_tier or budget_mode != "direct_int8" or copy_pool_tokens or alpha_bplus:
@@ -3019,6 +3025,9 @@ class LogStructuredKVCache(nn.Module):
         """Clear independent clusters: every entry field, their Ward costs and host mirrors."""
         if not lanes:
             return
+        if self._deferred_depths is not None:
+            for lane in lanes:
+                self._deferred_depths.pop(lane, None)
         if self._update_actions is not None:
             self._update_actions.append(("clear_batch", tuple(lanes), ()))
         self._mid_decode_state = None
@@ -7536,6 +7545,9 @@ class LogStructuredKVCache(nn.Module):
             if self.tier_insertions is not None:
                 self.tier_insertions = 0
             self.tier_cluster.fill_(-1)
+            if self._deferred_depths is not None:
+                self._deferred_depths.clear()
+                self._deferred_tier_used = {}
             if self.alpha_bplus:
                 self._bplus_owner.clear()
                 self._bplus_remaining.clear()
