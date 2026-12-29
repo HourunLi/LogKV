@@ -1,11 +1,13 @@
 """Inference-only P3 ablations, including the real group-32 INT8 storage path."""
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import torch
 
 from litgpt.config import Config
 from litgpt.log_kv_cache import LogStructuredKVCache
-from litgpt.log_kv_int8 import encode
+from litgpt.log_kv_int8 import encode, ladder_rows
 from litgpt.log_kv_phase2 import MergeCounts
 from litgpt.log_kv_shared import _tier_plan, tier_stats
 from litgpt.model import GPT
@@ -216,6 +218,37 @@ def test_on_demand_flat_preserves_asymmetric_summaries_and_resets(device):
     cache.reset_parameters()
     cache._semantic_append_entries_batched([(0, 0, 0)], [16], tuple(x[:16] if x is not None else None for x in block))
     assert (cache.level_w[0, 0, 0, :-1] == 1).all() and cache.tier_insertions == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("width", [4, 12, 28])
+@torch.inference_mode()
+def test_on_demand_full_fifo_matches_single_stage(device, width):
+    fast, ref = (cache_for(device, **P3, ablation=mode, cluster_k_max=2, B_prime=width)
+                 for mode in ("on_demand_flat", "single_stage"))
+    for cache in (fast, ref):
+        cache.tier_insertions = 0
+        cache._phase2_merges = MergeCounts(cache, boundary=16)
+    # One burst fills both ladders identically. At B=4 the next carries are 1, B, B+1,
+    # then 2 into a full tier. Larger widths exercise one or zero upper pages.
+    sizes = [(2 * fast.L_alloc - 3) * width, 2, 8, 10, 4]
+    block = block128(range(sum(sizes)), device)
+    block[0].normal_(generator=torch.Generator(device=device).manual_seed(53))
+    start = 0
+    for n in sizes:
+        rows = tuple(x[start:start + n] if x is not None else None for x in block)
+        with patch("litgpt.log_kv_shared.ladder_rows", wraps=ladder_rows) as read:
+            fast._semantic_append_entries_batched([(0, 0, 0)], [n], rows)
+        if n == 2 and fast.L_alloc > 2:
+            # Decode L0 and a single outgoing summary, never the surviving FIFO rows.
+            assert sum(call.args[2].numel() for call in read.call_args_list) == width + 1
+        ref._semantic_append_entries_batched([(0, 0, 0)], [n], rows)
+        for name in ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
+                     "level_order", "pad_mask", "level_k", "level_v", "level_k_scale", "level_v_scale"):
+            assert torch.equal(getattr(fast, name), getattr(ref, name)), name
+        assert fast.tier_insertions == ref.tier_insertions
+        start += n
+    assert fast._phase2_merges.finish(fast) == ref._phase2_merges.finish(ref)
 
 
 @pytest.mark.parametrize("device", DEVICES)

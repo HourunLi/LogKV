@@ -415,7 +415,11 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         assert model in done.stdout.splitlines()
         row, = rows
         assert Path(row[0]) == Path(first[0]).parent / f"ulysses_k12_checkpoint_{mode}" / "long128k"
-        assert row[1:-1] == ref[1:-1]
+        if mode in ("on_demand_flat", "no_log", "exact_only"):
+            assert len(ref[3].split(",")) == 13
+            assert row[1:-1] == [ref[1], "niah_turns_128k", ref[3], "[131072]", ""]
+        else:
+            assert row[1:-1] == ref[1:-1]
         assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
         assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
 

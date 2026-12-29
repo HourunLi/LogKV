@@ -7,6 +7,7 @@ GPU execution or silently substitute the torch packer.
 
 from copy import deepcopy
 from unittest.mock import patch
+from weakref import ref
 
 import pytest
 import torch
@@ -104,6 +105,57 @@ def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, m
             ):
                 torch.testing.assert_close(kv.log_kv_chunk_attention(*args), expected)
     torch.testing.assert_close([cache.level_w, cache.level_v, cache.alpha_valid], saved)
+
+
+@pytest.mark.parametrize("mode", ["none", "on_demand_flat", "no_log", "exact_only"])
+@torch.no_grad()
+def test_p3_prefill_releases_padded_blocks_and_preserves_projection_and_decode(mode):
+    from litgpt.config import Config
+    from litgpt.model import GPT
+    from test_alpha_bplus import F as p3_base
+
+    torch.manual_seed(32)
+    model = GPT(Config(block_size=128, n_layer=1, n_embd=64, n_head=4, head_size=128, n_query_groups=2,
+                       vocab_size=41, padding_multiple=1, rotary_percentage=1.)).eval().bfloat16()
+    model.set_alpha_span_boundary_ids([0, 3, 7], line_end_ids=[7])
+    ids = torch.randint(41, (1, 32))
+    attn = model.transformer.h[0].attn
+    project = attn._project_attention
+
+    def run(reference):
+        model.set_log_kv_cache(batch_size=1, prefill_block=8, second_order_scale=0., alpha_swap_policy="p3",
+                               ablation=mode, **p3_base)
+        blocks, inputs = [], []
+
+        def chunk(*args, **kwargs):
+            if not reference:
+                assert all(block() is None for block in blocks)
+            part = kv.log_kv_chunk_attention(*args, **kwargs)
+            blocks.append(ref(part))
+            return part
+
+        def check_projection(y, **kwargs):
+            if y.size(2) == 31:
+                assert len(blocks) == 4 and all((block() is not None) == reference for block in blocks)
+                assert y.transpose(1, 2).is_contiguous() != reference
+            return project(y, **kwargs)
+
+        # Keep cached prefill identical, toggling the attention flag to exercise the original cat path.
+        with (
+            patch.object(attn, "training", reference),
+            patch.object(kv, "_mid_flash_supported", return_value=True),
+            patch.object(kv, "_packed_flash_attention", _math_packed),
+            patch("litgpt.model.log_kv_chunk_attention", chunk),
+            patch.object(attn, "_project_attention", check_projection),
+            attn.proj.register_forward_pre_hook(lambda _, args: inputs.append(args[0].clone())),
+        ):
+            prefill = model(ids[:, :31], input_pos=torch.arange(31))
+            assert attn._log_kv_pending[3].item() == 30
+            decode = model(ids[:, 31:], input_pos=torch.tensor([31]))
+            assert attn._log_kv_pending is None and len(inputs) == 2
+        return inputs, prefill, decode
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
 def test_mid_plan_ignores_endpoints_and_never_sorts_or_reads_device_scalars():

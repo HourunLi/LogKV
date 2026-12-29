@@ -1707,6 +1707,12 @@ class CausalSelfAttention(nn.Module):
         # stop-gradient structure.
         if defer_last_single:
             blk_size = max(2, min(self.log_kv_prefill_block, cache.recent_size))
+            stream_output = (
+                T > blk_size and start == 0 and not self.training and not torch.is_grad_enabled()
+                and cache.real_int8 and cache.semantic_anchor_mode == "post_rope_mean" and not cache.second_order
+                and getattr(self, "ulysses", None) is None and not LOG_KV_DIAG.enabled and deferred_updates is None
+            )
+            output = None
             while start < T:
                 block_end = min(T, start + blk_size)
                 blk = block_end - start
@@ -1745,7 +1751,14 @@ class CausalSelfAttention(nn.Module):
                         v[:, :, start:block_end, :], scale, self.log_kv_second_order_scale,
                         reuse_prefix=True,
                     )
-                outputs.append(y_blk)
+                if stream_output:
+                    # Release padded Flash blocks immediately and let the projection flatten heads as a view.
+                    if output is None:
+                        output = y_blk.new_empty((B, T, y_blk.size(1), y_blk.size(3)))
+                    output[:, start:block_end].copy_(y_blk.transpose(1, 2))
+                    del y_blk
+                else:
+                    outputs.append(y_blk)
 
                 if commit_end > start:
                     add = partial(cache.add_recent,
@@ -1770,6 +1783,8 @@ class CausalSelfAttention(nn.Module):
                                     [row[commit_end:block_end] for row in span_ends] if span_ends is not None else None)
                     self._log_kv_pending = pending
                 start = block_end
+            if output is not None:
+                return self._project_attention(output.transpose(1, 2))
 
         while start < T:
             end = min(start + t, T)

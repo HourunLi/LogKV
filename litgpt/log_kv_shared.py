@@ -504,8 +504,10 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     for ell in range(cache.L_alloc - 1):
         if not len(active):
             break
-        if ell == 1 and cache.ablation == "deferred_flat" and lengths.max() <= cache.B:
-            starts = bases[active, None] + pages[active, -2:0:-1] * cache.B
+        if ell == 1 and cache.ablation in ("deferred_flat", "on_demand_flat") and lengths.max() <= cache.B:
+            # Both tails have full upper pages. Only deferred_flat rotates their physical locations.
+            oldest_first = pages[active, -2:0:-1] if pages is not None else np.arange(cache.L_alloc - 2, 0, -1)
+            starts = bases[active, None] + oldest_first * cache.B
             return _push_flat(cache, fields, [lanes[i] for i in active], starts, lengths,
                               stage, fused, row_counts)
         top = ell == cache.L_alloc - 2
