@@ -68,6 +68,7 @@ def _reference_pack(cache, q, k, v, plan):
     ("deferred_flat", True, [1] * 4), ("single_stage", True, [1] * 4), ("on_demand_flat", True, [1] * 4),
     ("large_no_log", False, [2, 3, 1, 1]), ("large_mask", False, [2, 3, 0, 0]),
     ("soft_log", False, [2**.5, 3**.5, 2, 8**.5]),
+    ("dh_shared_first_capped_log", False, [2, 3, 3, 3]),
 ])
 @torch.inference_mode()
 def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, width, mode, no_log, weights):
@@ -84,7 +85,7 @@ def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, w
     # Zero logits and one-hot values expose each source's probability directly.
     # At width 43 only masses 4 and 8 occur in the first 512 rows, so Large Mask empties an entire split.
     page = 1
-    if mode == "deferred_flat":
+    if mode in ("deferred_flat", "dh_shared_first_capped_log"):
         cache._deferred_pages[0, 0, :, :2] = [1, 0]
         cache._deferred_pages_dirty = True
         page = 0

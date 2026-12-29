@@ -22,7 +22,7 @@ def _pack(
     CVB, CVG, CVT, CVD,
     COS0: tl.constexpr, COS1: tl.constexpr, SIN0: tl.constexpr, SIN1: tl.constexpr,
     ROPE_FP32: tl.constexpr, POST_MEAN: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
-    COPY_LOGIT_BIAS: tl.constexpr, LOG_SCALE: tl.constexpr, MAX_MASS: tl.constexpr, LARGE_NO_LOG: tl.constexpr,
+    COPY_LOGIT_BIAS: tl.constexpr, LOG_SCALE: tl.constexpr, MAX_MASS: tl.constexpr, LARGE_LOG_MASS: tl.constexpr,
     BT: tl.constexpr, BD: tl.constexpr,
 ):
     # Promote before multiplication: large batch/sequence strides can exceed int32.
@@ -98,8 +98,8 @@ def _pack(
     if LOG_SCALE == 0.0 or MAX_MASS == 1:
         bias = tl.where(valid, 0.0, -10000.0)
     else:
-        if LARGE_NO_LOG:
-            mass = tl.where(mass >= 4, 1.0, mass)
+        if LARGE_LOG_MASS != 0.0:
+            mass = tl.where(mass >= 4, LARGE_LOG_MASS, mass)
         bias = tl.where(valid, LOG_SCALE * tl.log(tl.maximum(mass, 1.0)), -10000.0)
     if ACAP > 0 and EXACT_POST_ROPE and COPY_LOGIT_BIAS != 0.0:
         bias = tl.where(in_exact & valid, COPY_LOGIT_BIAS, bias)
@@ -160,7 +160,7 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             POST_MEAN=cache.semantic_anchor_mode == "post_rope_mean",
             EXACT_POST_ROPE=bool(cache.copy_pool_tokens),
             COPY_LOGIT_BIAS=cache.copy_pool_logit_bias,
-            LOG_SCALE=cache.log_scale, MAX_MASS=cache.max_read_mass, LARGE_NO_LOG=cache.ablation == "large_no_log",
+            LOG_SCALE=cache.log_scale, MAX_MASS=cache.max_read_mass, LARGE_LOG_MASS=cache.large_log_mass,
             BT=16, BD=triton.next_power_of_2(dim),
             num_warps=4, enable_fp_fusion=False,
         )

@@ -232,12 +232,63 @@ def _merge_private(cache, fused, compact, lengths, layout, depth, replay):
         return fused.shared_beta(compact, cuts, limit, stats, layout=layout)
 
 
+def _oldest_pair(depths):
+    """Pages are newest first. Pick the oldest pair at the shallowest repeated depth."""
+    for i in range(len(depths) - 1):
+        if depths[i] == depths[i + 1]:
+            while i + 2 < len(depths) and depths[i + 2] == depths[i]:
+                i += 1
+            return i
+    return None
+
+
+def _roll_borrowed(cache, lane, depths, oldest, moves, merges):
+    """Include this owner's older shared pages before recursing in its private ladder."""
+    b, g, c = lane
+    pool = cache._borrowed_pages.setdefault((b, g), {})
+    if pool is None:
+        return False
+    owned = [slot for slot in reversed(pool) if pool[slot][0] == c]
+    combined = depths + [pool[slot][1] for slot in owned]
+    pair = _oldest_pair(combined)
+    if len(pool) < cache.K_max and (pair is None or combined[pair] > 0):
+        # A free top page defers a second Beta pass. Reserve it before the next lane.
+        slot = next(i for i in range(cache.K_max) if i not in pool)
+    elif pair is None:
+        # All depths are distinct and the group is full. From the first row-wise
+        # spill on, top pages can mix owners and the ordinary DH tier takes over.
+        cache._borrowed_pages[b, g] = None
+        return False
+    elif pair + 1 < len(depths):
+        return False
+    else:
+        # Keep the merged page at the older address. Refill a vacated shared
+        # page with the oldest private page, preserving chronological order.
+        j = pair - len(depths)
+        older = owned[j + 1]
+        def offset(i):
+            return cache._semantic_lane_base(b, g, i) + (cache.L_alloc - 1) * cache.B
+
+        newer = oldest if j < 0 else offset(owned[j])
+        depth = combined[pair]
+        merges.setdefault(depth, []).append((lane, (offset(older), newer)))
+        pool[older] = (c, depth + 1)
+        if j < 0:
+            depths.pop()
+            return True
+        slot = owned[j]
+        del pool[slot]
+    pool[slot] = (c, depths.pop())
+    moves.append((oldest // cache.B, (b * cache.n_groups + g) * cache.K_max + slot, c))
+    return True
+
+
 def _roll_private(cache, pending, fields, fused, row_counts):
     """Make room for a fresh L0 only on lanes with a full L0 and more arrivals."""
     from litgpt.log_kv_cache import _upload
 
     width, capacity = cache.B, cache.L_alloc - 1
-    merges, spills, clear = {}, [], []
+    merges, spills, clear, moves = {}, [], [], []
     cache._deferred_pages_dirty = True
     for lane, start, stop in pending:
         base = cache._semantic_lane_base(*lane)
@@ -248,17 +299,19 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         if len(depths) < capacity:
             reuse = len(depths)
             cache._set_semantic_level_count(*lane, reuse, width)
+        elif (cache._borrowed_pages is not None and (capacity == 1 or depths[1] > 0)
+              and _roll_borrowed(cache, lane, depths, base + physical[capacity - 1] * width, moves, merges)):
+            reuse = capacity - 1
+            if cache.tier_insertions is not None:
+                cache.tier_insertions += width
         else:
-            # Depths increase with age. Take the oldest two of the first run
-            # containing a pair, or spill the oldest page when all are unique.
-            reuse = next((i for i in range(capacity - 1) if depths[i] == depths[i + 1]), capacity - 1)
-            if reuse == capacity - 1:
+            reuse = _oldest_pair(depths)
+            if reuse is None:
+                reuse = capacity - 1
                 spills.append((lane, base + physical[reuse] * width))
                 depths.pop()
             else:
                 depth = depths[reuse]
-                while reuse + 2 < capacity and depths[reuse + 2] == depth:
-                    reuse += 1
                 older = base + physical[reuse + 1] * width
                 newer = base + physical[reuse] * width
                 merges.setdefault(depth, []).append((lane, (older, newer)))
@@ -289,6 +342,19 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         del stage
         if row_counts is not None:
             row_counts["computed_rows"] += dst.numel()
+    if moves:
+        # Read both Beta inputs before recycling either address. Move raw INT8 and scales once.
+        take, slots, owners = _upload(np.asarray(moves, dtype=np.int64).T, device)
+        put = (slots + 1) * cache.L_alloc - 1
+        for field in _int8_fields(cache, fields):
+            if field is not None:
+                pages = field.view(-1, width, *field.shape[1:])
+                pages.index_copy_(0, put, pages.index_select(0, take))
+        cache.tier_cluster.view(-1, width).index_copy_(
+            0, slots, owners.to(cache.tier_cluster.dtype)[:, None].expand(-1, width))
+        cache._shared_tier_started = True
+        if row_counts is not None:
+            row_counts["moved_rows"] += len(moves) * width
     if spills:
         (take,) = cache._semantic_index_tensors(device, [(p, p + width) for _, p in spills])
         _append_tier(cache, [lane for lane, _ in spills], [width] * len(spills),

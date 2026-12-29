@@ -18,6 +18,7 @@ from test_beta_log_kv import entry_block
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
 P3 = dict(alpha_swap_policy="p3")
 DEFERRED = ("deferred_flat", "deferred_hierarchical")
+SHARED_FIRST = "dh_shared_first_capped_log"
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
 MASS_READS = ("large_no_log", "large_mask", "soft_log")
 LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
@@ -128,7 +129,7 @@ def test_single_stage_matches_full_int8_buffers(length_k, width):
     assert layout("single_stage") == full
     if length_k == 128:
         page_shape = full["level_count"][0]
-        for mode in DEFERRED:
+        for mode in (*DEFERRED, SHARED_FIRST):
             assert layout(mode) == full | {"level_page_offsets": (page_shape, torch.int32, page_shape.numel() * 4)}
 
 
@@ -453,7 +454,78 @@ def test_deferred_flat_direct_tier_fill_matches_ordered_fallback(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", (*DEFERRED, "on_demand_flat"))
+@torch.inference_mode()
+def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device):
+    cache = cache_for(device, **P3, ablation=SHARED_FIRST, cluster_k_max=2)
+    # Two owners share group 0. A single hot owner in group 1 can borrow both pages.
+    lanes = [(0, 0, 0), (0, 0, 1), (0, 1, 1)]
+    block = block128([0] * (len(lanes) * 321), device)
+    positions = torch.arange(len(lanes) * 321, device=device).view(len(lanes), -1)
+    start = 0
+    for stop in (28, 29, 32, 36, 37, 44, 45, 321):
+        indices = positions[:, start:stop].flatten()
+        rows = tuple(x[indices] if x is not None else None for x in block)
+        cache._semantic_append_entries_batched(lanes, [stop - start] * len(lanes), rows)
+        for i, lane in enumerate(lanes):
+            b, g, c = lane
+            owner = cache.tier_cluster[b, g] == c
+            private = cache._deferred_pages[lane][:-1].tolist()[::-1]
+            top = cache.level_w[b, g, :, -1].flatten()[owner]
+            if stop in (28, 32, 36):
+                sizes = cache.level_w[lane][private].sum(-1).tolist()
+                assert sizes == ([8, 8, 4, 4] if stop == 32 else [8, 8, 8, 4])
+            if stop <= 45:
+                pages = int(stop > 28) + int(g == 1 and stop > 36)
+                assert owner.sum() == pages * cache.B
+                assert top.sum() == 8 * pages + 8 * (stop >= 37 + g * 8)
+
+            # Check every represented interval, including after the shared tier saturates.
+            def entries(field):
+                return torch.cat((field[b, g, :, -1].flatten()[owner], field[lane][private].flatten()))
+
+            w = entries(cache.level_w)
+            lo, hi = entries(cache.level_p_lo), entries(cache.level_p_hi)
+            assert (lo[:len(top)] < i * 321 + top.sum()).all()
+            private_lo = lo[len(top):][w[len(top):] > 0]
+            assert (private_lo[1:] > private_lo[:-1]).all()
+            order = lo.argsort()
+            order = order[w[order] > 0]
+            lo, hi = lo[order], hi[order]
+            assert lo[0] == i * 321 and hi[-1] == i * 321 + stop - 1
+            assert torch.equal(hi[:-1] + 1, lo[1:])
+            assert torch.equal(w[order], hi - lo + 1)
+            assert torch.equal(2 * entries(cache.level_sum_wp)[order], (lo + hi) * w[order].long())
+        start = stop
+    cache.reset_parameters()
+    assert not cache._shared_tier_started and (cache.tier_cluster == -1).all()
+    cache._semantic_append_entries_batched([lanes[0]], [29], tuple(x[:29] if x is not None else None for x in block))
+    assert (cache.tier_cluster[0, 0] == 0).sum() == 4 and cache.level_w.sum() == 29
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_shared_first_reclaims_by_owner_and_reuses_the_page(device):
+    cache = cache_for(device, **P3, ablation=SHARED_FIRST, cluster_k_max=2)
+    block = block128(range(66), device)
+    # Cluster 1 borrows physical page 0, and cluster 0 borrows physical page 1.
+    lanes = [(0, 0, 1), (0, 0, 0)]
+    cache._semantic_append_entries_batched(lanes, [29, 29], tuple(x[:58] if x is not None else None for x in block))
+    tags = cache.tier_cluster[0, 0]
+    assert tags.tolist() == [1] * 4 + [0] * 4
+    private = cache.level_p_lo[0, 0, 0, :-1].clone()
+    cache._semantic_clear_clusters([lanes[0]])
+    assert tags.tolist() == [-1] * 4 + [0] * 4
+    assert torch.equal(private, cache.level_p_lo[0, 0, 0, :-1])
+    assert cache.level_w.sum() == 29 and cache.level_sum_wp.sum() == sum(range(29, 58))
+    cache._semantic_append_entries_batched([lanes[1]], [8], tuple(x[58:] if x is not None else None for x in block))
+    assert (tags == 0).all()
+    assert cache.level_w[0, 0, :, -1].sum(-1).tolist() == [8, 8]
+    assert cache.level_p_lo[0, 0, :, -1].amin(-1).tolist() == [37, 29]
+    assert cache.level_w.sum() == 37 and cache.level_sum_wp.sum() == sum(range(29, 66))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", (*DEFERRED, SHARED_FIRST, "on_demand_flat"))
 @torch.inference_mode()
 def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
     cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
@@ -564,6 +636,7 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="fixed_pairs")
     run(ablation="fixed_top")
     run(ablation="deferred_hierarchical")
+    run(ablation=SHARED_FIRST)
     run(ablation="exact_only")
     for mode in MASS_READS:
         assert all(not torch.equal(a, b) for a, b in zip(baseline, run(ablation=mode)))
@@ -596,6 +669,6 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")
-    for mode in MASS_READS:
+    for mode in (*MASS_READS, SHARED_FIRST):
         with pytest.raises(ValueError, match="no_log"):
             cache_for(**P3, ablation=mode, no_log=True)

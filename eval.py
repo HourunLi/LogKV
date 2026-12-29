@@ -1353,7 +1353,7 @@ class LogKVLM(LM):
         self.log_kv_ablation = log_kv_ablation
         if not isinstance(log_kv_no_log, bool):
             raise ValueError("log_kv_no_log must be a boolean")
-        mass_ablation = log_kv_ablation in ("large_no_log", "large_mask", "soft_log")
+        mass_ablation = log_kv_ablation in ("large_no_log", "large_mask", "soft_log", "dh_shared_first_capped_log")
         if mass_ablation and log_kv_no_log:
             raise ValueError(f"{log_kv_ablation} cannot be combined with log_kv_no_log")
         self.log_kv_no_log = log_kv_no_log or log_kv_ablation == "no_log"

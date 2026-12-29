@@ -650,6 +650,10 @@ class _UnifiedReduceTorch:
         return traces, self.alive.cpu().numpy(), self.stuck.cpu().numpy()
 
 
+_SHARED_FIRST = "dh_shared_first_capped_log"
+_LARGE_LOG_MASS = {"large_no_log": 1.0, _SHARED_FIRST: 3.0}
+
+
 class LogStructuredKVCache(nn.Module):
     """Log-Structured KV Cache storing full post-RoPE keys in merged slots.
 
@@ -789,16 +793,19 @@ class LogStructuredKVCache(nn.Module):
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
         self.no_log = no_log or ablation == "no_log"
-        deferred = ablation in ("deferred_flat", "deferred_hierarchical")
+        deferred = ablation in ("deferred_flat", "deferred_hierarchical", _SHARED_FIRST)
         # Full private pages above L0, newest first. Beta's adaptive cuts make row mass an unreliable depth.
         self._deferred_depths: dict[tuple[int, int, int], list[int]] | None = {} if deferred else None
-        self._deferred_tier_used = {} if deferred else None
+        # Whole shared pages, oldest first per group. None for a group once row-wise spills start.
+        self._borrowed_pages = {} if ablation == _SHARED_FIRST else None
+        self._deferred_tier_used = {} if deferred and self._borrowed_pages is None else None
         if not deferred and ablation not in (
             "none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage",
             "on_demand_flat", "no_log", "exact_only", "large_no_log", "large_mask", "soft_log",
         ):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
-        if self.no_log and ablation in ("large_no_log", "large_mask", "soft_log"):
+        self.large_log_mass = _LARGE_LOG_MASS.get(ablation, 0.0)
+        if self.no_log and (self.large_log_mass or ablation in ("large_mask", "soft_log")):
             raise ValueError(f"{ablation} cannot be combined with no_log")
         self.max_read_mass = {"exact_only": 1, "large_mask": 3}.get(ablation, 0)
         if ablation != "none" or self.no_log:
@@ -3062,6 +3069,17 @@ class LogStructuredKVCache(nn.Module):
         if self._on_demand_summaries is not None:
             for lane in lanes:
                 self._on_demand_summaries.pop(lane, None)
+        if self._borrowed_pages is not None:
+            # The physical top page above c can belong to another cluster.
+            for b, g, c in lanes:
+                pool = self._borrowed_pages.get((b, g))
+                if not pool:
+                    continue
+                for slot in [i for i, (owner, _) in pool.items() if owner == c]:
+                    del pool[slot]
+                    self.tier_cluster[b, g].view(-1, self.B)[slot].fill_(-1)
+                    page = (self._semantic_lane_base(b, g, slot) // self.B) + self.L_alloc - 1
+                    self._semantic_clear_rows(np.array([page]), 1)
         if self._deferred_depths is not None:
             self._deferred_pages[tuple(zip(*lanes))] = np.arange(self.L_alloc)
             self._deferred_pages_dirty = True
@@ -7602,7 +7620,10 @@ class LogStructuredKVCache(nn.Module):
                 self._deferred_depths.clear()
                 self._deferred_pages[:] = np.arange(self.L_alloc)
                 self._deferred_pages_dirty = True
-                self._deferred_tier_used = {}
+                if self._borrowed_pages is not None:
+                    self._borrowed_pages.clear()
+                else:
+                    self._deferred_tier_used = {}
             if self.alpha_bplus:
                 self._bplus_owner.clear()
                 self._bplus_remaining.clear()
@@ -7755,8 +7776,9 @@ def append_exact_tokens(
 
 
 def _attention_mass(slot_w: torch.Tensor, ablation: str) -> torch.Tensor:
-    """Only the logit bias sees unit mass; cache and diagnostic spans keep true counts."""
-    return slot_w.masked_fill(slot_w >= 4, 1) if ablation == "large_no_log" else slot_w
+    """Only the logit bias changes; cache and diagnostic spans keep true counts."""
+    large = _LARGE_LOG_MASS.get(ablation)
+    return slot_w.masked_fill(slot_w >= 4, large) if large else slot_w
 
 
 def _slot_mass_bias(slot_w: torch.Tensor, slot_M: torch.Tensor | None, lam: float,

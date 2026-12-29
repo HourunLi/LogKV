@@ -412,10 +412,13 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
 
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
-    selected = [row for row in original if Path(row[0]).name in lengths]
-    for mode in ("large_no_log", "large_mask", "soft_log"):
+    for mode, expected_lengths in (
+        ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
+        ("dh_shared_first_capped_log", ("long128k",)),
+    ):
+        selected = [row for row in original if Path(row[0]).name in expected_lengths]
         done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")
-        assert done.returncode == 0 and len(rows) == 4, done.stderr
+        assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
         assert "SAMPLES|500|all" in done.stdout.splitlines()
         output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{mode}"
