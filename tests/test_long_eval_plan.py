@@ -420,22 +420,27 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
 
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
-    for mode, expected_lengths in (
+    for name, expected_lengths in (
         ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
         ("dh_shared_first_capped_log", ("long128k",)),
         ("dh_exact_first_capped_log", ("long128k",)),
+        ("dh_exact_first_capped_log_full", lengths),
         ("dh_exact_first", lengths), ("dh_exact_first_soft_log", lengths),
         ("dh_shared_first_capped_log_tau3", ("long128k",)),
         ("dh_exact_first_capped_log_tau3", ("long128k",)),
     ):
         selected = [row for row in original if Path(row[0]).name in expected_lengths]
-        done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")
+        config = configs / f"eval_ablation_{name}.yaml"
+        done, rows = _launcher(tmp_path, config)
         assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
         assert "SAMPLES|500|all" in done.stdout.splitlines()
-        formal = mode in ("dh_exact_first", "dh_exact_first_soft_log")
+        formal = name in ("dh_exact_first", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")
         assert ("BASENAME|full.json" if formal else "BASENAME|") in done.stdout.splitlines()
+        mode = name.removesuffix("_full")
         tag = f"{mode}_tau4" if mode.endswith("_capped_log") else mode
+        if name.endswith("_full"):
+            tag += "_full"
         output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{tag}"
         for ref, row in zip(selected, rows, strict=True):
             assert Path(row[0]) == output / Path(ref[0]).name
@@ -445,8 +450,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
         if formal or mode == "dh_exact_first_capped_log":
             full, = [row for row in rows if row[4] == "[131072]"]
-            done, subset = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml",
-                                     env={"EVAL_LENGTHS": "128k", "EVAL_SUITES": "ruler,turns"})
+            done, subset = _launcher(tmp_path, config, env={"EVAL_LENGTHS": "128k", "EVAL_SUITES": "ruler,turns"})
             assert done.returncode == 0 and "SAMPLES|500|all" in done.stdout.splitlines(), done.stderr
             assert len(full[3].split(",")) == 13
             assert subset == [[*full[:2], "niah_turns_128k", *full[3:]]]
