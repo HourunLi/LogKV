@@ -22,7 +22,7 @@ def _pack(
     CVB, CVG, CVT, CVD,
     COS0: tl.constexpr, COS1: tl.constexpr, SIN0: tl.constexpr, SIN1: tl.constexpr,
     ROPE_FP32: tl.constexpr, POST_MEAN: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
-    COPY_LOGIT_BIAS: tl.constexpr,
+    COPY_LOGIT_BIAS: tl.constexpr, NO_LOG: tl.constexpr, EXACT_ONLY: tl.constexpr,
     BT: tl.constexpr, BD: tl.constexpr,
 ):
     # Promote before multiplication: large batch/sequence strides can exceed int32.
@@ -34,6 +34,8 @@ def _pack(
     ix = tl.load(IDX + lane * P + s, in_pool, 0)
     pos = tl.load(POS + lane * P + s, in_pool, 0)
     valid = tl.load(VALID + lane * P + s, in_pool, 0)
+    if EXACT_ONLY:
+        valid = valid & (tl.load(W + lane * N + ix, in_pool & valid, 0) == 1)
     in_prefix = in_pool
     kp = LK + (lane * N + ix[:, None]) * DK
     vp = LV + (lane * N + ix[:, None]) * DV
@@ -92,8 +94,11 @@ def _pack(
                    (in_prefix & valid)[:, None] & (d < DV)[None, :], 0).to(tl.float32)
     if INT8:
         vval *= tl.load(vs + d[None, :] // 32, (in_prefix & valid)[:, None] & (d < DV)[None, :], 0).to(tl.float32)
-    mass = tl.load(W + lane * N + ix, in_pool & valid, 1).to(tl.float32)
-    bias = tl.where(valid, tl.log(tl.maximum(mass, 1.0)), -10000.0)
+    if NO_LOG or EXACT_ONLY:
+        bias = tl.where(valid, 0.0, -10000.0)
+    else:
+        mass = tl.load(W + lane * N + ix, in_pool & valid, 1).to(tl.float32)
+        bias = tl.where(valid, tl.log(tl.maximum(mass, 1.0)), -10000.0)
     if ACAP > 0 and EXACT_POST_ROPE and COPY_LOGIT_BIAS != 0.0:
         bias = tl.where(in_exact & valid, COPY_LOGIT_BIAS, bias)
     kval = tl.where(in_prefix[:, None] & (d == DK)[None, :], bias[:, None], kval)
@@ -153,6 +158,7 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             POST_MEAN=cache.semantic_anchor_mode == "post_rope_mean",
             EXACT_POST_ROPE=bool(cache.copy_pool_tokens),
             COPY_LOGIT_BIAS=cache.copy_pool_logit_bias,
+            NO_LOG=cache.ablation == "no_log", EXACT_ONLY=cache.ablation == "exact_only",
             BT=16, BD=triton.next_power_of_2(dim),
             num_warps=4, enable_fp_fusion=False,
         )

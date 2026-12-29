@@ -155,6 +155,70 @@ def test_single_stage_keeps_first_split_and_forwards_oldest_summaries(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_on_demand_flat_128k_surplus_late_reinsert_and_first_spill(device):
+    shape = (1, 1, 131072 + 1024, 128)
+    opts = dict(F, **P3, ablation="on_demand_flat", cluster_k_max=24, B_prime=356, recent_size=2048,
+                semantic_flush_granularity=2048, alpha_exact_tokens=2048, alpha_span_max_tokens=32,
+                allocate_second_order=False, dtype=torch.bfloat16, rope_n_elem=128,
+                cos_cache=torch.ones(1, 128, device=device).expand(shape[2:]),
+                sin_cache=torch.zeros(1, 128, device=device).expand(shape[2:]))
+    cache = LogStructuredKVCache(shape, shape, device=device, **opts)
+    assert cache.L_alloc == 5
+    cache.tier_insertions = 0
+
+    def archive(positions, summaries, exact, spilled=0):
+        # Equal K/V forces symmetric splits. Exercise the normal seed and Gamma reinsert paths.
+        n = len(positions)
+        pos = torch.tensor([positions], device=device)
+        kv = torch.full((1, 1, n, 128), 127, device=device, dtype=torch.bfloat16)
+        with cache._semantic_deferred_scalars():
+            cache._semantic_attach_commit(np.zeros((1, 1, n), dtype=np.int8), np.arange(n)[None], np.array([n]),
+                                          kv, kv, pos, [positions], record=False)
+        idx, _, _, valid = cache._semantic_mid_attention_plan()
+        weights = cache.level_w.flatten(2).gather(2, idx)[valid]
+        assert weights.tolist() == [2] * summaries + [1] * exact
+        assert cache.tier_insertions == spilled
+        assert cache.level_w.sum() == summaries * 2 + exact
+
+    archive(range(1424), 0, 1424)
+    archive(range(1424, 2136), 712, 712)
+    # Exactly 96 oldest unmerged entries become 48 summaries, leaving 664 unmerged.
+    archive([*range(2136, 2150), *range(2151, 2185)], 760, 664)
+    archive([2150], 761, 663)
+    idx, _, _, valid = cache._semantic_mid_attention_plan()
+    pos = cache.level_p_lo.flatten(2).gather(2, idx)[valid]
+    assert pos.tolist() == [*range(0, 1522, 2), *range(1522, 2185)]
+    archive(range(2185, 2492), 1068, 356)
+    archive([2492], 1069, 355, spilled=1)
+    assert cache.level_p_lo[0, 0, 0, -1, 0] == 0
+    assert cache.level_sum_wp.sum() == sum(range(2493))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@torch.inference_mode()
+def test_on_demand_flat_preserves_asymmetric_summaries_and_resets(device):
+    cache = cache_for(device, **P3, ablation="on_demand_flat", cluster_k_max=2)
+    cache.tier_insertions = 0
+    block = block128([10] + [0] * 63, device)
+    for start, stop in [(0, 18), (18, 19), (19, 28), (28, 29), (29, 64)]:
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
+        assert cache.level_w.sum() == stop
+        assert cache.level_sum_wp.sum() == sum(range(stop))
+        if stop <= 29:
+            # A 1|3 split still counts as two immutable summaries, even on the next odd overflow.
+            idx, _, _, valid = cache._semantic_mid_attention_plan()
+            weights = cache.level_w.flatten(2).gather(2, idx)[valid]
+            assert weights[:3].tolist() == [1, 3, 1 if stop == 18 else 2]
+            assert cache.tier_insertions == int(stop == 29)
+    assert tier_stats([cache])["merges"] == 10
+    cache.reset_parameters()
+    cache._semantic_append_entries_batched([(0, 0, 0)], [16], tuple(x[:16] if x is not None else None for x in block))
+    assert (cache.level_w[0, 0, 0, :-1] == 1).all() and cache.tier_insertions == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mode", DEFERRED)
 @torch.inference_mode()
 def test_deferred_compacts_oldest_full_pages_only_under_pressure(device, mode):
@@ -327,7 +391,7 @@ def test_deferred_flat_direct_tier_fill_matches_ordered_fallback(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", DEFERRED)
+@pytest.mark.parametrize("mode", (*DEFERRED, "on_demand_flat"))
 @torch.inference_mode()
 def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
     cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
@@ -347,6 +411,20 @@ def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
     for field, total in [(cache.level_w, 113), (cache.level_sum_wp, sum(range(113)))]:
         visible = field.flatten(2).gather(2, idx).masked_fill(~valid, 0)
         assert visible.sum(-1).tolist() == [[total, 0], [0, 0]]
+    if mode == "on_demand_flat":
+        # One saturated lane spills to the full tier as the cold lane compacts its first four rows.
+        rows = block128([0] * 6, device)
+        for i in (8, 9, 10, 11):
+            rows[i].add_(113)
+        cache._semantic_append_entries_batched([(0, 0, 0), (0, 0, 1)], [1, 5], rows)
+        assert cache.level_w[0, 0, 1, :-1].sum() == 18
+        assert (cache.level_w[0, 0, 1, :-1] > 0).sum() == 16
+        assert cache.level_sum_wp.sum() == sum(range(119))
+        cache._semantic_clear_clusters([(0, 0, 1)])
+        assert cache.level_w.sum() == 101
+        cache._semantic_append_entries_batched([(0, 0, 1)], [16], block128([0] * 16, device))
+        assert (cache.level_w[0, 0, 1, :-1] == 1).all()
+        return
     hot = cache._deferred_pages[0, 0, 0].copy()
     assert cache._semantic_page_offsets()[0, 0, 1].any()
     cache._semantic_clear_clusters([(0, 0, 1)])
@@ -423,7 +501,7 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="fixed_pairs")
     run(ablation="fixed_top")
     run(ablation="single_stage")
-    for mode in DEFERRED:
+    for mode in (*DEFERRED, "on_demand_flat", "no_log", "exact_only"):
         run(ablation=mode)
     for before, after in zip(baseline, run(ablation="none")):
         assert torch.equal(before, after)

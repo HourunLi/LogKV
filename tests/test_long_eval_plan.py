@@ -409,7 +409,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert flags(row) == expected
 
     ref, = [row for row in reference if row[4] == "[131072]"]
-    for mode in ("deferred_flat", "deferred_hierarchical"):
+    for mode in ("deferred_flat", "deferred_hierarchical", "on_demand_flat", "no_log", "exact_only"):
         done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")
         assert done.returncode == 0 and len(rows) == 1, done.stderr
         assert model in done.stdout.splitlines()

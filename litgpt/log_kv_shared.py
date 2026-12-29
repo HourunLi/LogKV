@@ -332,6 +332,95 @@ def _push_flat(cache, fields, lanes, starts, lengths, stage, fused, row_counts):
         row_counts["moved_rows"] += move.numel() + write.numel()
 
 
+def _append_on_demand(cache, lanes, counts, block, fields, fused, row_counts):
+    """Keep [first-stage summaries | unmerged rows] in age order, newest B rows in L0."""
+    width = cache.B
+    upper_pages = cache.L_alloc - 2
+    capacity = (upper_pages + 1) * width
+    old_src, merge_src, merge_dst, lengths, merging = [], [], [], [], []
+    move, keep, fresh, write, fifo = [], [], [], [], []
+    # Index the concatenation of incoming rows and any old rows needed by Beta.
+    old_start = len(block[0])
+    for lane, start, count in zip(lanes, (np.cumsum(counts) - counts).tolist(), counts):
+        if not count:
+            continue
+        summaries = cache._on_demand_summaries.get(lane, 0)
+        b, g, c = lane
+        sizes = cache._semantic_counts[b][g][c]
+        upper = sum(sizes[1:-1])
+        used = upper + sizes[0]
+        # Stop at a full FIFO plus one exact page. A5 handles the rest, including odd tails.
+        room = upper_pages * width - summaries
+        n = min(int(count), capacity - used + room) if room else 0
+        if n < count:
+            fifo.append((lane, start + n, start + int(count)))
+        if not n:
+            continue
+        excess = max(0, used + n - capacity)
+        total = used + n - excess
+        new_upper = max(0, total - width)
+        base = cache._semantic_lane_base(*lane)
+
+        def spans(out, lo, hi, boundary):
+            # Older pages run from the highest private index down to 1. L0 follows them.
+            while lo < min(hi, boundary):
+                page, pos = divmod(lo, width)
+                size = min(hi - lo, boundary - lo, width - pos)
+                begin = base + (upper_pages - page) * width + pos
+                out.append((begin, begin + size))
+                lo += size
+            if lo < hi:
+                out.append((base + lo - boundary, base + hi - boundary))
+
+        from_new = 0
+        if excess:
+            # Compress only the oldest 2e unmerged rows; a large burst may itself supply some.
+            from_old = min(used - summaries, 2 * excess)
+            from_new = 2 * excess - from_old
+            spans(old_src, summaries, summaries + from_old, upper)
+            merge_src.append((old_start, old_start + from_old))
+            old_start += from_old
+            if from_new:
+                merge_src.append((start, start + from_new))
+            spans(merge_dst, summaries, summaries + excess, new_upper)
+            lengths.append(2 * excess)
+            merging.append(lane)
+            cache._on_demand_summaries[lane] = summaries + excess
+        # Without a merge only L0 can shift. Never decode/re-encode surviving rows.
+        if excess or upper != new_upper:
+            first = summaries + 2 * excess if excess else upper
+            spans(move, first, used, upper)
+            spans(keep, first - excess, used - excess, new_upper)
+        fresh.append((start + from_new, start + n))
+        spans(write, used + from_new - excess, total, new_upper)
+        cache._set_semantic_level_count(*lane, 0, total - new_upper)
+        for page in range(upper // width, (new_upper + width - 1) // width):
+            cache._set_semantic_level_count(*lane, upper_pages - page, min(width, new_upper - page * width))
+
+    if fresh:
+        layout = make_layout(lengths, "cpu").numpy().ravel() if lengths else ()
+        src, inputs, dst, move, keep, fresh, write, layout = cache._semantic_index_tensors(
+            block[0].device, old_src, merge_src, merge_dst, move, keep, fresh, write, extra=layout)
+        if lengths:
+            compact = ladder_rows(cache, fields, src)
+            if inputs.numel() != src.numel():
+                compact = _take(_cat(block, compact), inputs)
+            layout = layout.view(-1, 3)
+            stage, cuts = _merge_private(cache, fused, compact, lengths, layout, 0, None)
+            if getattr(cache, "_phase2_merges", None) is not None:
+                cache._phase2_merges.beta(compact, stage, layout, cuts, merging, np.asarray(lengths))
+            store_rows(cache, fields, dst, stage)
+        if move.numel():
+            for field in _int8_fields(cache, fields):
+                if field is not None:
+                    field.index_copy_(0, keep, field.index_select(0, move))
+        store_rows(cache, fields, write, block if fresh.numel() == len(block[0]) else _take(block, fresh))
+        if row_counts is not None:
+            row_counts["computed_rows"] += dst.numel()
+            row_counts["moved_rows"] += move.numel() + write.numel()
+    return fifo
+
+
 def _append_deferred(cache, lanes, counts, block, fields, fused, row_counts):
     """Fill private pages before merging. Return saturated flat lanes to A5 in input order."""
     flat = cache.ablation == "deferred_flat"
@@ -367,11 +456,15 @@ def _append_deferred(cache, lanes, counts, block, fields, fused, row_counts):
         if pending:
             _roll_private(cache, pending, fields, fused, row_counts)
         active = pending
+    return fifo
+
+
+def _fifo_tail(cache, lanes, counts, block, fifo):
     if fifo:
         if len(fifo) == len(lanes) and sum(b - a for _, a, b in fifo) == len(block[0]):
             return lanes, counts, block
         fifo.sort(key=lambda job: job[1])
-        (take,) = cache._semantic_index_tensors(device, [(a, b) for _, a, b in fifo])
+        (take,) = cache._semantic_index_tensors(block[0].device, [(a, b) for _, a, b in fifo])
         return [lane for lane, _, _ in fifo], [b - a for _, a, b in fifo], _take(block, take)
 
 
@@ -395,8 +488,10 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     fused = _triton_updates() if _fused_on(block[0]) else None
     fields = cache._semantic_flat_level_fields()
 
-    if cache._deferred_depths is not None:
-        tail = _append_deferred(cache, lanes, counts, block, fields, fused, row_counts)
+    if cache._deferred_depths is not None or cache._on_demand_summaries is not None:
+        append = _append_on_demand if cache._on_demand_summaries is not None else _append_deferred
+        fifo = append(cache, lanes, counts, block, fields, fused, row_counts)
+        tail = _fifo_tail(cache, lanes, counts, block, fifo)
         if tail is None:
             return
         lanes, counts, block = tail
@@ -415,7 +510,7 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
                               stage, fused, row_counts)
         top = ell == cache.L_alloc - 2
         # A5 uses the same physical pages above level 0 as one FIFO of first-stage summaries.
-        merge = not top and (ell == 0 or cache.ablation not in ("single_stage", "deferred_flat"))
+        merge = not top and (ell == 0 or cache.ablation not in ("single_stage", "deferred_flat", "on_demand_flat"))
         first = bases[active] + (ell if pages is None else pages[active, ell]) * cache.B
         filled = np.array([cache._semantic_level_count(*lanes[i], ell) for i in active])
         excess = np.maximum(0, filled + lengths - cache.B)

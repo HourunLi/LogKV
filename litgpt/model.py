@@ -1728,7 +1728,7 @@ class CausalSelfAttention(nn.Module):
                         k[:, :, :start, :], v[:, :, :start, :],
                         state.slot_k, state.slot_v, state.slot_w,
                         k[:, :, start:block_end, :], v[:, :, start:block_end, :],
-                        scale=scale, lam=1.0, layer=self.block_idx,
+                        scale=scale, lam=0.0 if cache.ablation == "no_log" else 1.0, layer=self.block_idx,
                         q_offset=start, seq_len=T,
                         slot_valid=state.slot_valid,
                         M_s=state.M_s,

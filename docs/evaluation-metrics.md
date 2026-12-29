@@ -338,6 +338,28 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_deferred_flat.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_deferred_hierarchical.yaml
 ```
 
+## P3 按需压缩与摘要读取消融（128K）
+
+三组默认只跑 128K 全部长评，每任务最多 100 条。均继承 P3 的 K12 CPT 权重、K=24、P=2048、
+B′=356 和真实 INT8 存储。与已有结果配对时，用 `EVAL_CHECKPOINT_DIR` 指向同一个权重目录或训练步。
+
+| `log_kv_ablation` | 对照 | 改动 |
+|---|---|---|
+| `on_demand_flat` | Deferred Flat、A5 | 每簇先填满 1,424 个私有槽。一级摘要队列未满时，溢出 e 行只将最老的 2e 个未合并行用 Beta 压成 e 行。队列达到 1,068 行后沿用 A5，最老的一级摘要依次转入共享顶层。 |
+| `no_log` | Full P3 | 保留所有有效行，注意力打分去掉 `log(w)`。写入与合并仍使用真实质量。 |
+| `exact_only` | Full P3、No Log | 注意力只读取梯级中质量为 1 的行、精确池、近期窗口和当前因果块。包括自适应切分留在上层的单 token 行。 |
+
+例如，单簇归档 2,136 行后再进 48 行，按需策略把 96 行合成 48 行，私有区共 760 个一级摘要和
+664 个未合并行。Beta 可将四行切分成 2+2、1+3 或 3+1。两种读取消融从 prefill 到 decode 全程生效，
+后续层的 K/V 和归档决策可能随注意力输出变化。三组均记录 `inference_metrics.top_tier`，
+输出分别位于 `evaluate/ulysses_k12_checkpoint_<模式>/long128k/`。
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_ablation_on_demand_flat.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_no_log.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_exact_only.yaml
+```
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

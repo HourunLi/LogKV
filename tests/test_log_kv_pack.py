@@ -57,6 +57,55 @@ def _reference_pack(cache, q, k, v, plan):
                                 state.M_s, state.slot_valid, q.size(-1) ** -0.5, 1.)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA and Triton"))])
+@pytest.mark.parametrize("mode,summary_weight", [("none", 3), ("no_log", 1), ("exact_only", 0)])
+@torch.inference_mode()
+def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, mode, summary_weight):
+    from test_alpha_bplus import F as p3_base
+
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    shape = (1, 1, 2048, 128)
+    cache = kv.LogStructuredKVCache(
+        shape, shape, ablation=mode, alpha_swap_policy="p3", **(p3_base | {"B_prime": 43}),
+        semantic_pack_backend="triton" if device == "cuda" else "torch",
+        allocate_second_order=False, rope_n_elem=128, device=device, dtype=dtype,
+        cos_cache=torch.ones(shape[2:], device=device), sin_cache=torch.zeros(shape[2:], device=device),
+    )
+    # Zero logits and one-hot values expose each source's probability directly.
+    # An asymmetric Beta cut leaves a singleton *above* L0. The third slot is padding.
+    cache._set_semantic_level_count(0, 0, 0, 1, 3)
+    cache.level_w[0, 0, 0, 1, :2] = torch.tensor([1, 3], device=device)
+    cache.level_v_scale.fill_(1)
+    cache.level_v[0, 0, 0, 1, :2, :2] = torch.eye(2, device=device, dtype=torch.int8)
+    cache.alpha_count = 2
+    cache.alpha_valid[:, 0] = True
+    cache.alpha_v_scale.fill_(1)
+    cache.alpha_v[:, :, 0, 2] = 1
+    cache.recent_count = 1
+    cache.recent_v[:, :, 0, 3] = 1
+    saved = [x.clone() for x in (cache.level_w, cache.level_v, cache.alpha_valid)]
+    for length in (1, 8):  # CUDA direct INT8 decode and packed prefill
+        q = torch.zeros(1, 1, length, 128, dtype=dtype, device=device)
+        v = torch.zeros_like(q)
+        v[0, 0, :, 4:4 + length] = torch.eye(length, device=device)
+        expected = torch.zeros_like(q, dtype=torch.float32)
+        expected[..., :4] = torch.tensor([1, summary_weight, 1, 1], device=device)
+        expected[..., 4:4 + length] = torch.ones(length, length, device=device).tril()
+        expected /= expected.sum(-1, keepdim=True)
+        args = cache, q, q, v, 128**-.5, 0.
+        if device == "cuda":
+            assert kv._mid_flash_supported(cache, q, q, v, 128**-.5)
+        actual = kv.log_kv_chunk_attention(*args)
+        torch.testing.assert_close(actual.float(), expected, atol=.002 if device == "cuda" else 1e-6, rtol=0)
+        if device == "cpu":
+            with patch.object(kv, "_mid_flash_supported", return_value=True), patch.object(
+                kv, "_packed_flash_attention", _math_packed
+            ):
+                torch.testing.assert_close(kv.log_kv_chunk_attention(*args), expected)
+    torch.testing.assert_close([cache.level_w, cache.level_v, cache.alpha_valid], saved)
+
+
 def test_mid_plan_ignores_endpoints_and_never_sorts_or_reads_device_scalars():
     from torch.utils._python_dispatch import TorchDispatchMode
     cache = _cache()

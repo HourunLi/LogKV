@@ -792,7 +792,8 @@ class LogStructuredKVCache(nn.Module):
         self._deferred_depths: dict[tuple[int, int, int], list[int]] | None = {} if deferred else None
         self._deferred_tier_used = {} if deferred else None
         if not deferred and ablation not in (
-            "none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage"
+            "none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage",
+            "on_demand_flat", "no_log", "exact_only",
         ):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
         if ablation != "none":
@@ -1346,6 +1347,8 @@ class LogStructuredKVCache(nn.Module):
         self.register_buffer("level_page_offsets", torch.zeros_like(self.level_count, dtype=torch.int32)
                              if deferred else None, persistent=False)
         self._deferred_pages_dirty = False
+        # Number of first-stage rows in each private FIFO. A 1|3 cut can produce w=1 summaries.
+        self._on_demand_summaries = {} if ablation == "on_demand_flat" else None
         self.register_buffer(
             "pad_mask",
             torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, dtype=torch.bool, device=device),
@@ -3050,6 +3053,9 @@ class LogStructuredKVCache(nn.Module):
         """Clear independent clusters: every entry field, their Ward costs and host mirrors."""
         if not lanes:
             return
+        if self._on_demand_summaries is not None:
+            for lane in lanes:
+                self._on_demand_summaries.pop(lane, None)
         if self._deferred_depths is not None:
             self._deferred_pages[tuple(zip(*lanes))] = np.arange(self.L_alloc)
             self._deferred_pages_dirty = True
@@ -7223,6 +7229,9 @@ class LogStructuredKVCache(nn.Module):
         if self._copy_recenter is not None:
             slot_w, slot_valid = self._copy_recenter.read(
                 self, physical_idx, slot_k, slot_v, slot_w, slot_valid)
+        if self.ablation == "exact_only":
+            # Adaptive 1|3 cuts can leave a singleton at any depth.
+            slot_valid = slot_valid & (slot_w == 1)
 
         k_parts: list[torch.Tensor] = [slot_k]
         v_parts: list[torch.Tensor] = [slot_v]
@@ -7575,6 +7584,8 @@ class LogStructuredKVCache(nn.Module):
             if self.tier_insertions is not None:
                 self.tier_insertions = 0
             self.tier_cluster.fill_(-1)
+            if self._on_demand_summaries is not None:
+                self._on_demand_summaries.clear()
             if self._deferred_depths is not None:
                 self._deferred_depths.clear()
                 self._deferred_pages[:] = np.arange(self.L_alloc)
@@ -8095,7 +8106,7 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
     reuse = (plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2
              and not k.requires_grad and not v.requires_grad and not cache._copy_recenter_compare)
     if reuse:
-        key = (k.device, k.dtype, dim, cache.semantic_pack_backend, cache.copy_pool_logit_bias,
+        key = (k.device, k.dtype, dim, cache.semantic_pack_backend, cache.copy_pool_logit_bias, cache.ablation,
                _rope_cache_key(cache.cos_cache), _rope_cache_key(cache.sin_cache))
         saved = cache._mid_decode_state
         if saved is not None and saved[0] == key:
@@ -8159,6 +8170,7 @@ def log_kv_chunk_attention(
         return log_kv_slot_attention(
             q_b, state.slot_k, state.slot_v, state.slot_w,
             scale=scale,
+            lam=0.0 if cache.ablation == "no_log" else 1.0,
             causal_tail=causal_tail,
             slot_M=state.M_s,
             slot_valid=state.slot_valid,
@@ -8176,6 +8188,7 @@ def log_kv_chunk_attention(
     return log_kv_slot_attention(
         q_b, state.slot_k, state.slot_v, state.slot_w,
         scale=scale,
+        lam=0.0 if cache.ablation == "no_log" else 1.0,
         causal_tail=causal_tail,
         slot_M=state.M_s,
         slot_valid=state.slot_valid,
