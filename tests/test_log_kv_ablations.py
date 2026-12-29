@@ -19,6 +19,7 @@ DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.i
 P3 = dict(alpha_swap_policy="p3")
 DEFERRED = ("deferred_flat", "deferred_hierarchical")
 SHARED_FIRST = "dh_shared_first_capped_log"
+EXACT_FIRST = "dh_exact_first_capped_log"
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
 MASS_READS = ("large_no_log", "large_mask", "soft_log")
 LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
@@ -129,7 +130,7 @@ def test_single_stage_matches_full_int8_buffers(length_k, width):
     assert layout("single_stage") == full
     if length_k == 128:
         page_shape = full["level_count"][0]
-        for mode in (*DEFERRED, SHARED_FIRST):
+        for mode in (*DEFERRED, SHARED_FIRST, EXACT_FIRST):
             assert layout(mode) == full | {"level_page_offsets": (page_shape, torch.int32, page_shape.numel() * 4)}
 
 
@@ -454,15 +455,19 @@ def test_deferred_flat_direct_tier_fill_matches_ordered_fallback(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", (SHARED_FIRST, EXACT_FIRST))
 @torch.inference_mode()
-def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device):
-    cache = cache_for(device, **P3, ablation=SHARED_FIRST, cluster_k_max=2)
+def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device, mode):
+    cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
     # Two owners share group 0. A single hot owner in group 1 can borrow both pages.
     lanes = [(0, 0, 0), (0, 0, 1), (0, 1, 1)]
     block = block128([0] * (len(lanes) * 321), device)
     positions = torch.arange(len(lanes) * 321, device=device).view(len(lanes), -1)
     start = 0
-    for stop in (28, 29, 32, 36, 37, 44, 45, 321):
+    # Exact-first top mass by group, before both policies reach the same layout.
+    exact_top = {16: (0, 0), 17: (4, 4), 20: (4, 4), 21: (8, 8), 24: (8, 8), 25: (8, 12), 29: (8, 16)}
+    early = exact_top if mode == EXACT_FIRST else (28, 29, 32, 36)
+    for stop in (*early, 37, 44, 45, 321):
         indices = positions[:, start:stop].flatten()
         rows = tuple(x[indices] if x is not None else None for x in block)
         cache._semantic_append_entries_batched(lanes, [stop - start] * len(lanes), rows)
@@ -474,7 +479,11 @@ def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device):
             if stop in (28, 32, 36):
                 sizes = cache.level_w[lane][private].sum(-1).tolist()
                 assert sizes == ([8, 8, 4, 4] if stop == 32 else [8, 8, 8, 4])
-            if stop <= 45:
+            if mode == EXACT_FIRST and stop < 37:
+                pages = int(stop > 16) + int(g == 1 and stop > 20)
+                assert owner.sum() == pages * cache.B
+                assert top.sum() == exact_top[stop][g]
+            elif stop <= 45:
                 pages = int(stop > 28) + int(g == 1 and stop > 36)
                 assert owner.sum() == pages * cache.B
                 assert top.sum() == 8 * pages + 8 * (stop >= 37 + g * 8)
@@ -485,6 +494,12 @@ def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device):
 
             w = entries(cache.level_w)
             lo, hi = entries(cache.level_p_lo), entries(cache.level_p_hi)
+            if mode == EXACT_FIRST and stop <= 20 + g * 4:
+                assert (w[w > 0] == 1).all()
+            if mode == EXACT_FIRST and stop == 21 + g * 4:
+                # Only the oldest eight tokens are compressed, including both shared pages in group 1.
+                assert ((w > 0) & (lo < i * 321 + 8)).sum() == 4
+                assert (w[(w > 0) & (lo >= i * 321 + 8)] == 1).all()
             assert (lo[:len(top)] < i * 321 + top.sum()).all()
             private_lo = lo[len(top):][w[len(top):] > 0]
             assert (private_lo[1:] > private_lo[:-1]).all()
@@ -498,8 +513,9 @@ def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device):
         start = stop
     cache.reset_parameters()
     assert not cache._shared_tier_started and (cache.tier_cluster == -1).all()
-    cache._semantic_append_entries_batched([lanes[0]], [29], tuple(x[:29] if x is not None else None for x in block))
-    assert (cache.tier_cluster[0, 0] == 0).sum() == 4 and cache.level_w.sum() == 29
+    n = 17 if mode == EXACT_FIRST else 29
+    cache._semantic_append_entries_batched([lanes[0]], [n], tuple(x[:n] if x is not None else None for x in block))
+    assert (cache.tier_cluster[0, 0] == 0).sum() == 4 and cache.level_w.sum() == n
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -525,7 +541,7 @@ def test_shared_first_reclaims_by_owner_and_reuses_the_page(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", (*DEFERRED, SHARED_FIRST, "on_demand_flat"))
+@pytest.mark.parametrize("mode", (*DEFERRED, SHARED_FIRST, EXACT_FIRST, "on_demand_flat"))
 @torch.inference_mode()
 def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
     cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
@@ -637,6 +653,7 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="fixed_top")
     run(ablation="deferred_hierarchical")
     run(ablation=SHARED_FIRST)
+    run(ablation=EXACT_FIRST)
     run(ablation="exact_only")
     for mode in MASS_READS:
         assert all(not torch.equal(a, b) for a, b in zip(baseline, run(ablation=mode)))
@@ -669,6 +686,6 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")
-    for mode in (*MASS_READS, SHARED_FIRST):
+    for mode in (*MASS_READS, SHARED_FIRST, EXACT_FIRST):
         with pytest.raises(ValueError, match="no_log"):
             cache_for(**P3, ablation=mode, no_log=True)

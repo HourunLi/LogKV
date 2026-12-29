@@ -415,6 +415,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
     for mode, expected_lengths in (
         ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
         ("dh_shared_first_capped_log", ("long128k",)),
+        ("dh_exact_first_capped_log", ("long128k",)),
     ):
         selected = [row for row in original if Path(row[0]).name in expected_lengths]
         done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")

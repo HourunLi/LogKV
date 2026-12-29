@@ -69,6 +69,7 @@ def _reference_pack(cache, q, k, v, plan):
     ("large_no_log", False, [2, 3, 1, 1]), ("large_mask", False, [2, 3, 0, 0]),
     ("soft_log", False, [2**.5, 3**.5, 2, 8**.5]),
     ("dh_shared_first_capped_log", False, [2, 3, 3, 3]),
+    ("dh_exact_first_capped_log", False, [2, 3, 3, 3]),
 ])
 @torch.inference_mode()
 def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, width, mode, no_log, weights):
@@ -85,7 +86,7 @@ def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, w
     # Zero logits and one-hot values expose each source's probability directly.
     # At width 43 only masses 4 and 8 occur in the first 512 rows, so Large Mask empties an entire split.
     page = 1
-    if mode in ("deferred_flat", "dh_shared_first_capped_log"):
+    if mode in ("deferred_flat", "dh_shared_first_capped_log", "dh_exact_first_capped_log"):
         cache._deferred_pages[0, 0, :, :2] = [1, 0]
         cache._deferred_pages_dirty = True
         page = 0
@@ -123,6 +124,26 @@ def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, w
             ):
                 torch.testing.assert_close(kv.log_kv_chunk_attention(*args), expected)
     torch.testing.assert_close([cache.level_w, cache.level_v, cache.alpha_valid], saved)
+
+
+@torch.inference_mode()
+def test_exact_first_borrowed_singletons_are_visible_once():
+    from test_alpha_bplus import cache_for
+    from test_beta_log_kv import entry_block
+
+    cache = cache_for(ablation="dh_exact_first_capped_log", alpha_swap_policy="p3", cluster_k_max=2)
+    n = (cache.L_alloc - 1) * cache.B + 1
+    values = 127 * torch.eye(n, 128)  # Exactly representable by group-32 INT8.
+    block = (values, -values, *entry_block(range(n), [1] * n)[2:])
+    cache._semantic_append_entries_batched([(0, 0, 1)], [n], block)
+    assert (cache.tier_cluster[0, 0] == 1).sum() == cache.B
+    state = cache.get_attention_state()
+    live = state.slot_valid[0, 0]
+    assert live.sum() == n and (state.slot_w[0, 0, live] == 1).all()
+    keys = state.slot_k[0, 0, live]
+    order = keys.argmax(-1).argsort()
+    torch.testing.assert_close(keys[order], values)
+    torch.testing.assert_close(state.slot_v[0, 0, live][order], -values)
 
 
 @pytest.mark.parametrize("mode", ["none", "on_demand_flat", "no_log", "exact_only"])

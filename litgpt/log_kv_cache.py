@@ -651,7 +651,8 @@ class _UnifiedReduceTorch:
 
 
 _SHARED_FIRST = "dh_shared_first_capped_log"
-_LARGE_LOG_MASS = {"large_no_log": 1.0, _SHARED_FIRST: 3.0}
+_EXACT_FIRST = "dh_exact_first_capped_log"
+_LARGE_LOG_MASS = {"large_no_log": 1.0, _SHARED_FIRST: 3.0, _EXACT_FIRST: 3.0}
 
 
 class LogStructuredKVCache(nn.Module):
@@ -793,11 +794,13 @@ class LogStructuredKVCache(nn.Module):
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
         self.no_log = no_log or ablation == "no_log"
-        deferred = ablation in ("deferred_flat", "deferred_hierarchical", _SHARED_FIRST)
+        self._borrow_exact_pages = ablation == _EXACT_FIRST
+        borrow = ablation in (_SHARED_FIRST, _EXACT_FIRST)
+        deferred = borrow or ablation in ("deferred_flat", "deferred_hierarchical")
         # Full private pages above L0, newest first. Beta's adaptive cuts make row mass an unreliable depth.
         self._deferred_depths: dict[tuple[int, int, int], list[int]] | None = {} if deferred else None
         # Whole shared pages, oldest first per group. None for a group once row-wise spills start.
-        self._borrowed_pages = {} if ablation == _SHARED_FIRST else None
+        self._borrowed_pages = {} if borrow else None
         self._deferred_tier_used = {} if deferred and self._borrowed_pages is None else None
         if not deferred and ablation not in (
             "none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage",

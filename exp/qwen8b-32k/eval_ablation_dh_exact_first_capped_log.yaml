@@ -1,0 +1,4 @@
+# Borrow shared pages for exact tokens before the first Beta merge.
+config: eval_ablation_dh_shared_first_capped_log.yaml
+eval_tag: ulysses_k12_checkpoint_dh_exact_first_capped_log
+log_kv_ablation: dh_exact_first_capped_log

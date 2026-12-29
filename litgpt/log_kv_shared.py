@@ -251,8 +251,8 @@ def _roll_borrowed(cache, lane, depths, oldest, moves, merges):
     owned = [slot for slot in reversed(pool) if pool[slot][0] == c]
     combined = depths + [pool[slot][1] for slot in owned]
     pair = _oldest_pair(combined)
-    if len(pool) < cache.K_max and (pair is None or combined[pair] > 0):
-        # A free top page defers a second Beta pass. Reserve it before the next lane.
+    if len(pool) < cache.K_max and (cache._borrow_exact_pages or pair is None or combined[pair] > 0):
+        # Reserve before the next lane. Exact-first also defers the first Beta pass.
         slot = next(i for i in range(cache.K_max) if i not in pool)
     elif pair is None:
         # All depths are distinct and the group is full. From the first row-wise
@@ -299,7 +299,7 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         if len(depths) < capacity:
             reuse = len(depths)
             cache._set_semantic_level_count(*lane, reuse, width)
-        elif (cache._borrowed_pages is not None and (capacity == 1 or depths[1] > 0)
+        elif (cache._borrowed_pages is not None and (cache._borrow_exact_pages or capacity == 1 or depths[1] > 0)
               and _roll_borrowed(cache, lane, depths, base + physical[capacity - 1] * width, moves, merges)):
             reuse = capacity - 1
             if cache.tier_insertions is not None:
