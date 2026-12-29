@@ -374,17 +374,23 @@ def test_deferred_hierarchical_partial_page_and_first_spill(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", (*FLAT, *MASS_READS, *BORROWED_READS))
+@pytest.mark.parametrize("mode,no_log", [
+    *((mode, True) for mode in (*FLAT, EXACT_STANDARD)),
+    *((mode, False) for mode in (*MASS_READS, *BORROWED_READS)),
+])
 @torch.inference_mode()
-def test_read_ablations_preserve_writes(device, mode):
-    reference = mode if mode in FLAT else "none"
-    if mode in CAPPED:
+def test_read_ablations_preserve_writes(device, mode, no_log):
+    if no_log:
+        reference = mode
+    elif mode in CAPPED:
         reference = mode + "_tau3"
     elif mode in (EXACT_SOFT, EXACT_STANDARD):
         reference = EXACT_FIRST
+    else:
+        reference = "none"
     ref = cache_for(device, **P3, ablation=reference, cluster_k_max=2)
-    combo = cache_for(device, **P3, ablation=mode, no_log=mode in FLAT, cluster_k_max=2)
-    assert not ref.no_log and combo.no_log == (mode in FLAT) and combo.ablation == mode
+    combo = cache_for(device, **P3, ablation=mode, no_log=no_log, cluster_k_max=2)
+    assert not ref.no_log and combo.no_log == no_log and combo.ablation == mode
     stops = (17, 21, 25, 29, 37, 45, 128) if mode in BORROWED_READS else (17, 28, 48)
     block = block128(range(stops[-1]), device)
     start = 0
@@ -407,7 +413,9 @@ def test_read_ablations_preserve_writes(device, mode):
     assert combo.level_w.max() > 1 and combo.level_w.sum() == stops[-1]
     if mode in CAPPED:
         assert (ref.large_log_mass, combo.large_log_mass) == (3, 4)
-    if mode in (EXACT_SOFT, EXACT_STANDARD):
+    if no_log:
+        assert (ref.log_scale, combo.log_scale) == (1, 0)
+    elif mode in (EXACT_SOFT, EXACT_STANDARD):
         assert (ref.large_log_mass, combo.large_log_mass) == (4, 0)
         assert (ref.log_scale, combo.log_scale) == (1, 0.5 if mode == EXACT_SOFT else 1)
     if mode in BORROWED_READS:

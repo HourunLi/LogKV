@@ -416,6 +416,14 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
     exact = rows[0]
     assert Path(exact[0]) == Path(first[0]).parent / "ulysses_k12_checkpoint_dh_exact_first" / "long128k"
 
+    done, rows = _launcher(tmp_path, configs / "eval_ablation_dh_exact_first_no_log.yaml")
+    assert done.returncode == 0 and len(rows) == 1, done.stderr
+    assert model in done.stdout.splitlines() and "SAMPLES|500|all" in done.stdout.splitlines()
+    no_log = rows[0]
+    assert Path(no_log[0]) == Path(first[0]).parent / "ulysses_k12_checkpoint_dh_exact_first_no_log" / "long128k"
+    assert no_log[1:-1] == exact[1:-1]
+    assert flags(no_log) == flags(exact) | {"--log_kv_no_log": "true"}
+
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
     for mode, expected_lengths in (
