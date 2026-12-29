@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def cache_helpers():
     path = ROOT / "eval_tasks/long_ppl/long_ppl_utils.py"
-    names = {"_documents", "_write_selection_cache", "select_documents", "cache_dir", "cache_key",
+    names = {"_documents", "_write_selection_cache", "select_documents", "_iter_documents", "cache_dir", "cache_key",
              "_files", "_texts", "_missing"}
     nodes = [node for node in ast.parse(path.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -177,3 +177,75 @@ def test_real_document_selection_is_reused_across_curve_points_and_separated_by_
     longer = scope["_documents"]({}, longest=128, env="LONG_PPL_BOOKS")
     assert longer == [list(range(128))] and select.call_count == 2
     assert len(list((tmp_path / "cache").glob("*.json"))) == 2
+
+
+@pytest.mark.parametrize("env", ["LONG_PPL_DATA", "LONG_PPL_BOOKS"])
+def test_all_documents_passes_100_and_reuses_the_full_selection(tmp_path, monkeypatch, env):
+    pytest.importorskip("datasets")
+    from eval_tasks.long_ppl import long_ppl_utils as utils
+
+    class Tokenizer:
+        def __call__(self, text, **kwargs):
+            return {"input_ids": list(map(int, text.split()))}
+
+        def decode(self, ids):
+            return " ".join(map(str, ids))
+
+    scanned = tmp_path / "scanned"
+    original = utils._texts
+
+    def read(path):
+        with scanned.open("a") as out:
+            print(path.name, file=out)
+        yield from original(path)
+
+    monkeypatch.setattr(utils, "_texts", read)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(utils, "_tokenizer", lambda kwargs: ("test-tokenizer", Tokenizer()))
+    monkeypatch.setattr(utils, "TAIL", 2)
+    monkeypatch.setenv(env, str(tmp_path))
+    monkeypatch.setenv("LONG_PPL_CACHE", str(tmp_path / "cache"))
+    monkeypatch.delenv("LONG_PPL_DOCS", raising=False)
+    monkeypatch.setenv("LONG_PPL_CONCAT", "0")
+    for shard in (1, 0):
+        rows = [{"text": "1"}, *({"text": f"{i} " * 9} for i in range(51 * shard, 51 * (shard + 1)))]
+        (tmp_path / f"shard-{shard}.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
+    assert len(utils.build(6, {}, longest=8, env=env)["test"]) == 100
+    monkeypatch.setenv("LONG_PPL_DOCS", "all")
+    small = utils.build(6, {}, longest=8, env=env)["test"]
+    assert [row["context"] for row in small] == [" ".join([str(i)] * 4) for i in range(102)]
+    scanned.unlink()
+    large = utils.build(8, {}, longest=8, env=env)["test"]
+    assert len(large) == 102 and large[-1]["context"] == "101 101 101 101 101 101"
+    assert large[-1]["continuation"] == small[-1]["continuation"] == "101 101"
+    assert not scanned.exists()
+    target = tmp_path / "blob"
+    target.write_text(json.dumps({"text": "102 " * 9}))
+    (tmp_path / "shard-2.jsonl").write_text("./blob")
+    expanded = utils.build(8, {}, longest=8, env=env)["test"]
+    assert len(expanded) == 103 and expanded[-1]["continuation"] == "102 102"
+    target.write_text(json.dumps({"text": "103 " * 10}))
+    assert utils.build(8, {}, longest=8, env=env)["test"][-1]["continuation"] == "103 103"
+    monkeypatch.setenv("LONG_PPL_DOCS", "100")
+    assert len(utils.build(8, {}, longest=8, env=env)["test"]) == 100
+
+
+def test_all_documents_counts_tokens_for_short_unicode_text(tmp_path, monkeypatch):
+    datasets = pytest.importorskip("datasets")
+    from eval_tasks.long_ppl import long_ppl_utils as utils
+
+    def tokenizer(text, **kwargs):
+        return {"input_ids": list(text.encode())}
+
+    source = tmp_path / "books.jsonl"
+    source.write_text(json.dumps({"text": "中文"}))
+    monkeypatch.setenv("LONG_PPL_DATA", str(source))
+    monkeypatch.setenv("LONG_PPL_DOCS", "all")
+    monkeypatch.setenv("LONG_PPL_CONCAT", "0")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(utils, "_tokenizer", lambda kwargs: ("byte-tokenizer", tokenizer))
+    assert utils.select_documents(str(source), tokenizer, 100, longest=6) == []
+    assert utils._documents({}, longest=6)[0]["input_ids"] == list("中文".encode())
+    with pytest.raises(datasets.exceptions.DatasetGenerationError) as error:
+        utils._documents({}, longest=7)
+    assert "no document of 7 tokens" in str(error.value.__cause__)

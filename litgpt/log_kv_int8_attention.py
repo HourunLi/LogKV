@@ -18,7 +18,7 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, PAGE_OFFSETS, AK, AV, AKS, AVS, P
                G: tl.constexpr, H: tl.constexpr, D: tl.constexpr, DR: tl.constexpr,
                ACAP: tl.constexpr, GROUP_POOL: tl.constexpr, EXACT_POST_ROPE: tl.constexpr,
                COPY_LOGIT_BIAS: tl.constexpr, PAGE_WIDTH: tl.constexpr,
-               NO_LOG: tl.constexpr, EXACT_ONLY: tl.constexpr,
+               LOG_SCALE: tl.constexpr, MAX_MASS: tl.constexpr, LARGE_NO_LOG: tl.constexpr,
                RCAP: tl.constexpr, CS0: tl.constexpr, CS1: tl.constexpr, SS0: tl.constexpr, SS1: tl.constexpr,
                CAUSAL: tl.constexpr, SPLIT: tl.constexpr, SLICE: tl.constexpr, BQ: tl.constexpr, BK: tl.constexpr):
     qi = tl.program_id(0) * BQ + tl.arange(0, BQ)
@@ -54,7 +54,9 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, PAGE_OFFSETS, AK, AV, AKS, AVS, P
             # Preserve the original softmax tile order across private page rotations.
             row += tl.load(PAGE_OFFSETS + row // PAGE_WIDTH, ladder, 0)
         mass = tl.load(W + row, ladder, 0)
-        ladder = ladder & ((mass == 1) if EXACT_ONLY else (mass > 0))
+        ladder = ladder & (mass > 0)
+        if MAX_MASS:
+            ladder = ladder & (mass <= MAX_MASS)
         key = _read(LK, LKS, row, d, ladder, D)
         value = _read(LV, LVS, row, d, ladder, D)
         e = s - N
@@ -86,9 +88,11 @@ def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, PAGE_OFFSETS, AK, AV, AKS, AVS, P
             key += tl.load(CK + batch*K0 + group*K1 + t[:, None]*K2 + d[None, :]*K3, current[:, None], 0)
             value += tl.load(CV + batch*V0 + group*V1 + t[:, None]*V2 + d[None, :]*V3, current[:, None], 0)
         logits = tl.dot(q, tl.trans(key.to(q.dtype)), input_precision="ieee") * SCALE
-        if not NO_LOG and not EXACT_ONLY:
+        if LOG_SCALE != 0.0 and MAX_MASS != 1:
             if i < N:
-                bias = tl.log(tl.maximum(mass, 1.)).to(q.dtype).to(tl.float32)
+                if LARGE_NO_LOG:
+                    mass = tl.where(mass >= 4, 1.0, mass)
+                bias = (LOG_SCALE * tl.log(tl.maximum(mass, 1.))).to(q.dtype).to(tl.float32)
                 logits += bias[None, :] * ((1. / SCALE).to(q.dtype).to(tl.float32) * SCALE)
         if EXACT_POST_ROPE and COPY_LOGIT_BIAS != 0.0:
             logits += tl.where(exact[None, :], COPY_LOGIT_BIAS, 0.0)
@@ -132,7 +136,7 @@ def attention(cache, q, k, v, scale, causal):
         *q.stride(), *k.stride(), *v.stride(), cache.n_groups, h, dim, cache.rope_n_elem,
         cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets), bool(cache.copy_pool_tokens),
         cache.copy_pool_logit_bias, cache.B if offsets is not None else 0,
-        cache.no_log, cache.ablation == "exact_only",
+        cache.log_scale, cache.max_read_mass, cache.ablation == "large_no_log",
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:

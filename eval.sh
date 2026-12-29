@@ -359,6 +359,8 @@ emit("EVAL_LIMIT", cfg.get("limit") or "")  # samples per task (lm-eval's --limi
 emit("CONFIG_LONG_PPL_DATA", cfg.get("long_ppl_data") or "")
 emit("CONFIG_ROUTE_OVERLAP", int(bool(cfg.get("logkv_route_overlap", False))))
 emit("CONFIG_LONG_PPL_BOOKS", cfg.get("long_ppl_books") or "")  # long_ppl_books_<L>: books of >= 256K tokens
+emit("CONFIG_LONG_PPL_DOCS", cfg.get("long_ppl_docs"))
+emit("CONFIG_RULER_LONG_SAMPLES", cfg.get("ruler_long_samples"))
 # Several lengths in one job (long_eval_plan.py): a list such as [32k, 64k, 128k, 256k].
 emit("CONFIG_EVAL_LENGTHS", ",".join(str(x) for x in (cfg.get("eval_lengths") or [])))
 emit("CONFIG_EVAL_SUITES", ",".join(str(x) for x in (cfg.get("eval_suites") or [])))
@@ -385,6 +387,8 @@ if [ -n "${LONG_PPL_DATA}" ]; then export LONG_PPL_DATA; fi
 if [ -n "${LONG_PPL_BOOKS}" ]; then export LONG_PPL_BOOKS; fi
 if [ -n "${BABILONG_DATASET}" ]; then export BABILONG_DATASET; fi
 if [ -n "${INFINITEBENCH_DIR}" ]; then export INFINITEBENCH_DIR; fi
+if [ -n "${CONFIG_LONG_PPL_DOCS}" ]; then export LONG_PPL_DOCS=${LONG_PPL_DOCS:-${CONFIG_LONG_PPL_DOCS}}; fi
+if [ -n "${CONFIG_RULER_LONG_SAMPLES}" ]; then export RULER_LONG_SAMPLES=${RULER_LONG_SAMPLES:-${CONFIG_RULER_LONG_SAMPLES}}; fi
 
 # Several lengths in one job (eval_lengths in the YAML, or EVAL_LENGTHS=32k,128k): one pass per length with its
 # own window and YaRN factor (YARN_MODE=per_length, the default, or fixed), tasks chosen by EVAL_SUITES and

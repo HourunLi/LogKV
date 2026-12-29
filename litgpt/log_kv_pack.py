@@ -11,7 +11,7 @@ import warnings
 import torch
 from torch.autograd.function import once_differentiable
 
-from litgpt.log_kv_cache import _fused_on
+from litgpt.log_kv_cache import _attention_mass, _fused_on
 from litgpt.log_kv_int8 import read_exact_attention, read_ladder
 from litgpt.log_kv_timing import logkv_cache_diagnostics
 
@@ -49,11 +49,16 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
             weights = cache.level_w.flatten(2).gather(2, indices)
             if cache._copy_recenter is not None:
                 weights, valid = cache._copy_recenter.read(cache, indices, keys, values, weights, valid)
-            if cache.ablation == "exact_only":
-                valid = valid & (weights == 1)
+            if cache.max_read_mass:
+                valid = valid & (weights <= cache.max_read_mass)
             ka[:, :, :pooled, :k.size(-1)] = keys.masked_fill(~valid[..., None], 0)
             va[:, :, :pooled, :v.size(-1)] = values.masked_fill(~valid[..., None], 0)
-            bias = torch.zeros_like(weights) if cache.no_log else weights.clamp_min(1).log()
+            if cache.no_log:
+                bias = torch.zeros_like(weights)
+            else:
+                bias = _attention_mass(weights, cache.ablation).clamp_min(1).log()
+                if cache.log_scale != 1.0:
+                    bias.mul_(cache.log_scale)
             ka[:, :, :pooled, k.size(-1)] = bias.masked_fill(~valid, -10000).to(k.dtype)
         if exact:
             keys, values, valid_exact = read_exact_attention(cache, exact)

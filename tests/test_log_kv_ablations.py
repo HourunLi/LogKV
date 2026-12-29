@@ -19,6 +19,7 @@ DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.i
 P3 = dict(alpha_swap_policy="p3")
 DEFERRED = ("deferred_flat", "deferred_hierarchical")
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
+MASS_READS = ("large_no_log", "large_mask", "soft_log")
 LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
                  "level_order", "pad_mask", "level_k", "level_v", "level_k_scale", "level_v_scale")
 
@@ -367,11 +368,12 @@ def test_deferred_hierarchical_partial_page_and_first_spill(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", FLAT)
+@pytest.mark.parametrize("mode", (*FLAT, *MASS_READS))
 @torch.inference_mode()
-def test_no_log_preserves_flat_writes(device, mode):
-    ref, combo = (cache_for(device, **P3, ablation=mode, no_log=flag, cluster_k_max=2) for flag in (False, True))
-    assert not ref.no_log and combo.no_log and combo.ablation == mode
+def test_read_ablations_preserve_writes(device, mode):
+    ref = cache_for(device, **P3, ablation=mode if mode in FLAT else "none", cluster_k_max=2)
+    combo = cache_for(device, **P3, ablation=mode, no_log=mode in FLAT, cluster_k_max=2)
+    assert not ref.no_log and combo.no_log == (mode in FLAT) and combo.ablation == mode
     block = block128(range(48), device)
     start = 0
     # First private overflow, saturated summary queue, then shared-tier merges.
@@ -386,6 +388,8 @@ def test_no_log_preserves_flat_writes(device, mode):
             assert combo._semantic_page_offsets().any()
         start = stop
     assert combo.level_w.max() > 1 and combo.level_w.sum() == 48
+    if mode in MASS_READS:
+        assert combo.level_w.max() >= 4
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
@@ -561,6 +565,8 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="fixed_top")
     run(ablation="deferred_hierarchical")
     run(ablation="exact_only")
+    for mode in MASS_READS:
+        assert all(not torch.equal(a, b) for a, b in zip(baseline, run(ablation=mode)))
     torch.testing.assert_close(run(ablation="no_log"), run(no_log=True), rtol=0, atol=0)
     for mode in FLAT:
         original = run(ablation=mode)
@@ -590,3 +596,6 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")
+    for mode in MASS_READS:
+        with pytest.raises(ValueError, match="no_log"):
+            cache_for(**P3, ablation=mode, no_log=True)

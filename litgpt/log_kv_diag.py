@@ -146,7 +146,7 @@ import contextlib
 
 import torch
 
-from litgpt.log_kv_cache import CacheAttentionState, append_exact_tokens, log_kv_slot_attention
+from litgpt.log_kv_cache import CacheAttentionState, _attention_mass, append_exact_tokens, log_kv_slot_attention
 
 _MODES = ("off", "baseline", "baseline_1st_order", "s_oracle", "v_oracle", "gamma_only", "exact", "dense")
 # Per-layer cap on the deterministic |scale·q·k| sample buffer backing the
@@ -1151,6 +1151,7 @@ def diag_block_attention(
     slot_valid: torch.Tensor | None = None,
     M_s: torch.Tensor | None = None,
     second_order_scale: float = 1.0,
+    ablation: str = "none",
 ) -> torch.Tensor:
     """Diagnostic replacement for one production block-prefill attention step.
 
@@ -1191,7 +1192,7 @@ def diag_block_attention(
             q=q,
             slot_k=slot_k,
             slot_v=slot_v,
-            slot_w=slot_w,
+            slot_w=_attention_mass(slot_w, ablation),
             k_tail=k_tail,
             v_tail=v_tail,
             scale=scale,
@@ -1239,7 +1240,7 @@ def diag_block_attention(
                 v_prefix=v_prefix,
                 slot_k=diag_slot_k,
                 slot_v=diag_slot_v,
-                slot_w=diag_slot_w,
+                slot_w=_attention_mass(diag_slot_w, ablation),
                 k_tail=k_tail,
                 v_tail=v_tail,
                 runs=runs,
@@ -1293,7 +1294,7 @@ def diag_block_attention(
         v_prefix=v_prefix,
         slot_k=diag_slot_k,
         slot_v=diag_slot_v,
-        slot_w=diag_slot_w,
+        slot_w=_attention_mass(diag_slot_w, ablation),
         k_tail=k_tail,
         v_tail=v_tail,
         runs=runs,

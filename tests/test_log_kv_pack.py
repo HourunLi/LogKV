@@ -58,49 +58,58 @@ def _reference_pack(cache, q, k, v, plan):
                                 state.M_s, state.slot_valid, q.size(-1) ** -0.5, 1.)
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="requires CUDA and Triton"))])
-@pytest.mark.parametrize("mode,no_log,summary_weight", [
-    ("none", False, 3), ("no_log", False, 1), ("exact_only", False, 0),
-    ("deferred_flat", True, 1), ("single_stage", True, 1), ("on_demand_flat", True, 1),
+@pytest.mark.parametrize("device,width", [
+    ("cpu", 43),
+    *[pytest.param("cuda", width, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton"))
+      for width in (8, 43)],  # Unsplit and split INT8 decode.
+])
+@pytest.mark.parametrize("mode,no_log,weights", [
+    ("none", False, [2, 3, 4, 8]), ("no_log", False, [1] * 4), ("exact_only", False, [0] * 4),
+    ("deferred_flat", True, [1] * 4), ("single_stage", True, [1] * 4), ("on_demand_flat", True, [1] * 4),
+    ("large_no_log", False, [2, 3, 1, 1]), ("large_mask", False, [2, 3, 0, 0]),
+    ("soft_log", False, [2**.5, 3**.5, 2, 8**.5]),
 ])
 @torch.inference_mode()
-def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, mode, no_log, summary_weight):
+def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, width, mode, no_log, weights):
     from test_alpha_bplus import F as p3_base
 
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     shape = (1, 1, 2048, 128)
     cache = kv.LogStructuredKVCache(
-        shape, shape, ablation=mode, no_log=no_log, alpha_swap_policy="p3", **(p3_base | {"B_prime": 43}),
+        shape, shape, ablation=mode, no_log=no_log, alpha_swap_policy="p3", **(p3_base | {"B_prime": width}),
         semantic_pack_backend="triton" if device == "cuda" else "torch",
         allocate_second_order=False, rope_n_elem=128, device=device, dtype=dtype,
         cos_cache=torch.ones(shape[2:], device=device), sin_cache=torch.zeros(shape[2:], device=device),
     )
     # Zero logits and one-hot values expose each source's probability directly.
-    # An asymmetric Beta cut leaves a singleton *above* L0. The third slot is padding.
+    # At width 43 only masses 4 and 8 occur in the first 512 rows, so Large Mask empties an entire split.
     page = 1
     if mode == "deferred_flat":
-        cache._deferred_pages[0, 0, 0, :2] = [1, 0]
+        cache._deferred_pages[0, 0, :, :2] = [1, 0]
         cache._deferred_pages_dirty = True
         page = 0
-    cache._set_semantic_level_count(0, 0, 0, 1, 3)
-    cache.level_w[0, 0, 0, page, :2] = torch.tensor([1, 3], device=device)
+    basis = torch.eye(5, device=device, dtype=torch.int8)
+    for cluster, masses, values in [(0, [4, 8], basis[3:]), (cache.K_max - 1, [1, 2, 3], basis[:3])]:
+        n = len(masses)
+        cache._set_semantic_level_count(0, 0, cluster, 1, n + 1)  # one padding slot
+        cache.level_w[0, 0, cluster, page, :n] = torch.tensor(masses, device=device)
+        cache.level_v[0, 0, cluster, page, :n, :5] = values
     cache.level_v_scale.fill_(1)
-    cache.level_v[0, 0, 0, page, :2, :2] = torch.eye(2, device=device, dtype=torch.int8)
     cache.alpha_count = 2
     cache.alpha_valid[:, 0] = True
     cache.alpha_v_scale.fill_(1)
-    cache.alpha_v[:, :, 0, 2] = 1
+    cache.alpha_v[:, :, 0, 5] = 1
     cache.recent_count = 1
-    cache.recent_v[:, :, 0, 3] = 1
+    cache.recent_v[:, :, 0, 6] = 1
+    assert cache.get_attention_state().slot_w.sum() == 18 + 1 + 1  # True masses survive read-only ablations.
     saved = [x.clone() for x in (cache.level_w, cache.level_v, cache.alpha_valid)]
     for length in (1, 8):  # CUDA direct INT8 decode and packed prefill
         q = torch.zeros(1, 1, length, 128, dtype=dtype, device=device)
         v = torch.zeros_like(q)
-        v[0, 0, :, 4:4 + length] = torch.eye(length, device=device)
+        v[0, 0, :, 7:7 + length] = torch.eye(length, device=device)
         expected = torch.zeros_like(q, dtype=torch.float32)
-        expected[..., :4] = torch.tensor([1, summary_weight, 1, 1], device=device)
-        expected[..., 4:4 + length] = torch.ones(length, length, device=device).tril()
+        expected[..., :7] = torch.tensor([1, *weights, 1, 1], device=device)
+        expected[..., 7:7 + length] = torch.ones(length, length, device=device).tril()
         expected /= expected.sum(-1, keepdim=True)
         args = cache, q, q, v, 128**-.5, 0.
         if device == "cuda":

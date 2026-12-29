@@ -64,7 +64,7 @@ def _launcher(tmp_path, config, env=None, args=()):
     def between(start, end_marker):
         i = source.index(start)
         return source[i:source.index(end_marker, i) + len(end_marker)]
-    read_config = between('CONFIG_EXPORTS=$("${PYTHON_BIN}" ', 'eval "${CONFIG_EXPORTS}"')
+    read_config = between('CONFIG_EXPORTS=$("${PYTHON_BIN}" ', '\n# Several lengths in one job (eval_lengths in the YAML')
     lengths_block = between("# Several lengths in one job (eval_lengths in the YAML", "    exit 1\nfi\n")
     build_args = between("LOG_KV_ARG_LIST=(", "\nDIAG_ARGS=")
     task_lists = between('DEFAULT_BENCHMARKS="boolq', "    esac\ndone\n")
@@ -73,11 +73,12 @@ def _launcher(tmp_path, config, env=None, args=()):
     stub = ('run_stages() { echo "PASS|${EVAL_OUTPUT_DIR}|${PASS_ARGS[*]}|${BENCHMARKS}|${NIAH_BENCHMARKS}|'
             '${EVAL_MAX_SEQ_LENGTHS}|${EVAL_OPTIONAL_TASKS}|${LOG_KV_ARG_LIST[*]}"; }')
     paths = 'echo "MODEL|${SAVE_DIR}|${TOKENIZER_CANDIDATES}|${EVAL_CHECKPOINT_AVAILABLE}"'
-    shell = "\n".join(("CONFIG_FILE=$1", read_config, paths, lengths_block, build_args, task_lists, plan_block, stub, loop))
+    samples = """bash -c 'echo "SAMPLES|${RULER_LONG_SAMPLES-unset}|${LONG_PPL_DOCS-unset}"'"""
+    shell = "\n".join(("CONFIG_FILE=$1", read_config, paths, samples, lengths_block, build_args, task_lists, plan_block, stub, loop))
     environment = {**os.environ, "PYTHON_BIN": sys.executable, **(env or {}),
                    "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
     for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "MAIN_ONLY", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT",
-                 "EVAL_CHECKPOINT_DIR"):
+                 "EVAL_CHECKPOINT_DIR", "RULER_LONG_SAMPLES", "LONG_PPL_DOCS"):
         if name not in (env or {}):
             environment.pop(name, None)
     done = subprocess.run(["bash", "-c", shell, "bash", str(config), *args], capture_output=True, text=True,
@@ -345,6 +346,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
     base = configs / "eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml"
     done, original = _launcher(tmp_path, base)
     assert done.returncode == 0 and len(original) == 6, done.stderr
+    assert "SAMPLES|unset|unset" in done.stdout.splitlines()
     done, main = _launcher(tmp_path, configs / "eval_ulysses_k12.yaml", {"EVAL_LENGTHS": "none"})
     assert done.returncode == 0 and len(main) == 1, done.stderr
     done, reference = _launcher(tmp_path, configs / "eval_ulysses_p3_full.yaml")
@@ -408,6 +410,22 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             expected["--log_kv_B_prime"] = str(width)
             assert flags(row) == expected
 
+    # Compare to the original passes so 32K includes the tasks normally covered by the main line.
+    lengths = ("long32k", "long128k", "long256k", "long1m")
+    selected = [row for row in original if Path(row[0]).name in lengths]
+    for mode in ("large_no_log", "large_mask", "soft_log"):
+        done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")
+        assert done.returncode == 0 and len(rows) == 4, done.stderr
+        assert model in done.stdout.splitlines()
+        assert "SAMPLES|500|all" in done.stdout.splitlines()
+        output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{mode}"
+        for ref, row in zip(selected, rows, strict=True):
+            assert Path(row[0]) == output / Path(ref[0]).name
+            assert "--limit" not in row[1] and row[1] == ref[1].removesuffix(" --limit 100")
+            assert row[2:-1] == ref[2:-1] and not row[5]
+            assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
+            assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
+
     ref, = [row for row in reference if row[4] == "[131072]"]
     for mode in ("deferred_flat", "deferred_hierarchical", "on_demand_flat", "no_log", "exact_only"):
         done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml")
@@ -433,6 +451,14 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         assert row[1:-1] == [ref[1], "niah_turns_128k", ref[3], "[131072]", ""]
         assert flags(row) == flags(ref) | {"--log_kv_ablation": mode, "--log_kv_no_log": "true"}
         assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
+
+
+def test_mass_ablation_respects_explicit_sample_overrides(tmp_path):
+    config = ROOT / "exp/qwen8b-32k/eval_ablation_large_no_log.yaml"
+    done, rows = _launcher(tmp_path, config, env=dict(RULER_LONG_SAMPLES="5", LONG_PPL_DOCS="3", LIMIT="2"))
+    assert done.returncode == 0 and len(rows) == 4, done.stderr
+    assert "SAMPLES|5|3" in done.stdout.splitlines()
+    assert all(row[1].endswith(" --limit 2") for row in rows)
 
 
 def test_no_log_requires_a_yaml_boolean(tmp_path):

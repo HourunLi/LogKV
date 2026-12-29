@@ -795,9 +795,12 @@ class LogStructuredKVCache(nn.Module):
         self._deferred_tier_used = {} if deferred else None
         if not deferred and ablation not in (
             "none", "no_pool", "single_cluster", "fixed_pairs", "fixed_top", "single_stage",
-            "on_demand_flat", "no_log", "exact_only",
+            "on_demand_flat", "no_log", "exact_only", "large_no_log", "large_mask", "soft_log",
         ):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
+        if self.no_log and ablation in ("large_no_log", "large_mask", "soft_log"):
+            raise ValueError(f"{ablation} cannot be combined with no_log")
+        self.max_read_mass = {"exact_only": 1, "large_mask": 3}.get(ablation, 0)
         if ablation != "none" or self.no_log:
             if not shared_tier or budget_mode != "direct_int8" or copy_pool_tokens or alpha_bplus:
                 raise ValueError("LogKV ablations require the direct_int8 shared ladder without copies or B+")
@@ -7149,6 +7152,10 @@ class LogStructuredKVCache(nn.Module):
     # Build attention state: slot-granular, O(recent + B*log N) entries
     # ------------------------------------------------------------------
 
+    @property
+    def log_scale(self) -> float:
+        return 0.0 if self.no_log else 0.5 if self.ablation == "soft_log" else 1.0
+
     @logkv_timed("plan")
     def _semantic_attention_plan(self):
         """Immutable slot indices and anchor metadata; no K/V payload is retained."""
@@ -7234,9 +7241,9 @@ class LogStructuredKVCache(nn.Module):
         if self._copy_recenter is not None:
             slot_w, slot_valid = self._copy_recenter.read(
                 self, physical_idx, slot_k, slot_v, slot_w, slot_valid)
-        if self.ablation == "exact_only":
+        if self.max_read_mass:
             # Adaptive 1|3 cuts can leave a singleton at any depth.
-            slot_valid = slot_valid & (slot_w == 1)
+            slot_valid = slot_valid & (slot_w <= self.max_read_mass)
 
         k_parts: list[torch.Tensor] = [slot_k]
         v_parts: list[torch.Tensor] = [slot_v]
@@ -7747,6 +7754,11 @@ def append_exact_tokens(
     )
 
 
+def _attention_mass(slot_w: torch.Tensor, ablation: str) -> torch.Tensor:
+    """Only the logit bias sees unit mass; cache and diagnostic spans keep true counts."""
+    return slot_w.masked_fill(slot_w >= 4, 1) if ablation == "large_no_log" else slot_w
+
+
 def _slot_mass_bias(slot_w: torch.Tensor, slot_M: torch.Tensor | None, lam: float,
                     logit_bias: torch.Tensor | None = None) -> torch.Tensor | None:
     if slot_M is None and lam == 0.0:
@@ -8173,9 +8185,9 @@ def log_kv_chunk_attention(
             logit_bias = state.slot_w.new_zeros(state.slot_w.shape)
             logit_bias[..., copies].masked_fill_(state.slot_valid[..., copies], cache.copy_pool_logit_bias)
         return log_kv_slot_attention(
-            q_b, state.slot_k, state.slot_v, state.slot_w,
+            q_b, state.slot_k, state.slot_v, _attention_mass(state.slot_w, cache.ablation),
             scale=scale,
-            lam=0.0 if cache.no_log else 1.0,
+            lam=cache.log_scale,
             causal_tail=causal_tail,
             slot_M=state.M_s,
             slot_valid=state.slot_valid,
@@ -8191,9 +8203,9 @@ def log_kv_chunk_attention(
         )
     state = append_exact_tokens(cache.get_attention_state(with_stats=True, plan=attention_plan), k_b, v_b)
     return log_kv_slot_attention(
-        q_b, state.slot_k, state.slot_v, state.slot_w,
+        q_b, state.slot_k, state.slot_v, _attention_mass(state.slot_w, cache.ablation),
         scale=scale,
-        lam=0.0 if cache.no_log else 1.0,
+        lam=cache.log_scale,
         causal_tail=causal_tail,
         slot_M=state.M_s,
         slot_valid=state.slot_valid,

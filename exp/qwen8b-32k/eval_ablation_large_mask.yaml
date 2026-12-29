@@ -1,0 +1,9 @@
+config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+eval_tag: ulysses_k12_checkpoint_large_mask
+log_kv_ablation: large_mask
+eval_main: false
+eval_lengths: [32k, 128k, 256k, 1m]
+limit: null
+long_limit: null
+ruler_long_samples: 500
+long_ppl_docs: all

@@ -380,6 +380,36 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_on_demand_flat_no_log.yaml
 结果写入各自的 `evaluate/ulysses_k12_checkpoint_<结构>_no_log/long128k/` 目录，
 其中 `<结构>` 依次为 `deferred_flat`、`a5_single_stage`、`on_demand_flat`。
 
+## P3 摘要质量与注意力消融（四档长评）
+
+三组沿用 P3 的 K12 CPT、K24、P2048 和原始分层合并。预填充和解码均按每行实际代表的 token 数
+`w` 调整注意力。写入、合并和位置统计仍使用真实质量。与 P3 比较时用 `EVAL_CHECKPOINT_DIR` 固定同一权重目录或训练步。
+
+| `log_kv_ablation` | `w=1` | `w=2,3` | `w≥4` |
+|---|---|---|---|
+| `large_no_log` | 无偏置 | `log(w)` | 保留，无偏置 |
+| `large_mask` | 无偏置 | `log(w)` | 屏蔽 |
+| `soft_log` | 无偏置 | `0.5 log(w)` | `0.5 log(w)` |
+
+只跑 32K、128K、256K 和 1M 长评，B′ 依次为 350、356、357 和 358。每档包含 RULER、BABILong、
+总 PPL、Books PPL、Turns 和 LongBench v2。InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。
+跳过短任务主线，32K 长评保留全部适用任务。各组结果写入 `evaluate/ulysses_k12_checkpoint_<模式>/long<长度>/`。
+
+默认不传 `--limit`。1M RULER 使用原生每任务 500 条，Turns 每档原生 100 条。若显式指定
+`RULER_DATASET_CACHE_DIR`，需准备对应数量的缓存。两类 PPL 使用所挂载数据中符合原长度要求的全部文档，
+1M 档要求文档至少有 1,048,576 个 token。全量 PPL 在各节点的临时目录下缓存 Arrow 数据，需预留写入空间。
+与旧的 100 条结果对比前需对齐样本范围。Large Mask 会排除部分历史，只适用于常规评测，
+不支持要求所有历史 token 连续覆盖的 oracle 诊断统计。
+
+```bash
+(
+    unset LIMIT LONG_EVAL_LIMIT RULER_LONG_SAMPLES LONG_PPL_DOCS EVAL_MAIN EVAL_LENGTHS EVAL_SUITES MAIN_ONLY NIAH_ONLY
+    for mode in large_no_log large_mask soft_log; do
+        bash eval.sh "exp/qwen8b-32k/eval_ablation_${mode}.yaml" || exit $?
+    done
+)
+```
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，
