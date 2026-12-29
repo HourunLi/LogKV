@@ -22,7 +22,8 @@ SHARED_FIRST = "dh_shared_first_capped_log"
 EXACT_FIRST = "dh_exact_first_capped_log"
 CAPPED = (SHARED_FIRST, EXACT_FIRST)
 EXACT_SOFT = "dh_exact_first_soft_log"
-BORROWED_READS = (*CAPPED, EXACT_SOFT)
+EXACT_STANDARD = "dh_exact_first"
+BORROWED_READS = (*CAPPED, EXACT_SOFT, EXACT_STANDARD)
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
 MASS_READS = ("large_no_log", "large_mask", "soft_log")
 LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
@@ -379,7 +380,7 @@ def test_read_ablations_preserve_writes(device, mode):
     reference = mode if mode in FLAT else "none"
     if mode in CAPPED:
         reference = mode + "_tau3"
-    elif mode == EXACT_SOFT:
+    elif mode in (EXACT_SOFT, EXACT_STANDARD):
         reference = EXACT_FIRST
     ref = cache_for(device, **P3, ablation=reference, cluster_k_max=2)
     combo = cache_for(device, **P3, ablation=mode, no_log=mode in FLAT, cluster_k_max=2)
@@ -406,9 +407,9 @@ def test_read_ablations_preserve_writes(device, mode):
     assert combo.level_w.max() > 1 and combo.level_w.sum() == stops[-1]
     if mode in CAPPED:
         assert (ref.large_log_mass, combo.large_log_mass) == (3, 4)
-    if mode == EXACT_SOFT:
+    if mode in (EXACT_SOFT, EXACT_STANDARD):
         assert (ref.large_log_mass, combo.large_log_mass) == (4, 0)
-        assert (ref.log_scale, combo.log_scale) == (1, 0.5)
+        assert (ref.log_scale, combo.log_scale) == (1, 0.5 if mode == EXACT_SOFT else 1)
     if mode in BORROWED_READS:
         assert combo.level_w.max() > 4
     if mode in MASS_READS:
@@ -707,6 +708,6 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")
-    for mode in (*MASS_READS, *BORROWED_READS, *(name + "_tau3" for name in CAPPED)):
+    for mode in (*MASS_READS, *CAPPED, EXACT_SOFT, *(name + "_tau3" for name in CAPPED)):
         with pytest.raises(ValueError, match="no_log"):
             cache_for(**P3, ablation=mode, no_log=True)

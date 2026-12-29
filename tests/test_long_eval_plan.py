@@ -410,6 +410,12 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             expected["--log_kv_B_prime"] = str(width)
             assert flags(row) == expected
 
+    done, rows = _launcher(tmp_path, configs / "eval_ablation_dh_exact_first.yaml")
+    assert done.returncode == 0 and len(rows) == 1, done.stderr
+    assert model in done.stdout.splitlines() and "SAMPLES|500|all" in done.stdout.splitlines()
+    exact = rows[0]
+    assert Path(exact[0]) == Path(first[0]).parent / "ulysses_k12_checkpoint_dh_exact_first" / "long128k"
+
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
     for mode, expected_lengths in (
@@ -439,6 +445,8 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert done.returncode == 0 and "SAMPLES|500|all" in done.stdout.splitlines(), done.stderr
             assert len(full[3].split(",")) == 13
             assert subset == [[*full[:2], "niah_turns_128k", *full[3:]]]
+            assert exact[1:-1] == subset[0][1:-1]
+            assert flags(exact) == flags(full) | {"--log_kv_ablation": "dh_exact_first"}
 
     ref, = [row for row in reference if row[4] == "[131072]"]
     for mode in ("deferred_flat", "deferred_hierarchical", "on_demand_flat", "no_log", "exact_only"):

@@ -804,7 +804,9 @@ class LogStructuredKVCache(nn.Module):
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
         self.no_log = no_log or ablation == "no_log"
-        self._borrow_exact_pages = ablation in (_EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT)
+        self._borrow_exact_pages = ablation in (
+            "dh_exact_first", _EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT,
+        )
         borrow = self._borrow_exact_pages or ablation in (_SHARED_FIRST, _SHARED_FIRST + "_tau3")
         deferred = borrow or ablation in ("deferred_flat", "deferred_hierarchical")
         # Full private pages above L0, newest first. Beta's adaptive cuts make row mass an unreliable depth.
