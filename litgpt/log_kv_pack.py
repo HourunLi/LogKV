@@ -53,7 +53,7 @@ def _pack_torch(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_
                 valid = valid & (weights == 1)
             ka[:, :, :pooled, :k.size(-1)] = keys.masked_fill(~valid[..., None], 0)
             va[:, :, :pooled, :v.size(-1)] = values.masked_fill(~valid[..., None], 0)
-            bias = torch.zeros_like(weights) if cache.ablation == "no_log" else weights.clamp_min(1).log()
+            bias = torch.zeros_like(weights) if cache.no_log else weights.clamp_min(1).log()
             ka[:, :, :pooled, k.size(-1)] = bias.masked_fill(~valid, -10000).to(k.dtype)
         if exact:
             keys, values, valid_exact = read_exact_attention(cache, exact)

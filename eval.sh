@@ -288,10 +288,11 @@ emit("LOG_KV_ALPHA_EXACT_TOKENS", int(value_or("log_kv_alpha_exact_tokens", 256)
 emit("LOG_KV_ALPHA_SPAN_MAX_TOKENS", int(value_or("log_kv_alpha_span_max_tokens", 64)))
 emit("LOG_KV_ALPHA_SCORE", value_or("log_kv_alpha_score", "cache"))
 emit("LOG_KV_ALPHA_SWAP_POLICY", value_or("log_kv_alpha_swap_policy", "full"))
-bplus = value_or("log_kv_alpha_bplus", False)
-if not isinstance(bplus, bool):
-    raise ValueError("log_kv_alpha_bplus must be a YAML boolean")
-emit("LOG_KV_ALPHA_BPLUS", str(bplus).lower())
+for key in ("log_kv_alpha_bplus", "log_kv_no_log"):
+    value = value_or(key, False)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a YAML boolean")
+    emit(key.upper(), str(value).lower())
 emit("LOG_KV_ABLATION", value_or("log_kv_ablation", "none"))
 emit("LOG_KV_ALPHA_HYBRID", str(bool(value_or("log_kv_alpha_hybrid", False))).lower())
 emit("LOG_KV_BETA_NOVELTY", str(bool(value_or("log_kv_beta_novelty", True))).lower())
@@ -520,6 +521,9 @@ if [ "${LOG_KV_ALPHA_BPLUS}" = "true" ]; then
 fi
 if [ "${LOG_KV_ABLATION}" != "none" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_ablation "${LOG_KV_ABLATION}")
+fi
+if [ "${LOG_KV_NO_LOG}" = "true" ]; then
+    LOG_KV_ARG_LIST+=(--log_kv_no_log true)
 fi
 if [ "${LOG_KV_ALPHA_HYBRID}" = "true" ]; then
     LOG_KV_ARG_LIST+=(--log_kv_alpha_hybrid true)

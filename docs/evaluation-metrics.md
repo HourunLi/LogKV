@@ -364,6 +364,22 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_no_log.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_exact_only.yaml
 ```
 
+## P3 扁平合并与 No Log 组合消融（128K）
+
+下列配置沿用 P3 的 K12 CPT 权重和上述 128K 预算，每组只跑 13 个 RULER 任务和 `niah_turns_128k`。
+`log_kv_ablation` 选择写入策略，`log_kv_no_log: true` 在预填充和解码时去掉注意力的 `log(w)` 偏置。
+所有有效摘要仍参与注意力，合并仍按真实质量加权。旧的 `log_kv_ablation: no_log` 仍表示原版 P3 关闭该偏置。
+
+```bash
+bash eval.sh exp/qwen8b-32k/eval_ablation_deferred_flat_no_log.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_a5_single_stage_no_log.yaml
+bash eval.sh exp/qwen8b-32k/eval_ablation_on_demand_flat_no_log.yaml
+```
+
+分别与去掉文件名中 `_no_log` 的同结构对照比较，保持 checkpoint 步数和样本相同。
+结果写入各自的 `evaluate/ulysses_k12_checkpoint_<结构>_no_log/long128k/` 目录，
+其中 `<结构>` 依次为 `deferred_flat`、`a5_single_stage`、`on_demand_flat`。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

@@ -663,6 +663,7 @@ class GPT(nn.Module):
         alpha_swap_policy: str = "full",
         alpha_bplus: bool = False,
         ablation: str = "none",
+        no_log: bool = False,
     ) -> None:
         """Initialize log-structured KV caches for all attention layers.
 
@@ -682,6 +683,7 @@ class GPT(nn.Module):
                 per-2-token streaming semantics; larger values batch prefill
                 attention with a deviation bounded by the block size (the cache
                 state trajectory is exact either way).
+            no_log: Disable the attention log-mass bias without changing the archive policy.
             second_order_scale: Coupled scale for the persisted Sigma/Gamma
                 corrections. 0.0 reproduces the old first-order LogKV path;
                 CPT can warm this from 0.0 to 1.0.
@@ -790,6 +792,7 @@ class GPT(nn.Module):
                 alpha_swap_policy=alpha_swap_policy,
                 alpha_bplus=alpha_bplus,
                 ablation=ablation,
+                no_log=no_log,
                 alpha_hybrid=alpha_hybrid,
                 copy_pool_seed=copy_pool_seed,
                 cos_cache=cos_cache,
@@ -1734,7 +1737,7 @@ class CausalSelfAttention(nn.Module):
                         k[:, :, :start, :], v[:, :, :start, :],
                         state.slot_k, state.slot_v, state.slot_w,
                         k[:, :, start:block_end, :], v[:, :, start:block_end, :],
-                        scale=scale, lam=0.0 if cache.ablation == "no_log" else 1.0, layer=self.block_idx,
+                        scale=scale, lam=0.0 if cache.no_log else 1.0, layer=self.block_idx,
                         q_offset=start, seq_len=T,
                         slot_valid=state.slot_valid,
                         M_s=state.M_s,
@@ -1954,6 +1957,7 @@ class CausalSelfAttention(nn.Module):
         alpha_swap_policy: str = "full",
         alpha_bplus: bool = False,
         ablation: str = "none",
+        no_log: bool = False,
     ) -> "LogStructuredKVCache":
         """Build a log-structured KV cache with strict O(B * log(N)) memory.
 
@@ -2041,6 +2045,7 @@ class CausalSelfAttention(nn.Module):
             alpha_swap_policy=alpha_swap_policy,
             alpha_bplus=alpha_bplus,
             ablation=ablation,
+            no_log=no_log,
             alpha_hybrid=alpha_hybrid,
             beta_novelty=beta_novelty,
             beta_adaptive_merge=beta_adaptive_merge,

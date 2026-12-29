@@ -18,6 +18,9 @@ from test_beta_log_kv import entry_block
 DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA"))]
 P3 = dict(alpha_swap_policy="p3")
 DEFERRED = ("deferred_flat", "deferred_hierarchical")
+FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
+LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
+                 "level_order", "pad_mask", "level_k", "level_v", "level_k_scale", "level_v_scale")
 
 
 def block128(values, device):
@@ -243,8 +246,7 @@ def test_on_demand_full_fifo_matches_single_stage(device, width):
             # Decode L0 and a single outgoing summary, never the surviving FIFO rows.
             assert sum(call.args[2].numel() for call in read.call_args_list) == width + 1
         ref._semantic_append_entries_batched([(0, 0, 0)], [n], rows)
-        for name in ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
-                     "level_order", "pad_mask", "level_k", "level_v", "level_k_scale", "level_v_scale"):
+        for name in LADDER_FIELDS:
             assert torch.equal(getattr(fast, name), getattr(ref, name)), name
         assert fast.tier_insertions == ref.tier_insertions
         start += n
@@ -364,9 +366,32 @@ def test_deferred_hierarchical_partial_page_and_first_spill(device):
     assert cache.level_w.sum() == 7501 and cache.level_sum_wp.sum() == sum(range(7501))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", FLAT)
 @torch.inference_mode()
-def test_deferred_int8_decode_preserves_softmax_tile_order():
+def test_no_log_preserves_flat_writes(device, mode):
+    ref, combo = (cache_for(device, **P3, ablation=mode, no_log=flag, cluster_k_max=2) for flag in (False, True))
+    assert not ref.no_log and combo.no_log and combo.ablation == mode
+    block = block128(range(48), device)
+    start = 0
+    # First private overflow, saturated summary queue, then shared-tier merges.
+    for stop in (17, 28, 48):
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        for cache in (ref, combo):
+            cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
+        for name in LADDER_FIELDS:
+            assert torch.equal(getattr(ref, name), getattr(combo, name)), name
+        if mode == "deferred_flat":
+            assert np.array_equal(ref._deferred_pages, combo._deferred_pages)
+            assert combo._semantic_page_offsets().any()
+        start = stop
+    assert combo.level_w.max() > 1 and combo.level_w.sum() == 48
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("mode,no_log", [("deferred_hierarchical", False), ("deferred_flat", True)])
+@torch.inference_mode()
+def test_deferred_int8_decode_preserves_softmax_tile_order(mode, no_log):
     pytest.importorskip("triton")
     from litgpt.log_kv_int8_attention import attention
 
@@ -375,8 +400,8 @@ def test_deferred_int8_decode_preserves_softmax_tile_order():
     opts = dict(F, **P3, B_prime=43, allocate_second_order=False, rope_n_elem=128, device="cuda",
                 dtype=torch.float32, cos_cache=torch.ones(shape[2:], device="cuda"),
                 sin_cache=torch.zeros(shape[2:], device="cuda"))
-    ref, mapped = (LogStructuredKVCache(shape, shape, ablation=mode, **opts)
-                   for mode in ("none", "deferred_hierarchical"))
+    ref, mapped = (LogStructuredKVCache(shape, shape, ablation=ablation, no_log=no_log, **opts)
+                   for ablation in ("none", mode))
     ref.token_count = mapped.token_count = shape[2]
     assert ref.K_max * ref.L_alloc * ref.B > 512
     ref.level_w.random_(0, 8)
@@ -515,6 +540,7 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
             assert layer.attn._log_kv_pending is None
             c = layer.attn.kv_cache
             assert c.real_int8 and c.ablation == options.get("ablation", "none")
+            assert c.no_log == (options.get("no_log", False) or c.ablation == "no_log")
             mass = c.level_w.flatten(2).sum(-1) + c.recent_count
             positions = c.level_sum_wp.flatten(2).sum(-1) + sum(c._recent_pos_host[0][:c.recent_count])
             if c.ablation == "no_pool":
@@ -533,9 +559,13 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation="single_cluster", cluster_k_max=1, B_prime=16)
     run(ablation="fixed_pairs")
     run(ablation="fixed_top")
-    run(ablation="single_stage")
-    for mode in (*DEFERRED, "on_demand_flat", "no_log", "exact_only"):
-        run(ablation=mode)
+    run(ablation="deferred_hierarchical")
+    run(ablation="exact_only")
+    torch.testing.assert_close(run(ablation="no_log"), run(no_log=True), rtol=0, atol=0)
+    for mode in FLAT:
+        original = run(ablation=mode)
+        combo = run(ablation=mode, no_log=True)
+        assert all(not torch.equal(a, b) for a, b in zip(original, combo))
     for before, after in zip(baseline, run(ablation="none")):
         assert torch.equal(before, after)
     # As at 32K, two private levels leave no recursive compaction to disable.
@@ -554,5 +584,9 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(**P3, ablation="typo")
     with pytest.raises(RuntimeError, match="evaluation-only"):
         cache_for(**P3, ablation="fixed_pairs").route_and_flush_batch(record_op_log=True)
+    with pytest.raises(RuntimeError, match="evaluation-only"):
+        cache_for(**P3, no_log=True).route_and_flush_batch(record_op_log=True)
+    with pytest.raises(ValueError, match="requires the P3"):
+        cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")

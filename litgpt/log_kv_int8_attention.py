@@ -132,7 +132,7 @@ def attention(cache, q, k, v, scale, causal):
         *q.stride(), *k.stride(), *v.stride(), cache.n_groups, h, dim, cache.rope_n_elem,
         cache.alpha_k_raw.size(-2) if a else 0, bool(cache.group_budgets), bool(cache.copy_pool_tokens),
         cache.copy_pool_logit_bias, cache.B if offsets is not None else 0,
-        cache.ablation == "no_log", cache.ablation == "exact_only",
+        cache.no_log, cache.ablation == "exact_only",
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:

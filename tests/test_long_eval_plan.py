@@ -423,6 +423,25 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
         assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
 
+    for mode in ("deferred_flat", "single_stage", "on_demand_flat"):
+        name = "a5_single_stage_no_log" if mode == "single_stage" else f"{mode}_no_log"
+        done, rows = _launcher(tmp_path, configs / f"eval_ablation_{name}.yaml")
+        assert done.returncode == 0 and len(rows) == 1, done.stderr
+        assert model in done.stdout.splitlines()
+        row, = rows
+        assert Path(row[0]) == Path(first[0]).parent / f"ulysses_k12_checkpoint_{name}" / "long128k"
+        assert row[1:-1] == [ref[1], "niah_turns_128k", ref[3], "[131072]", ""]
+        assert flags(row) == flags(ref) | {"--log_kv_ablation": mode, "--log_kv_no_log": "true"}
+        assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
+
+
+def test_no_log_requires_a_yaml_boolean(tmp_path):
+    config = tmp_path / "no_log.yaml"
+    config.write_text('checkpoint_dir: /ckpt\nlog_kv_no_log: "false"\n')
+    done, rows = _launcher(tmp_path, config)
+    assert done.returncode != 0 and not rows
+    assert "log_kv_no_log must be a YAML boolean" in done.stderr
+
 
 def test_the_launcher_runs_one_pass_per_length(tmp_path):
     config = tmp_path / "long.yaml"

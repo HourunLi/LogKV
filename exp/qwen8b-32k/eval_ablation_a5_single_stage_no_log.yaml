@@ -1,0 +1,6 @@
+config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
+eval_tag: ulysses_k12_checkpoint_a5_single_stage_no_log
+log_kv_ablation: single_stage
+log_kv_no_log: true
+eval_lengths: [128k]
+eval_suites: [ruler, turns]

@@ -158,7 +158,7 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
             POST_MEAN=cache.semantic_anchor_mode == "post_rope_mean",
             EXACT_POST_ROPE=bool(cache.copy_pool_tokens),
             COPY_LOGIT_BIAS=cache.copy_pool_logit_bias,
-            NO_LOG=cache.ablation == "no_log", EXACT_ONLY=cache.ablation == "exact_only",
+            NO_LOG=cache.no_log, EXACT_ONLY=cache.ablation == "exact_only",
             BT=16, BD=triton.next_power_of_2(dim),
             num_warps=4, enable_fp_fusion=False,
         )

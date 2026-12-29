@@ -60,25 +60,33 @@ def _reference_pack(cache, q, k, v, plan):
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
     not torch.cuda.is_available(), reason="requires CUDA and Triton"))])
-@pytest.mark.parametrize("mode,summary_weight", [("none", 3), ("no_log", 1), ("exact_only", 0)])
+@pytest.mark.parametrize("mode,no_log,summary_weight", [
+    ("none", False, 3), ("no_log", False, 1), ("exact_only", False, 0),
+    ("deferred_flat", True, 1), ("single_stage", True, 1), ("on_demand_flat", True, 1),
+])
 @torch.inference_mode()
-def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, mode, summary_weight):
+def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, mode, no_log, summary_weight):
     from test_alpha_bplus import F as p3_base
 
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     shape = (1, 1, 2048, 128)
     cache = kv.LogStructuredKVCache(
-        shape, shape, ablation=mode, alpha_swap_policy="p3", **(p3_base | {"B_prime": 43}),
+        shape, shape, ablation=mode, no_log=no_log, alpha_swap_policy="p3", **(p3_base | {"B_prime": 43}),
         semantic_pack_backend="triton" if device == "cuda" else "torch",
         allocate_second_order=False, rope_n_elem=128, device=device, dtype=dtype,
         cos_cache=torch.ones(shape[2:], device=device), sin_cache=torch.zeros(shape[2:], device=device),
     )
     # Zero logits and one-hot values expose each source's probability directly.
     # An asymmetric Beta cut leaves a singleton *above* L0. The third slot is padding.
+    page = 1
+    if mode == "deferred_flat":
+        cache._deferred_pages[0, 0, 0, :2] = [1, 0]
+        cache._deferred_pages_dirty = True
+        page = 0
     cache._set_semantic_level_count(0, 0, 0, 1, 3)
-    cache.level_w[0, 0, 0, 1, :2] = torch.tensor([1, 3], device=device)
+    cache.level_w[0, 0, 0, page, :2] = torch.tensor([1, 3], device=device)
     cache.level_v_scale.fill_(1)
-    cache.level_v[0, 0, 0, 1, :2, :2] = torch.eye(2, device=device, dtype=torch.int8)
+    cache.level_v[0, 0, 0, page, :2, :2] = torch.eye(2, device=device, dtype=torch.int8)
     cache.alpha_count = 2
     cache.alpha_valid[:, 0] = True
     cache.alpha_v_scale.fill_(1)

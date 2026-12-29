@@ -764,6 +764,7 @@ class LogStructuredKVCache(nn.Module):
         alpha_swap_policy: str = "full",
         alpha_bplus: bool = False,
         ablation: str = "none",
+        no_log: bool = False,
     ) -> None:
         super().__init__()
         self._p1_shadow_args = None
@@ -787,6 +788,7 @@ class LogStructuredKVCache(nn.Module):
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
+        self.no_log = no_log or ablation == "no_log"
         deferred = ablation in ("deferred_flat", "deferred_hierarchical")
         # Full private pages above L0, newest first. Beta's adaptive cuts make row mass an unreliable depth.
         self._deferred_depths: dict[tuple[int, int, int], list[int]] | None = {} if deferred else None
@@ -796,14 +798,15 @@ class LogStructuredKVCache(nn.Module):
             "on_demand_flat", "no_log", "exact_only",
         ):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
-        if ablation != "none":
+        if ablation != "none" or self.no_log:
             if not shared_tier or budget_mode != "direct_int8" or copy_pool_tokens or alpha_bplus:
                 raise ValueError("LogKV ablations require the direct_int8 shared ladder without copies or B+")
             if ablation == "no_pool":
                 if alpha_exact_tokens:
                     raise ValueError("no_pool requires alpha_exact_tokens=0")
             elif alpha_swap_policy != "p3":
-                raise ValueError(f"{ablation} requires the P3 exact pool")
+                mode = ablation if ablation != "none" else "no_log"
+                raise ValueError(f"{mode} requires the P3 exact pool")
             if (cluster_k_max == 1) != (ablation == "single_cluster"):
                 raise ValueError("only the single_cluster ablation requires K=1")
             if ablation == "single_cluster" and semantic_capacity_hard_cap_mult:
@@ -6097,7 +6100,9 @@ class LogStructuredKVCache(nn.Module):
         replay = any(kwargs.get(name) is not None for name in ("replay_op_log", "replay_op_log_host"))
         if self.alpha_bplus and (self._active_updates is not None or replay or kwargs.get("record_op_log")):
             raise RuntimeError("B+ is evaluation-only and does not support recording or replaying updates")
-        if self.ablation != "none" and (self._active_updates is not None or replay or kwargs.get("record_op_log")):
+        if (self.ablation != "none" or self.no_log) and (
+            self._active_updates is not None or replay or kwargs.get("record_op_log")
+        ):
             raise RuntimeError("LogKV ablations are evaluation-only and do not support recording or replaying updates")
         phase = "replay" if replay else "route"
         diagnostics = logkv_cache_diagnostics(self)
@@ -8106,7 +8111,7 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
     reuse = (plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2
              and not k.requires_grad and not v.requires_grad and not cache._copy_recenter_compare)
     if reuse:
-        key = (k.device, k.dtype, dim, cache.semantic_pack_backend, cache.copy_pool_logit_bias, cache.ablation,
+        key = (k.device, k.dtype, dim, cache.semantic_pack_backend, cache.copy_pool_logit_bias, cache.ablation, cache.no_log,
                _rope_cache_key(cache.cos_cache), _rope_cache_key(cache.sin_cache))
         saved = cache._mid_decode_state
         if saved is not None and saved[0] == key:
@@ -8170,7 +8175,7 @@ def log_kv_chunk_attention(
         return log_kv_slot_attention(
             q_b, state.slot_k, state.slot_v, state.slot_w,
             scale=scale,
-            lam=0.0 if cache.ablation == "no_log" else 1.0,
+            lam=0.0 if cache.no_log else 1.0,
             causal_tail=causal_tail,
             slot_M=state.M_s,
             slot_valid=state.slot_valid,
@@ -8188,7 +8193,7 @@ def log_kv_chunk_attention(
     return log_kv_slot_attention(
         q_b, state.slot_k, state.slot_v, state.slot_w,
         scale=scale,
-        lam=0.0 if cache.ablation == "no_log" else 1.0,
+        lam=0.0 if cache.no_log else 1.0,
         causal_tail=causal_tail,
         slot_M=state.M_s,
         slot_valid=state.slot_valid,

@@ -1288,6 +1288,7 @@ class LogKVLM(LM):
         log_kv_alpha_swap_policy: str = "full",
         log_kv_alpha_bplus: bool = False,
         log_kv_ablation: str = "none",
+        log_kv_no_log: bool = False,
     ):
         super().__init__()
         self.process_group = process_group
@@ -1350,12 +1351,16 @@ class LogKVLM(LM):
             raise ValueError("B+ requires Alpha F with log_kv_alpha_score=novelty_tok")
         self.log_kv_alpha_bplus = log_kv_alpha_bplus
         self.log_kv_ablation = log_kv_ablation
-        if log_kv_ablation != "none" and (log_kv_dense_mode or swa_window_size is not None):
+        if not isinstance(log_kv_no_log, bool):
+            raise ValueError("log_kv_no_log must be a boolean")
+        self.log_kv_no_log = log_kv_no_log or log_kv_ablation == "no_log"
+        if (log_kv_ablation != "none" or self.log_kv_no_log) and (log_kv_dense_mode or swa_window_size is not None):
             raise ValueError("LogKV ablations cannot be combined with dense attention or SWA")
         track_top = (log_kv_shared_tier and log_kv_alpha_swap_policy == "p3"
                      and not log_kv_dense_mode and swa_window_size is None
                      and (log_kv_ablation in ("fixed_top", "single_stage", "deferred_flat", "deferred_hierarchical",
-                                              "on_demand_flat", "no_log", "exact_only")
+                                              "on_demand_flat", "exact_only")
+                          or self.log_kv_no_log
                           or os.environ.get("LOGKV_TIER_STATS") == "1"))
         self.tier_stats = Counter() if track_top else None
         if log_kv_alpha_swap_policy != "full" and log_kv_alpha_score != "novelty_tok":
@@ -1582,6 +1587,7 @@ class LogKVLM(LM):
             alpha_swap_policy=self.log_kv_alpha_swap_policy,
             alpha_bplus=self.log_kv_alpha_bplus,
             ablation=self.log_kv_ablation,
+            no_log=self.log_kv_no_log,
             alpha_hybrid=self.log_kv_alpha_hybrid,
             beta_novelty=self.log_kv_beta_novelty,
             beta_adaptive_merge=self.log_kv_beta_adaptive_merge,
@@ -2567,6 +2573,7 @@ def main(
     log_kv_alpha_swap_policy: str = "full",
     log_kv_alpha_bplus: bool = False,
     log_kv_ablation: str = "none",
+    log_kv_no_log: bool = False,
 ):
     # ── 🧩 logKV：加载 YAML config（非 null 值覆盖 CLI，同 demo.py 约定）──
     # NOTE: `locals()[k] = v` does NOT write back to a function's real locals in
@@ -2627,6 +2634,7 @@ def main(
     log_kv_alpha_swap_policy = _o("log_kv_alpha_swap_policy", log_kv_alpha_swap_policy)
     log_kv_alpha_bplus = _o("log_kv_alpha_bplus", log_kv_alpha_bplus)
     log_kv_ablation = _o("log_kv_ablation", log_kv_ablation)
+    log_kv_no_log = _o("log_kv_no_log", log_kv_no_log)
     log_kv_alpha_hybrid = bool(_o("log_kv_alpha_hybrid", log_kv_alpha_hybrid))
     log_kv_beta_novelty = bool(_o("log_kv_beta_novelty", log_kv_beta_novelty))
     log_kv_beta_adaptive_merge = bool(_o("log_kv_beta_adaptive_merge", log_kv_beta_adaptive_merge))
@@ -2785,6 +2793,7 @@ def main(
                 f"replay_updates={log_kv_semantic_replay_updates}, "
                 f"alpha_score={log_kv_alpha_score}, alpha_swap_policy={log_kv_alpha_swap_policy}, "
                 f"alpha_bplus={log_kv_alpha_bplus}, ablation={log_kv_ablation}, "
+                f"no_log={log_kv_no_log or log_kv_ablation == 'no_log'}, "
                 f"beta_novelty={log_kv_beta_novelty}, beta_adaptive_merge={log_kv_beta_adaptive_merge}, "
                 f"gamma_level0_reinsert={log_kv_gamma_level0_reinsert}, gamma_top_merge={log_kv_gamma_top_merge}, "
                 f"gamma_level_slack={log_kv_gamma_level_slack}, gamma_cue_tokens={log_kv_gamma_cue_tokens}, "
@@ -2873,6 +2882,7 @@ def main(
             log_kv_alpha_swap_policy=log_kv_alpha_swap_policy,
             log_kv_alpha_bplus=log_kv_alpha_bplus,
             log_kv_ablation=log_kv_ablation,
+            log_kv_no_log=log_kv_no_log,
             log_kv_alpha_hybrid=log_kv_alpha_hybrid,
             log_kv_beta_novelty=log_kv_beta_novelty,
             log_kv_beta_adaptive_merge=log_kv_beta_adaptive_merge,
@@ -3083,6 +3093,7 @@ def main(
                     "log_kv_alpha_swap_policy": log_kv_alpha_swap_policy,
                     "log_kv_alpha_bplus": log_kv_alpha_bplus,
                     "log_kv_ablation": log_kv_ablation,
+                    "log_kv_no_log": lm_model.log_kv_no_log,
                     "log_kv_alpha_hybrid": log_kv_alpha_hybrid,
                     "log_kv_beta_novelty": log_kv_beta_novelty,
                     "log_kv_beta_adaptive_merge": log_kv_beta_adaptive_merge,
