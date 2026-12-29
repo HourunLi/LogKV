@@ -63,16 +63,22 @@ def _reference_pack(cache, q, k, v, plan):
     *[pytest.param("cuda", width, marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA and Triton"))
       for width in (8, 43)],  # Unsplit and split INT8 decode.
 ])
-@pytest.mark.parametrize("mode,no_log,weights", [
-    ("none", False, [2, 3, 4, 8]), ("no_log", False, [1] * 4), ("exact_only", False, [0] * 4),
-    ("deferred_flat", True, [1] * 4), ("single_stage", True, [1] * 4), ("on_demand_flat", True, [1] * 4),
-    ("large_no_log", False, [2, 3, 1, 1]), ("large_mask", False, [2, 3, 0, 0]),
-    ("soft_log", False, [2**.5, 3**.5, 2, 8**.5]),
-    ("dh_shared_first_capped_log", False, [2, 3, 3, 3]),
-    ("dh_exact_first_capped_log", False, [2, 3, 3, 3]),
+@pytest.mark.parametrize("mode,no_log,heavy,weights", [
+    ("none", False, 8, [2, 3, 4, 8]), ("no_log", False, 8, [1] * 4), ("exact_only", False, 8, [0] * 4),
+    ("deferred_flat", True, 8, [1] * 4), ("single_stage", True, 8, [1] * 4), ("on_demand_flat", True, 8, [1] * 4),
+    ("large_no_log", False, 8, [2, 3, 1, 1]), ("large_mask", False, 8, [2, 3, 0, 0]),
+    ("soft_log", False, 8, [2**.5, 3**.5, 2, 8**.5]),
+    ("dh_shared_first_capped_log", False, 8, [2, 3, 4, 4]),
+    ("dh_exact_first_capped_log", False, 8, [2, 3, 4, 4]),
+    ("dh_shared_first_capped_log_tau3", False, 8, [2, 3, 3, 3]),
+    ("dh_exact_first_capped_log_tau3", False, 8, [2, 3, 3, 3]),
+    ("dh_exact_first_soft_log", False, 8, [2**.5, 3**.5, 2, 8**.5]),
+    # Above w=16 the soft correction exceeds the capped weight.
+    ("dh_exact_first_capped_log", False, 25, [2, 3, 4, 4]),
+    ("dh_exact_first_soft_log", False, 25, [2**.5, 3**.5, 2, 5]),
 ])
 @torch.inference_mode()
-def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, width, mode, no_log, weights):
+def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, width, mode, no_log, heavy, weights):
     from test_alpha_bplus import F as p3_base
 
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
@@ -84,14 +90,14 @@ def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, w
         cos_cache=torch.ones(shape[2:], device=device), sin_cache=torch.zeros(shape[2:], device=device),
     )
     # Zero logits and one-hot values expose each source's probability directly.
-    # At width 43 only masses 4 and 8 occur in the first 512 rows, so Large Mask empties an entire split.
+    # At width 43 all occupied slots in the first 512 rows have mass >= 4, so Large Mask empties a split.
     page = 1
-    if mode in ("deferred_flat", "dh_shared_first_capped_log", "dh_exact_first_capped_log"):
+    if mode == "deferred_flat" or mode.startswith("dh_"):
         cache._deferred_pages[0, 0, :, :2] = [1, 0]
         cache._deferred_pages_dirty = True
         page = 0
     basis = torch.eye(5, device=device, dtype=torch.int8)
-    for cluster, masses, values in [(0, [4, 8], basis[3:]), (cache.K_max - 1, [1, 2, 3], basis[:3])]:
+    for cluster, masses, values in [(0, [4, heavy], basis[3:]), (cache.K_max - 1, [1, 2, 3], basis[:3])]:
         n = len(masses)
         cache._set_semantic_level_count(0, 0, cluster, 1, n + 1)  # one padding slot
         cache.level_w[0, 0, cluster, page, :n] = torch.tensor(masses, device=device)
@@ -103,7 +109,7 @@ def test_p3_read_ablation_keeps_singletons_pool_recent_and_causal_tail(device, w
     cache.alpha_v[:, :, 0, 5] = 1
     cache.recent_count = 1
     cache.recent_v[:, :, 0, 6] = 1
-    assert cache.get_attention_state().slot_w.sum() == 18 + 1 + 1  # True masses survive read-only ablations.
+    assert cache.get_attention_state().slot_w.sum() == 10 + heavy + 1 + 1  # True masses survive read-only ablations.
     saved = [x.clone() for x in (cache.level_w, cache.level_v, cache.alpha_valid)]
     for length in (1, 8):  # CUDA direct INT8 decode and packed prefill
         q = torch.zeros(1, 1, length, 128, dtype=dtype, device=device)

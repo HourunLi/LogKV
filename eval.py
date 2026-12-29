@@ -1290,6 +1290,8 @@ class LogKVLM(LM):
         log_kv_ablation: str = "none",
         log_kv_no_log: bool = False,
     ):
+        from litgpt.log_kv_cache import CAPPED_LOG_TAU, MASS_ABLATIONS
+
         super().__init__()
         self.process_group = process_group
         self._device = device
@@ -1353,9 +1355,8 @@ class LogKVLM(LM):
         self.log_kv_ablation = log_kv_ablation
         if not isinstance(log_kv_no_log, bool):
             raise ValueError("log_kv_no_log must be a boolean")
-        mass_ablation = log_kv_ablation in (
-            "large_no_log", "large_mask", "soft_log", "dh_shared_first_capped_log", "dh_exact_first_capped_log",
-        )
+        self.log_kv_capped_log_tau = CAPPED_LOG_TAU.get(log_kv_ablation)
+        mass_ablation = log_kv_ablation in MASS_ABLATIONS
         if mass_ablation and log_kv_no_log:
             raise ValueError(f"{log_kv_ablation} cannot be combined with log_kv_no_log")
         self.log_kv_no_log = log_kv_no_log or log_kv_ablation == "no_log"
@@ -3098,6 +3099,8 @@ def main(
                     "log_kv_alpha_swap_policy": log_kv_alpha_swap_policy,
                     "log_kv_alpha_bplus": log_kv_alpha_bplus,
                     "log_kv_ablation": log_kv_ablation,
+                    **({"log_kv_capped_log_tau": lm_model.log_kv_capped_log_tau}
+                       if lm_model.log_kv_capped_log_tau is not None else {}),
                     "log_kv_no_log": lm_model.log_kv_no_log,
                     "log_kv_alpha_hybrid": log_kv_alpha_hybrid,
                     "log_kv_beta_novelty": log_kv_beta_novelty,

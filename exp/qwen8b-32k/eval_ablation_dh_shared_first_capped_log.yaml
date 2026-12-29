@@ -1,6 +1,6 @@
-# P3: borrow whole shared pages before recursive Beta merges. Read bias = log(min(w, 3)).
+# Borrow whole shared pages before recursive Beta merges. Read bias = log(min(w, 4)).
 config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
-eval_tag: ulysses_k12_checkpoint_dh_shared_first_capped_log
+eval_tag: ulysses_k12_checkpoint_dh_shared_first_capped_log_tau4
 log_kv_ablation: dh_shared_first_capped_log
 eval_main: false
 eval_lengths: [128k]

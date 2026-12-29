@@ -1,0 +1,3 @@
+config: eval_ablation_dh_shared_first_capped_log.yaml
+eval_tag: ulysses_k12_checkpoint_dh_shared_first_capped_log_tau3
+log_kv_ablation: dh_shared_first_capped_log_tau3

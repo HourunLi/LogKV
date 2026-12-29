@@ -652,7 +652,17 @@ class _UnifiedReduceTorch:
 
 _SHARED_FIRST = "dh_shared_first_capped_log"
 _EXACT_FIRST = "dh_exact_first_capped_log"
-_LARGE_LOG_MASS = {"large_no_log": 1.0, _SHARED_FIRST: 3.0, _EXACT_FIRST: 3.0}
+_EXACT_FIRST_SOFT = "dh_exact_first_soft_log"
+_SOFT_LOG = ("soft_log", _EXACT_FIRST_SOFT)
+# Only the read bias for w >= 4 changes. Keep the previous caps reproducible.
+CAPPED_LOG_TAU = {
+    _SHARED_FIRST: 4.0,
+    _EXACT_FIRST: 4.0,
+    _SHARED_FIRST + "_tau3": 3.0,
+    _EXACT_FIRST + "_tau3": 3.0,
+}
+_LARGE_LOG_MASS = {"large_no_log": 1.0, **CAPPED_LOG_TAU}
+MASS_ABLATIONS = frozenset(_LARGE_LOG_MASS) | {"large_mask", *_SOFT_LOG}
 
 
 class LogStructuredKVCache(nn.Module):
@@ -794,8 +804,8 @@ class LogStructuredKVCache(nn.Module):
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
         self.no_log = no_log or ablation == "no_log"
-        self._borrow_exact_pages = ablation == _EXACT_FIRST
-        borrow = ablation in (_SHARED_FIRST, _EXACT_FIRST)
+        self._borrow_exact_pages = ablation in (_EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT)
+        borrow = self._borrow_exact_pages or ablation in (_SHARED_FIRST, _SHARED_FIRST + "_tau3")
         deferred = borrow or ablation in ("deferred_flat", "deferred_hierarchical")
         # Full private pages above L0, newest first. Beta's adaptive cuts make row mass an unreliable depth.
         self._deferred_depths: dict[tuple[int, int, int], list[int]] | None = {} if deferred else None
@@ -808,7 +818,7 @@ class LogStructuredKVCache(nn.Module):
         ):
             raise ValueError(f"unknown LogKV ablation: {ablation}")
         self.large_log_mass = _LARGE_LOG_MASS.get(ablation, 0.0)
-        if self.no_log and (self.large_log_mass or ablation in ("large_mask", "soft_log")):
+        if self.no_log and ablation in MASS_ABLATIONS:
             raise ValueError(f"{ablation} cannot be combined with no_log")
         self.max_read_mass = {"exact_only": 1, "large_mask": 3}.get(ablation, 0)
         if ablation != "none" or self.no_log:
@@ -7175,7 +7185,7 @@ class LogStructuredKVCache(nn.Module):
 
     @property
     def log_scale(self) -> float:
-        return 0.0 if self.no_log else 0.5 if self.ablation == "soft_log" else 1.0
+        return 0.0 if self.no_log else 0.5 if self.ablation in _SOFT_LOG else 1.0
 
     @logkv_timed("plan")
     def _semantic_attention_plan(self):

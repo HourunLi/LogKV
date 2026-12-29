@@ -1,0 +1,4 @@
+# Keep exact-first page allocation. Read bias = 0.5 log(w).
+config: eval_ablation_dh_exact_first_capped_log.yaml
+eval_tag: ulysses_k12_checkpoint_dh_exact_first_soft_log
+log_kv_ablation: dh_exact_first_soft_log

@@ -20,6 +20,9 @@ P3 = dict(alpha_swap_policy="p3")
 DEFERRED = ("deferred_flat", "deferred_hierarchical")
 SHARED_FIRST = "dh_shared_first_capped_log"
 EXACT_FIRST = "dh_exact_first_capped_log"
+CAPPED = (SHARED_FIRST, EXACT_FIRST)
+EXACT_SOFT = "dh_exact_first_soft_log"
+BORROWED_READS = (*CAPPED, EXACT_SOFT)
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
 MASS_READS = ("large_no_log", "large_mask", "soft_log")
 LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
@@ -370,26 +373,44 @@ def test_deferred_hierarchical_partial_page_and_first_spill(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", (*FLAT, *MASS_READS))
+@pytest.mark.parametrize("mode", (*FLAT, *MASS_READS, *BORROWED_READS))
 @torch.inference_mode()
 def test_read_ablations_preserve_writes(device, mode):
-    ref = cache_for(device, **P3, ablation=mode if mode in FLAT else "none", cluster_k_max=2)
+    reference = mode if mode in FLAT else "none"
+    if mode in CAPPED:
+        reference = mode + "_tau3"
+    elif mode == EXACT_SOFT:
+        reference = EXACT_FIRST
+    ref = cache_for(device, **P3, ablation=reference, cluster_k_max=2)
     combo = cache_for(device, **P3, ablation=mode, no_log=mode in FLAT, cluster_k_max=2)
     assert not ref.no_log and combo.no_log == (mode in FLAT) and combo.ablation == mode
-    block = block128(range(48), device)
+    stops = (17, 21, 25, 29, 37, 45, 128) if mode in BORROWED_READS else (17, 28, 48)
+    block = block128(range(stops[-1]), device)
     start = 0
     # First private overflow, saturated summary queue, then shared-tier merges.
-    for stop in (17, 28, 48):
+    for stop in stops:
         rows = tuple(x[start:stop] if x is not None else None for x in block)
         for cache in (ref, combo):
             cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
         for name in LADDER_FIELDS:
             assert torch.equal(getattr(ref, name), getattr(combo, name)), name
-        if mode == "deferred_flat":
+        if mode in BORROWED_READS:
+            assert ref._deferred_depths == combo._deferred_depths
+            old, new = (c._borrowed_pages.get((0, 0)) for c in (ref, combo))
+            assert old == new and list(old or {}) == list(new or {})
+        if mode in BORROWED_READS or mode == "deferred_flat":
             assert np.array_equal(ref._deferred_pages, combo._deferred_pages)
+        if mode == "deferred_flat":
             assert combo._semantic_page_offsets().any()
         start = stop
-    assert combo.level_w.max() > 1 and combo.level_w.sum() == 48
+    assert combo.level_w.max() > 1 and combo.level_w.sum() == stops[-1]
+    if mode in CAPPED:
+        assert (ref.large_log_mass, combo.large_log_mass) == (3, 4)
+    if mode == EXACT_SOFT:
+        assert (ref.large_log_mass, combo.large_log_mass) == (4, 0)
+        assert (ref.log_scale, combo.log_scale) == (1, 0.5)
+    if mode in BORROWED_READS:
+        assert combo.level_w.max() > 4
     if mode in MASS_READS:
         assert combo.level_w.max() >= 4
 
@@ -686,6 +707,6 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")
-    for mode in (*MASS_READS, SHARED_FIRST, EXACT_FIRST):
+    for mode in (*MASS_READS, *BORROWED_READS, *(name + "_tau3" for name in CAPPED)):
         with pytest.raises(ValueError, match="no_log"):
             cache_for(**P3, ablation=mode, no_log=True)
