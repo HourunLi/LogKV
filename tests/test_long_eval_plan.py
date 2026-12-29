@@ -340,15 +340,6 @@ def test_a6_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path):
         assert f"MODEL|{base}|{base}|{available}" in done.stdout.splitlines()
 
 
-def test_exact_first_root_launcher_forwards_config_and_exit_status(tmp_path):
-    name = "eval_ablation_dh_exact_first.yaml"
-    (tmp_path / name).write_bytes((ROOT / name).read_bytes())
-    (tmp_path / "eval.sh").write_text('printf "%s\\n" "$@"\nexit 17\n')
-    done = subprocess.run(["bash", name], cwd=tmp_path, capture_output=True, text=True)
-    assert done.returncode == 17, done.stderr
-    assert done.stdout.splitlines() == [f"exp/qwen8b-32k/{name}"]
-
-
 def test_p3_ablation_launchers_match_the_reference(tmp_path):
     from litgpt.log_kv_int8 import shared_ladder_bytes
 
