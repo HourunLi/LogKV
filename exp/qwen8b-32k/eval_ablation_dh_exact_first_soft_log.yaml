@@ -2,3 +2,8 @@
 config: eval_ablation_dh_exact_first_capped_log.yaml
 eval_tag: ulysses_k12_checkpoint_dh_exact_first_soft_log
 log_kv_ablation: dh_exact_first_soft_log
+eval_main: false
+eval_lengths: [32k, 128k, 256k, 1m]
+eval_suites: [ruler, babilong, ppl, books, turns, longbench2, infinitebench]
+yarn_mode: per_length
+eval_result_basename: full.json

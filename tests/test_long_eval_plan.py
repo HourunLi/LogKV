@@ -72,13 +72,14 @@ def _launcher(tmp_path, config, env=None, args=()):
     loop = between('if [ -z "${EVAL_LENGTHS}" ] || [ "${EVAL_MAIN}" = "1" ]; then', "    run_stages\ndone\n")
     stub = ('run_stages() { echo "PASS|${EVAL_OUTPUT_DIR}|${PASS_ARGS[*]}|${BENCHMARKS}|${NIAH_BENCHMARKS}|'
             '${EVAL_MAX_SEQ_LENGTHS}|${EVAL_OPTIONAL_TASKS}|${LOG_KV_ARG_LIST[*]}"; }')
-    paths = 'echo "MODEL|${SAVE_DIR}|${TOKENIZER_CANDIDATES}|${EVAL_CHECKPOINT_AVAILABLE}"'
+    paths = ('echo "MODEL|${SAVE_DIR}|${TOKENIZER_CANDIDATES}|${EVAL_CHECKPOINT_AVAILABLE}"\n'
+             'echo "BASENAME|${EVAL_OUTPUT_BASENAME}"')
     samples = """bash -c 'echo "SAMPLES|${RULER_LONG_SAMPLES-unset}|${LONG_PPL_DOCS-unset}"'"""
     shell = "\n".join(("CONFIG_FILE=$1", read_config, paths, samples, lengths_block, build_args, task_lists, plan_block, stub, loop))
     environment = {**os.environ, "PYTHON_BIN": sys.executable, **(env or {}),
                    "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", "")}
     for name in ("EVAL_LENGTHS", "EVAL_SUITES", "YARN_MODE", "MAIN_ONLY", "NIAH_ONLY", "EVAL_MAIN", "LIMIT", "LONG_EVAL_LIMIT",
-                 "EVAL_CHECKPOINT_DIR", "RULER_LONG_SAMPLES", "LONG_PPL_DOCS"):
+                 "EVAL_CHECKPOINT_DIR", "EVAL_RESULT_BASENAME", "RULER_LONG_SAMPLES", "LONG_PPL_DOCS"):
         if name not in (env or {}):
             environment.pop(name, None)
     done = subprocess.run(["bash", "-c", shell, "bash", str(config), *args], capture_output=True, text=True,
@@ -430,7 +431,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
         ("dh_shared_first_capped_log", ("long128k",)),
         ("dh_exact_first_capped_log", ("long128k",)),
-        ("dh_exact_first_soft_log", ("long128k",)),
+        ("dh_exact_first_soft_log", lengths),
         ("dh_shared_first_capped_log_tau3", ("long128k",)),
         ("dh_exact_first_capped_log_tau3", ("long128k",)),
     ):
@@ -439,6 +440,8 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
         assert "SAMPLES|500|all" in done.stdout.splitlines()
+        formal = mode == "dh_exact_first_soft_log"
+        assert ("BASENAME|full.json" if formal else "BASENAME|") in done.stdout.splitlines()
         tag = f"{mode}_tau4" if mode.endswith("_capped_log") else mode
         output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{tag}"
         for ref, row in zip(selected, rows, strict=True):
@@ -448,8 +451,9 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
         if mode in ("dh_exact_first_capped_log", "dh_exact_first_soft_log"):
-            full, = rows
-            done, subset = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml", env={"EVAL_SUITES": "ruler,turns"})
+            full, = [row for row in rows if row[4] == "[131072]"]
+            done, subset = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml",
+                                     env={"EVAL_LENGTHS": "128k", "EVAL_SUITES": "ruler,turns"})
             assert done.returncode == 0 and "SAMPLES|500|all" in done.stdout.splitlines(), done.stderr
             assert len(full[3].split(",")) == 13
             assert subset == [[*full[:2], "niah_turns_128k", *full[3:]]]
@@ -481,6 +485,17 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         assert row[1:-1] == [ref[1], "niah_turns_128k", ref[3], "[131072]", ""]
         assert flags(row) == flags(ref) | {"--log_kv_ablation": mode, "--log_kv_no_log": "true"}
         assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
+
+
+def test_yaml_yarn_mode_and_result_basename_allow_overrides(tmp_path):
+    config = tmp_path / "long.yaml"
+    config.write_text("checkpoint_dir: /ckpt\neval_lengths: [32k, 128k]\nyarn_mode: fixed\neval_result_basename: full.json\n")
+    done, rows = _launcher(tmp_path, config)
+    assert done.returncode == 0 and "BASENAME|full.json" in done.stdout.splitlines(), done.stderr
+    assert rows[0][0].endswith("/yarn4/long32k")
+    done, rows = _launcher(tmp_path, config, env={"YARN_MODE": "per_length", "EVAL_RESULT_BASENAME": "trial.json"})
+    assert done.returncode == 0 and "BASENAME|trial.json" in done.stdout.splitlines(), done.stderr
+    assert "/yarn4/" not in rows[0][0]
 
 
 def test_mass_ablation_respects_explicit_sample_overrides(tmp_path):

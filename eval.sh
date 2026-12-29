@@ -241,7 +241,7 @@ tokenizer_dir = (cfg["tokenizer_dir"] if pin_model_paths
 # eval_tag: methods evaluated on one checkpoint (baseline, word_first, query, ...) each get their own folder,
 # <save_path>/evaluate/<eval_tag>, instead of sharing <save_path>/evaluate; an explicit output_path wins.
 output_path = cfg.get("output_path") or os.path.join(save_dir, "evaluate", *([str(cfg["eval_tag"])] if cfg.get("eval_tag") else []))
-result_basename = None if cfg.get("output_path") else os.environ.get("EVAL_RESULT_BASENAME")
+result_basename = None if cfg.get("output_path") else os.environ.get("EVAL_RESULT_BASENAME", cfg.get("eval_result_basename"))
 benchmark = cfg.get("benchmark") or ""
 
 try:
@@ -364,6 +364,7 @@ emit("CONFIG_RULER_LONG_SAMPLES", cfg.get("ruler_long_samples"))
 # Several lengths in one job (long_eval_plan.py): a list such as [32k, 64k, 128k, 256k].
 emit("CONFIG_EVAL_LENGTHS", ",".join(str(x) for x in (cfg.get("eval_lengths") or [])))
 emit("CONFIG_EVAL_SUITES", ",".join(str(x) for x in (cfg.get("eval_suites") or [])))
+emit("YARN_MODE", os.environ.get("YARN_MODE") or cfg.get("yarn_mode"))
 emit("CONFIG_BABILONG_DATASET", cfg.get("babilong_dataset") or "")
 emit("CONFIG_INFINITEBENCH_DIR", cfg.get("infinitebench_dir") or "")  # eval_tasks/infinitebench
 # The full evaluation (eval_main: true): the 32K main line, then the length passes with their own samples per task.
