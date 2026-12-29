@@ -340,6 +340,15 @@ def test_a6_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path):
         assert f"MODEL|{base}|{base}|{available}" in done.stdout.splitlines()
 
 
+def test_exact_first_root_launcher_forwards_config_and_exit_status(tmp_path):
+    name = "eval_ablation_dh_exact_first.yaml"
+    (tmp_path / name).write_bytes((ROOT / name).read_bytes())
+    (tmp_path / "eval.sh").write_text('printf "%s\\n" "$@"\nexit 17\n')
+    done = subprocess.run(["bash", name], cwd=tmp_path, capture_output=True, text=True)
+    assert done.returncode == 17, done.stderr
+    assert done.stdout.splitlines() == [f"exp/qwen8b-32k/{name}"]
+
+
 def test_p3_ablation_launchers_match_the_reference(tmp_path):
     from litgpt.log_kv_int8 import shared_ladder_bytes
 
@@ -411,19 +420,12 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             expected["--log_kv_B_prime"] = str(width)
             assert flags(row) == expected
 
-    done, rows = _launcher(tmp_path, configs / "eval_ablation_dh_exact_first.yaml")
-    assert done.returncode == 0 and len(rows) == 1, done.stderr
-    assert model in done.stdout.splitlines() and "SAMPLES|500|all" in done.stdout.splitlines()
-    exact = rows[0]
-    assert Path(exact[0]) == Path(first[0]).parent / "ulysses_k12_checkpoint_dh_exact_first" / "long128k"
-
     done, rows = _launcher(tmp_path, configs / "eval_ablation_dh_exact_first_no_log.yaml")
     assert done.returncode == 0 and len(rows) == 1, done.stderr
     assert model in done.stdout.splitlines() and "SAMPLES|500|all" in done.stdout.splitlines()
+    assert "BASENAME|" in done.stdout.splitlines()
     no_log = rows[0]
     assert Path(no_log[0]) == Path(first[0]).parent / "ulysses_k12_checkpoint_dh_exact_first_no_log" / "long128k"
-    assert no_log[1:-1] == exact[1:-1]
-    assert flags(no_log) == flags(exact) | {"--log_kv_no_log": "true"}
 
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
@@ -431,7 +433,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
         ("dh_shared_first_capped_log", ("long128k",)),
         ("dh_exact_first_capped_log", ("long128k",)),
-        ("dh_exact_first_soft_log", lengths),
+        ("dh_exact_first", lengths), ("dh_exact_first_soft_log", lengths),
         ("dh_shared_first_capped_log_tau3", ("long128k",)),
         ("dh_exact_first_capped_log_tau3", ("long128k",)),
     ):
@@ -440,7 +442,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
         assert "SAMPLES|500|all" in done.stdout.splitlines()
-        formal = mode == "dh_exact_first_soft_log"
+        formal = mode in ("dh_exact_first", "dh_exact_first_soft_log")
         assert ("BASENAME|full.json" if formal else "BASENAME|") in done.stdout.splitlines()
         tag = f"{mode}_tau4" if mode.endswith("_capped_log") else mode
         output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{tag}"
@@ -450,15 +452,15 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert row[2:-1] == ref[2:-1] and not row[5]
             assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
-        if mode in ("dh_exact_first_capped_log", "dh_exact_first_soft_log"):
+        if formal or mode == "dh_exact_first_capped_log":
             full, = [row for row in rows if row[4] == "[131072]"]
             done, subset = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml",
                                      env={"EVAL_LENGTHS": "128k", "EVAL_SUITES": "ruler,turns"})
             assert done.returncode == 0 and "SAMPLES|500|all" in done.stdout.splitlines(), done.stderr
             assert len(full[3].split(",")) == 13
             assert subset == [[*full[:2], "niah_turns_128k", *full[3:]]]
-            assert exact[1:-1] == subset[0][1:-1]
-            assert flags(exact) == flags(full) | {"--log_kv_ablation": "dh_exact_first"}
+            assert no_log[1:-1] == subset[0][1:-1]
+            assert flags(no_log) == flags(full) | {"--log_kv_ablation": "dh_exact_first", "--log_kv_no_log": "true"}
 
     ref, = [row for row in reference if row[4] == "[131072]"]
     for mode in ("deferred_flat", "deferred_hierarchical", "on_demand_flat", "no_log", "exact_only"):

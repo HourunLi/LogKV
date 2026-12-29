@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Bash launcher. The YAML configuration lives in exp/qwen8b-32k/.
+CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
+exec bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first.yaml

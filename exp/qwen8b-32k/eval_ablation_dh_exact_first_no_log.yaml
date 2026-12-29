@@ -1,3 +1,5 @@
-config: eval_ablation_dh_exact_first.yaml
+config: eval_ablation_dh_exact_first_capped_log.yaml
 eval_tag: ulysses_k12_checkpoint_dh_exact_first_no_log
+log_kv_ablation: dh_exact_first
 log_kv_no_log: true
+eval_suites: [ruler, turns]
