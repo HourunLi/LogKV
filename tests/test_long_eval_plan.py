@@ -434,7 +434,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         done, rows = _launcher(tmp_path, config)
         assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
-        limited = name in ("soft_log", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")
+        limited = name in ("soft_log", "dh_exact_first", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")
         samples = "SAMPLES|unset|unset" if limited else "SAMPLES|500|all"
         assert samples in done.stdout.splitlines()
         formal = name in ("dh_exact_first", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")

@@ -1,7 +1,4 @@
 # Keep exact-first page allocation with the original log(w) read bias.
-config: eval_ablation_dh_exact_first_capped_log.yaml
+config: eval_ablation_dh_exact_first_soft_log.yaml
 eval_tag: ulysses_k12_checkpoint_dh_exact_first
 log_kv_ablation: dh_exact_first
-eval_lengths: [32k, 128k, 256k, 1m]
-yarn_mode: per_length
-eval_result_basename: full.json

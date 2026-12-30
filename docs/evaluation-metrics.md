@@ -395,8 +395,9 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_on_demand_flat_no_log.yaml
 InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。32K、128K、256K、1M 的 B′ 依次为 350、356、357、358。
 结果写入 `evaluate/ulysses_k12_checkpoint_<模式>/long<长度>/`。
 
-`eval_ablation_soft_log.yaml`、`eval_ablation_dh_exact_first_soft_log.yaml` 和
+`eval_ablation_soft_log.yaml`、`eval_ablation_dh_exact_first.yaml`、`eval_ablation_dh_exact_first_soft_log.yaml` 和
 `eval_ablation_dh_exact_first_capped_log_full.yaml` 默认依次跑 32K、128K、256K、1M，每档每个子任务最多 100 条。
+LongBench v2 按 20 个子任务分别计数，每档共评测 503 题。
 两类 PPL 各取最多 100 篇符合长度要求的文档。
 
 `large_no_log` 和 `large_mask` 仍跑四档，默认不传 `--limit`。1M RULER 每任务 500 条，Turns 每档 100 条。若显式指定
