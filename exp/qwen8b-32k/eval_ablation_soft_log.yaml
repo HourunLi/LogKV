@@ -2,8 +2,5 @@ config: eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml
 eval_tag: ulysses_k12_checkpoint_soft_log
 log_kv_ablation: soft_log
 eval_main: false
-eval_lengths: [32k, 128k, 256k, 1m]
-limit: null
-long_limit: null
-ruler_long_samples: 500
-long_ppl_docs: all
+eval_lengths: [128k, 256k, 1m]
+long_limit: 100

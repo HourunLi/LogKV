@@ -420,12 +420,13 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
 
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
+    limited_lengths = ("long128k", "long256k", "long1m")
     for name, expected_lengths in (
-        ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
+        ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", limited_lengths),
         ("dh_shared_first_capped_log", ("long128k",)),
         ("dh_exact_first_capped_log", ("long128k",)),
-        ("dh_exact_first_capped_log_full", lengths),
-        ("dh_exact_first", lengths), ("dh_exact_first_soft_log", lengths),
+        ("dh_exact_first_capped_log_full", limited_lengths),
+        ("dh_exact_first", lengths), ("dh_exact_first_soft_log", limited_lengths),
         ("dh_shared_first_capped_log_tau3", ("long128k",)),
         ("dh_exact_first_capped_log_tau3", ("long128k",)),
     ):
@@ -434,7 +435,9 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         done, rows = _launcher(tmp_path, config)
         assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
-        assert "SAMPLES|500|all" in done.stdout.splitlines()
+        limited = expected_lengths == limited_lengths
+        samples = "SAMPLES|unset|unset" if limited else "SAMPLES|500|all"
+        assert samples in done.stdout.splitlines()
         formal = name in ("dh_exact_first", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")
         assert ("BASENAME|full.json" if formal else "BASENAME|") in done.stdout.splitlines()
         mode = name.removesuffix("_full")
@@ -444,17 +447,19 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{tag}"
         for ref, row in zip(selected, rows, strict=True):
             assert Path(row[0]) == output / Path(ref[0]).name
-            assert "--limit" not in row[1] and row[1] == ref[1].removesuffix(" --limit 100")
+            assert ref[1].endswith(" --limit 100")
+            assert row[1] == (ref[1] if limited else ref[1].removesuffix(" --limit 100"))
             assert row[2:-1] == ref[2:-1] and not row[5]
             assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
         if formal or mode == "dh_exact_first_capped_log":
             full, = [row for row in rows if row[4] == "[131072]"]
             done, subset = _launcher(tmp_path, config, env={"EVAL_LENGTHS": "128k", "EVAL_SUITES": "ruler,turns"})
-            assert done.returncode == 0 and "SAMPLES|500|all" in done.stdout.splitlines(), done.stderr
+            assert done.returncode == 0 and samples in done.stdout.splitlines(), done.stderr
             assert len(full[3].split(",")) == 13
             assert subset == [[*full[:2], "niah_turns_128k", *full[3:]]]
-            assert no_log[1:-1] == subset[0][1:-1]
+            assert no_log[1] == subset[0][1].removesuffix(" --limit 100")
+            assert no_log[2:-1] == subset[0][2:-1]
             assert flags(no_log) == flags(full) | {"--log_kv_ablation": "dh_exact_first", "--log_kv_no_log": "true"}
 
     ref, = [row for row in reference if row[4] == "[131072]"]
