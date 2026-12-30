@@ -1,0 +1,3 @@
+config: eval_ulysses_p3_256k_b357.yaml
+eval_tag: ulysses_p3_256k_b90
+log_kv_B_prime: 90

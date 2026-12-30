@@ -340,6 +340,26 @@ def test_a6_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path):
         assert f"MODEL|{base}|{base}|{available}" in done.stdout.splitlines()
 
 
+def test_p3_256k_budget_sweep_only_runs_niah8_and_aggregation(tmp_path):
+    configs = ROOT / "exp/qwen8b-32k"
+    done, reference = _launcher(tmp_path, configs / "eval_ulysses_p3_full.yaml",
+                                env={"EVAL_LENGTHS": "256k", "EVAL_MAIN": "0", "EVAL_SUITES": "ruler"})
+    assert done.returncode == 0, done.stderr
+    base, = reference
+    model = next(line for line in done.stdout.splitlines() if line.startswith("MODEL|"))
+    tasks = [t for t in plan_module.RULER if t.startswith("niah_")] + ["ruler_cwe", "ruler_fwe"]
+    for width in (40, 90, 170, 357, 680):
+        tag = f"ulysses_p3_256k_b{width}"
+        done, rows = _launcher(tmp_path, configs / f"eval_{tag}.yaml")
+        assert done.returncode == 0 and model in done.stdout.splitlines(), done.stderr
+        row, = rows
+        assert Path(row[0]) == Path(base[0]).parents[1] / tag
+        assert row[1] == base[1] and row[1].endswith("--limit 100")
+        assert row[2:6] == ["none", ",".join(tasks), "[262144]", ""]
+        assert row[-1] == base[-1].replace("--log_kv_B 128", "--log_kv_B 256").replace(
+            "--log_kv_B_prime 357", f"--log_kv_B_prime {width}")
+
+
 def test_p3_ablation_launchers_match_the_reference(tmp_path):
     from litgpt.log_kv_int8 import shared_ladder_bytes
 

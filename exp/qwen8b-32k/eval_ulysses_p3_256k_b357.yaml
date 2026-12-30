@@ -1,0 +1,28 @@
+config: eval_ulysses_p3_full.yaml
+eval_tag: ulysses_p3_256k_b357
+
+# Fixed 256K pass so the full RULER suite cannot replace the ten selected tasks.
+eval_main: false
+eval_lengths: []
+benchmark: none
+niah_benchmark:
+  - niah_single_1
+  - niah_single_2
+  - niah_single_3
+  - niah_multikey_1
+  - niah_multikey_2
+  - niah_multikey_3
+  - niah_multivalue
+  - niah_multiquery
+  - ruler_cwe
+  - ruler_fwe
+eval_max_seq_lengths: [262144]
+limit: 100
+config_overrides:
+  block_size: 263168
+  rope_adjustments: {factor: 8.0, beta_fast: 32, beta_slow: 1, original_max_seq_len: 32768}
+
+# The reference budget must accommodate B'=680. The actual width is explicit in each run.
+log_kv_B: 256
+log_kv_B_prime_by_length: {}
+log_kv_B_prime: 357
