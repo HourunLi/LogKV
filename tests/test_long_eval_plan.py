@@ -420,13 +420,12 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
 
     # Compare to the original passes so 32K includes the tasks normally covered by the main line.
     lengths = ("long32k", "long128k", "long256k", "long1m")
-    limited_lengths = ("long128k", "long256k", "long1m")
     for name, expected_lengths in (
-        ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", limited_lengths),
+        ("large_no_log", lengths), ("large_mask", lengths), ("soft_log", lengths),
         ("dh_shared_first_capped_log", ("long128k",)),
         ("dh_exact_first_capped_log", ("long128k",)),
-        ("dh_exact_first_capped_log_full", limited_lengths),
-        ("dh_exact_first", lengths), ("dh_exact_first_soft_log", limited_lengths),
+        ("dh_exact_first_capped_log_full", lengths),
+        ("dh_exact_first", lengths), ("dh_exact_first_soft_log", lengths),
         ("dh_shared_first_capped_log_tau3", ("long128k",)),
         ("dh_exact_first_capped_log_tau3", ("long128k",)),
     ):
@@ -435,7 +434,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         done, rows = _launcher(tmp_path, config)
         assert done.returncode == 0 and len(rows) == len(expected_lengths), done.stderr
         assert model in done.stdout.splitlines()
-        limited = expected_lengths == limited_lengths
+        limited = name in ("soft_log", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")
         samples = "SAMPLES|unset|unset" if limited else "SAMPLES|500|all"
         assert samples in done.stdout.splitlines()
         formal = name in ("dh_exact_first", "dh_exact_first_soft_log", "dh_exact_first_capped_log_full")
