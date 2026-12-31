@@ -1239,6 +1239,12 @@ def build_lm(args):
     }:
         raise ValueError(f"original checkpoint {args.checkpoint} resolved to another step: {checkpoint}")
     overrides = cfg.get("config_overrides")
+    # D19 and its follow-ups used the original P3 preset before it gained 16 sinks.
+    p3 = (Path(__file__).resolve().parents[1] / "exp/qwen8b-32k"
+          / "eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml")
+    if (d19 or replay) and kwargs.get("log_kv_sink_tokens") == 16 and Path(args.config).resolve() == p3:
+        print("Restoring archived P3 log_kv_sink_tokens=0 for this diagnostic.", file=sys.stderr)
+        kwargs["log_kv_sink_tokens"] = 0
     alpha_f = ruler_report or replay or any(getattr(args, key, None) for key in ("d8_from", "d9_from", "d11_from", "d12_from"))
     if alpha_f:
         kwargs["log_kv_B_prime"] = cfg.get("log_kv_B_prime_by_length", {}).get("128k")

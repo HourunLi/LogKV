@@ -24,6 +24,7 @@ def test_512k_plan_and_layer_selection(capsys, monkeypatch):
     assert plan["trace_array_bytes"] == 845319168
     assert plan["arms"]["LogKV"]["log_kv_B_prime"] == 358
     assert plan["arms"]["Single"]["log_kv_B_prime"] == 8592
+    assert {arm["log_kv_sink_tokens"] for arm in plan["arms"].values()} == {16}
     fig4.main(["--plan", "--layers", "0,17,35", "--panel", "b"])
     plan = json.loads(capsys.readouterr().out)
     assert plan["trace_array_bytes"] == 3 * 23481088 and plan["prefills"] == 1
@@ -98,6 +99,7 @@ def _tiny_inputs(tmp_path, n_layer):
             log_kv_prefill_block=8,
             log_kv_semantic_flush_granularity=8,
             log_kv_alpha_exact_tokens=8,
+            log_kv_sink_tokens=2,
             log_kv_alpha_span_max_tokens=4,
         )
     return source, configs, books

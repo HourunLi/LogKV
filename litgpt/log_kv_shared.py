@@ -271,7 +271,7 @@ def _roll_borrowed(cache, lane, depths, oldest, moves, merges):
 
         newer = oldest if j < 0 else offset(owned[j])
         depth = combined[pair]
-        merges.setdefault(depth, []).append((lane, (offset(older), newer)))
+        merges.setdefault(depth, []).append((lane, offset(older), newer, 0, cache.B))
         pool[older] = (c, depth + 1)
         if j < 0:
             depths.pop()
@@ -283,23 +283,34 @@ def _roll_borrowed(cache, lane, depths, oldest, moves, merges):
     return True
 
 
+def _page_ranges(older, newer, width, start, stop):
+    """Physical slices of [start, stop) across two logical pages."""
+    if start < width:
+        yield older + start, older + min(stop, width)
+    if stop > width:
+        yield newer + max(0, start - width), newer + stop - width
+
+
 def _roll_private(cache, pending, fields, fused, row_counts):
-    """Make room for a fresh L0 only on lanes with a full L0 and more arrivals."""
+    """Make room in L0 only on lanes with a full L0 and more arrivals."""
     from litgpt.log_kv_cache import _upload
 
     width, capacity = cache.B, cache.L_alloc - 1
     merges, spills, clear, moves = {}, [], [], []
-    cache._deferred_pages_dirty = True
+    progress = cache._on_demand_summaries
     for lane, start, stop in pending:
         base = cache._semantic_lane_base(*lane)
         physical = cache._deferred_pages[lane]
         # L0 is always the newest, unmerged page. Beta's asymmetric cuts mean
         # page depth cannot be inferred from individual row weights.
         depths = [0, *cache._deferred_depths.get(lane, ())]
+        # Finish a mixed page before borrowing, even if another owner has freed a slot.
+        done = progress.get(lane, 0) if progress is not None else 0
         if len(depths) < capacity:
             reuse = len(depths)
             cache._set_semantic_level_count(*lane, reuse, width)
-        elif (cache._borrowed_pages is not None and (cache._borrow_exact_pages or capacity == 1 or depths[1] > 0)
+        elif (not done and cache._borrowed_pages is not None
+              and (cache._borrow_exact_pages or capacity == 1 or depths[1] > 0)
               and _roll_borrowed(cache, lane, depths, base + physical[capacity - 1] * width, moves, merges)):
             reuse = capacity - 1
             if cache.tier_insertions is not None:
@@ -314,9 +325,22 @@ def _roll_private(cache, pending, fields, fused, row_counts):
                 depth = depths[reuse]
                 older = base + physical[reuse + 1] * width
                 newer = base + physical[reuse] * width
-                merges.setdefault(depth, []).append((lane, (older, newer)))
+                if reuse == 0 and progress is not None:
+                    # [done summaries | unmerged rows] spans both pages. Beta frees
+                    # just enough space for the next append, keeping L0 unmerged.
+                    n = min(stop - start, width - done)
+                    merges.setdefault(depth, []).append((lane, older, newer, done, n))
+                    cache._set_semantic_level_count(*lane, 0, width - n)
+                    if done + n == width:
+                        progress.pop(lane, None)
+                        cache._deferred_depths[lane][0] = 1
+                    else:
+                        progress[lane] = done + n
+                    continue
+                merges.setdefault(depth, []).append((lane, older, newer, 0, width))
                 depths[reuse:reuse + 2] = [depth + 1]
         # Keep the result in the older page and recycle the free page as logical L0.
+        cache._deferred_pages_dirty = True
         free = physical[reuse]
         physical[1:reuse + 1] = physical[:reuse]
         physical[0] = free
@@ -328,20 +352,28 @@ def _roll_private(cache, pending, fields, fused, row_counts):
 
     device = fields[0].device
     for depth, jobs in merges.items():
-        src = [(p, p + width) for _, pair in jobs for p in pair]
-        lengths = np.full(len(jobs), 2 * width, dtype=np.int64)
+        src, dst, move, keep = [], [], [], []
+        for lane, older, newer, done, n in jobs:
+            src.extend(_page_ranges(older, newer, width, done, done + 2 * n))
+            dst.append((older + done, older + done + n))
+            if n < width:
+                move.extend(_page_ranges(older, newer, width, done + 2 * n, 2 * width))
+                keep.extend(_page_ranges(older, newer, width, done + n, 2 * width - n))
+        lengths = np.asarray([2 * job[-1] for job in jobs], dtype=np.int64)
         layout = make_layout(lengths, "cpu").numpy().ravel()
-        take, dst, metadata = cache._semantic_index_tensors(device, src, src[::2], extra=layout)
+        take, dst, move, keep, metadata = cache._semantic_index_tensors(device, src, dst, move, keep, extra=layout)
         compact = ladder_rows(cache, fields, take)
         layout = metadata.view(-1, 3)
         stage, cuts = _merge_private(cache, fused, compact, lengths, layout, depth, None)
         if getattr(cache, "_phase2_merges", None) is not None:
-            cache._phase2_merges.beta(compact, stage, layout, cuts, [lane for lane, _ in jobs], lengths)
+            cache._phase2_merges.beta(compact, stage, layout, cuts, [job[0] for job in jobs], lengths)
         del compact
         store_rows(cache, fields, dst, stage)
         del stage
+        _move_int8_rows(cache, fields, move, keep)
         if row_counts is not None:
             row_counts["computed_rows"] += dst.numel()
+            row_counts["moved_rows"] += move.numel()
     if moves:
         # Read both Beta inputs before recycling either address. Move raw INT8 and scales once.
         take, slots, owners = _upload(np.asarray(moves, dtype=np.int64).T, device)
@@ -376,6 +408,13 @@ def _int8_fields(cache, fields):
     return (*fields, cache.level_k_scale.flatten(0, 4), cache.level_v_scale.flatten(0, 4))
 
 
+def _move_int8_rows(cache, fields, move, keep):
+    if move.numel():
+        for field in _int8_fields(cache, fields):
+            if field is not None:
+                field.index_copy_(0, keep, field.index_select(0, move))
+
+
 def _push_flat(cache, fields, lanes, starts, lengths, stage, fused, row_counts):
     """Treat full upper pages as one FIFO. Only rows leaving the FIFO need decoding."""
     width = cache.B
@@ -389,10 +428,7 @@ def _push_flat(cache, fields, lanes, starts, lengths, stage, fused, row_counts):
     tail = np.stack((dst[:, -1, 1], ends[:, -1]), axis=-1)
     take, move, keep, write = cache._semantic_index_tensors(stage[0].device, spill, src, dst, tail)
     _append_tier(cache, lanes, lengths, None, fused, [], None, source=take)
-    if move.numel():
-        for field in _int8_fields(cache, fields):
-            if field is not None:
-                field.index_copy_(0, keep, field.index_select(0, move))
+    _move_int8_rows(cache, fields, move, keep)
     store_rows(cache, fields, write, stage)
     if row_counts is not None:
         row_counts["moved_rows"] += move.numel() + write.numel()
@@ -476,10 +512,7 @@ def _append_on_demand(cache, lanes, counts, block, fields, fused, row_counts):
             if getattr(cache, "_phase2_merges", None) is not None:
                 cache._phase2_merges.beta(compact, stage, layout, cuts, merging, np.asarray(lengths))
             store_rows(cache, fields, dst, stage)
-        if move.numel():
-            for field in _int8_fields(cache, fields):
-                if field is not None:
-                    field.index_copy_(0, keep, field.index_select(0, move))
+        _move_int8_rows(cache, fields, move, keep)
         store_rows(cache, fields, write, block if fresh.numel() == len(block[0]) else _take(block, fresh))
         if row_counts is not None:
             row_counts["computed_rows"] += dst.numel()
@@ -555,7 +588,7 @@ def append_shared(cache, lanes, counts, block, replay_data=None):
     fields = cache._semantic_flat_level_fields()
 
     if cache._deferred_depths is not None or cache._on_demand_summaries is not None:
-        append = _append_on_demand if cache._on_demand_summaries is not None else _append_deferred
+        append = _append_deferred if cache._deferred_depths is not None else _append_on_demand
         fifo = append(cache, lanes, counts, block, fields, fused, row_counts)
         tail = _fifo_tail(cache, lanes, counts, block, fifo)
         if tail is None:

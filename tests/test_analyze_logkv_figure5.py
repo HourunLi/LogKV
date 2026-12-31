@@ -32,6 +32,7 @@ def test_plan(capsys, monkeypatch):
     plan = json.loads(capsys.readouterr().out)
     assert (plan["length"], plan["queries"], plan["select_at"]) == (131072, 32, 524288)
     assert plan["layers"] == [0, 17, 35] and plan["config"]["log_kv_B_prime"] == 356
+    assert plan["config"]["log_kv_sink_tokens"] == 16
     assert plan["config"]["config_overrides"]["rope_adjustments"]["factor"] == 4
     monkeypatch.setenv("WORLD_SIZE", "8")
     fig5.main(["--plan", "--length", "512k"])

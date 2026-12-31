@@ -8,3 +8,4 @@ limit: null
 long_limit: null
 ruler_long_samples: 500
 long_ppl_docs: all
+log_kv_sink_tokens: 0

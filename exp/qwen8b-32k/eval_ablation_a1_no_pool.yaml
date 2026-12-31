@@ -8,3 +8,4 @@ log_kv_beta_novelty: false
 # Largest integer width within Full P3's actual ladder + exact-pool bytes at each length.
 log_kv_B_prime: 376
 log_kv_B_prime_by_length: {32k: 376, 64k: 373, 128k: 371, 256k: 370, 512k: 369, 1m: 369}
+log_kv_sink_tokens: 0

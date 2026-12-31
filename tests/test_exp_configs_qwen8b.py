@@ -118,12 +118,13 @@ def test_dense_smoke_evaluates_saved_weights_with_per_length_yarn():
     assert rope[0] is None and [r["factor"] for r in rope[1:]] == [4, 8]
 
 
-def test_a6_uses_base_weights_and_preserves_full_p3_inference():
+def test_a6_uses_base_weights_and_preserves_original_sink_free_p3_inference():
     full = resolve(QWEN8B / "eval_ulysses_p3_full.yaml")
     a6 = resolve(QWEN8B / "eval_ablation_a6_without_cpt.yaml")
     output = Path(SAVE_8B).parent / "qwen8b-base/evaluate/ulysses_base_a6_without_cpt"
     assert a6 == {
         **full,
+        "log_kv_sink_tokens": 0,
         "eval_pin_model_paths": True,
         "checkpoint_dir": BASE_8B,
         "tokenizer_dir": BASE_8B,

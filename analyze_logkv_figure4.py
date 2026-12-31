@@ -51,6 +51,8 @@ def settings(length_name):
         if series == "LogKV":
             source = cfg
     full, single = configs.values()
+    # The standalone A2 run keeps its original sink count. Match P3 for this paired analysis.
+    single["log_kv_sink_tokens"] = full["log_kv_sink_tokens"]
     changed = {k for k in full.keys() | single.keys() if full.get(k) != single.get(k)}
     if (
         changed != set(SWITCH)
@@ -381,7 +383,7 @@ def main(argv=None):
                     checkpoint=args.checkpoint or source["save_path"],
                     books=args.books or source["long_ppl_books"],
                     overrides=full["config_overrides"],
-                    arms={s: {k: c[k] for k in SWITCH} for s, c in configs.items()},
+                    arms={s: {k: c[k] for k in (*SWITCH, "log_kv_sink_tokens")} for s, c in configs.items()},
                 ),
                 indent=2,
             )

@@ -1365,7 +1365,7 @@ class LogKVLM(LM):
         track_top = (log_kv_shared_tier and log_kv_alpha_swap_policy == "p3"
                      and not log_kv_dense_mode and swa_window_size is None
                      and (log_kv_ablation in ("fixed_top", "single_stage", "deferred_flat", "deferred_hierarchical",
-                                              "dh_exact_first", "on_demand_flat", "exact_only")
+                                              "dh_exact_first", "dh_exact_first_on_demand", "on_demand_flat", "exact_only")
                           or mass_ablation or self.log_kv_no_log
                           or os.environ.get("LOGKV_TIER_STATS") == "1"))
         self.tier_stats = Counter() if track_top else None

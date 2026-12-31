@@ -1,3 +1,4 @@
 config: eval_ulysses_p3_full.yaml
 eval_tag: ulysses_k12_checkpoint_a3_fixed_pairs
 log_kv_ablation: fixed_pairs
+log_kv_sink_tokens: 0

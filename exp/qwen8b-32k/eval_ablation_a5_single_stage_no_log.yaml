@@ -4,3 +4,4 @@ log_kv_ablation: single_stage
 log_kv_no_log: true
 eval_lengths: [128k]
 eval_suites: [ruler, turns]
+log_kv_sink_tokens: 0

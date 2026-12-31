@@ -272,7 +272,7 @@ bash diag.sh --torchrun --nnodes=1 --node_rank=0 --nproc_per_node=8 \
 
 ## P3 六组消融
 
-六组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)和真实分组 INT8 存储。
+六组均继承 [Full P3 全量评测](../exp/qwen8b-32k/eval_ulysses_p3_full.yaml)和真实分组 INT8 存储，显式保留 0 个 sink。本节 Full 指同样使用 0 个 sink 的历史 P3。
 A1–A5 复用 Full 的 K12 CPT 权重，A6 仅换用原始 Qwen3-8B-Base 权重。
 每组先跑 32K 完整主线及 1K–32K NIAH，主线不限样本数。随后依次跑 32K、64K、128K、256K、512K、1M，
 逐档每任务上限 100 条。主线结果保存在各组的 `evaluate/<eval_tag>/`，长评结果在对应的 `long<长度>/` 子目录。
@@ -315,8 +315,8 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_a5_single_stage.yaml
 bash eval.sh exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml
 ```
 
-若原 P3 已有六档长评，只需用 `EVAL_LENGTHS=none bash eval.sh exp/qwen8b-32k/eval_ulysses_p3_full.yaml`
-补主线。配对比较前核对 32K 重叠任务的样本范围。A4、A5 自动记录 JSON 的 `inference_metrics.top_tier`，Full 可通过 `LOGKV_TIER_STATS=1` 启用同一统计。
+旧报告取自原 `…_p3` 和 `…_p3_full` 目录。当前 P3 Full 已启用 16 个 sink，不能用它补齐旧主线。
+配对比较前核对 32K 重叠任务的样本范围。A4、A5 自动记录 JSON 的 `inference_metrics.top_tier`，Full 可通过 `LOGKV_TIER_STATS=1` 启用同一统计。
 `requests` 计非空缓存重置次数。每次重置前，跨层、KV 组和簇累计全部簇数 `clusters`（含空簇），
 其中顶层占用超过 B′ 的簇数为 `over_quota`，两者相除得到 `over_quota_ratio`。该比例只反映请求结束时的占用。
 `insertions` 和 `merges` 分别累计整个请求中的顶层插入行数和合并次数。每次合并释放一行，
@@ -346,8 +346,8 @@ B′=356 和真实 INT8 存储。与已有结果配对时，用 `EVAL_CHECKPOINT
 | `log_kv_ablation` | 对照 | 改动 |
 |---|---|---|
 | `on_demand_flat` | Deferred Flat、A5 | 每簇先填满 1,424 个私有槽。一级摘要队列未满时，溢出 e 行只将最老的 2e 个未合并行用 Beta 压成 e 行。队列达到 1,068 行后沿用 A5，最老的一级摘要依次转入共享顶层。 |
-| `no_log` | Full P3 | 保留所有有效行，注意力打分去掉 `log(w)`。写入与合并仍使用真实质量。 |
-| `exact_only` | Full P3、No Log | 注意力只读取梯级中质量为 1 的行、精确池、近期窗口和当前因果块。包括自适应切分留在上层的单 token 行。 |
+| `no_log` | 历史 Full P3（0 sink） | 保留所有有效行，注意力打分去掉 `log(w)`。写入与合并仍使用真实质量。 |
+| `exact_only` | 历史 Full P3、No Log（均为 0 sink） | 注意力只读取梯级中质量为 1 的行、精确池、近期窗口和当前因果块。包括自适应切分留在上层的单 token 行。 |
 
 按需策略中的“最老”按各自归档队列的顺序判断。迟到的 token 只在 L0 内按位置重排，已生成的摘要保留原队列顺序。
 例如，单簇归档 2,136 行后再进 48 行，按需策略把 96 行合成 48 行，私有区共 760 个一级摘要和
@@ -383,7 +383,7 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_on_demand_flat_no_log.yaml
 ## P3 摘要质量与注意力消融
 
 三组沿用 P3 的 K12 CPT、K24、P2048 和原始分层合并。预填充和解码均按每行实际代表的 token 数
-`w` 调整注意力。写入、合并和位置统计仍使用真实质量。与 P3 比较时用 `EVAL_CHECKPOINT_DIR` 固定同一权重目录或训练步。
+`w` 调整注意力。写入、合并和位置统计仍使用真实质量。三组均与历史 0 sink P3 比较，用 `EVAL_CHECKPOINT_DIR` 固定同一权重目录或训练步。
 
 | `log_kv_ablation` | `w=1` | `w=2,3` | `w≥4` |
 |---|---|---|---|
@@ -395,7 +395,13 @@ bash eval.sh exp/qwen8b-32k/eval_ablation_on_demand_flat_no_log.yaml
 InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。32K、128K、256K、1M 的 B′ 依次为 350、356、357、358。
 结果写入 `evaluate/ulysses_k12_checkpoint_<模式>/long<长度>/`。
 
-`eval_ablation_soft_log.yaml`、`eval_ablation_dh_exact_first.yaml`、`eval_ablation_dh_exact_first_soft_log.yaml` 和
+`eval_ablation_dh_exact_first.yaml` 和 `eval_ablation_dh_exact_first_no_log_full.yaml` 均在 P2048 内固定前 16 个 token，输出标签追加 `_sink16`。
+两者都使用 `dh_exact_first_on_demand`，优先借共享页保留原始行。只有最新两个私有页中的原始行必须合并时，才按需腾出空间。
+设该页对已有 m 行一级摘要，待写入 n 行，取 x = min(n, B′ − m)。将剩余原始行中最老的 2x 行用 Beta 合成 x 行，再写入 x 行新数据。一级摘要凑满一页后恢复原有整页递归。
+两者均记录 `inference_metrics.top_tier`。No Log 仅去掉读取时的 `log(w)` 偏置。
+
+旧 128K `eval_ablation_dh_exact_first_no_log.yaml` 和 DH 的 Soft Log、Capped Log 均保留 0 个 sink，需与历史 0 sink DH Exact First 比较。
+上述两个 16 sink 入口及 `eval_ablation_soft_log.yaml`、`eval_ablation_dh_exact_first_soft_log.yaml` 和
 `eval_ablation_dh_exact_first_capped_log_full.yaml` 默认依次跑 32K、128K、256K、1M，每档每个子任务最多 100 条。
 LongBench v2 按 20 个子任务分别计数，每档共评测 503 题。
 两类 PPL 各取最多 100 篇符合长度要求的文档。

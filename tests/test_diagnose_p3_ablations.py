@@ -55,6 +55,19 @@ def test_read_and_pair_full_run(tmp_path, capsys):
     assert "exact_McNemar_p=1" in out
 
 
+def test_historical_p3_paths_and_sink_mismatch(tmp_path):
+    p3 = "ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3"
+    paths = diag.locations([tmp_path])
+    assert paths["Full"] == [tmp_path / f"{p3}_full", tmp_path / p3]
+    for arm in ("Full", "A3"):
+        old = write_report(tmp_path, arm)
+        newer = write_report(tmp_path, arm, n=8, stamp="20261231_100000")
+        newer.write_text(json.dumps({"log_kv_sink_tokens": 16, **json.loads(newer.read_text())}, indent=2))
+        with pytest.raises(ValueError, match="log_kv_sink_tokens=0"):
+            diag.inspect_report(newer, arm, "128k")
+        assert diag.choose(paths[arm], arm, "128k")["ruler"].path == old
+
+
 def test_selection_prefers_coverage_and_skips_incomplete(tmp_path):
     old = write_report(tmp_path, "Full", old=True)
     write_report(tmp_path, "Full", n=1, stamp="20261225_100000")

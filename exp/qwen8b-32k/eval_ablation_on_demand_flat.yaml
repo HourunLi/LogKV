@@ -3,3 +3,4 @@ eval_tag: ulysses_k12_checkpoint_on_demand_flat
 log_kv_ablation: on_demand_flat
 eval_lengths: [128k]
 eval_suites: [ruler, turns]
+log_kv_sink_tokens: 0

@@ -3,3 +3,4 @@ eval_tag: ulysses_k12_checkpoint_no_log
 log_kv_ablation: no_log
 eval_lengths: [128k]
 eval_suites: [ruler, turns]
+log_kv_sink_tokens: 0

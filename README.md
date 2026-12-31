@@ -463,7 +463,7 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_sp
 
 #### P3 和 D11 正式长评
 
-两组都继承 [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml)，只改变精确池的[置换计价规则](docs/alpha-logkv.md#alpha-f-的置换成本对照)。固定 K12 零池 CPT 权重、K24 attach、P2048、`novelty_tok`、span32、共享选位和 2K recent/flush，关闭旧版 `seed_stop`。三组都整段换出，已闭合旧段保留 1.1 倍加成。
+两组都继承 [Alpha F](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32.yaml)，分别使用不同的[置换计价规则](docs/alpha-logkv.md#alpha-f-的置换成本对照)。固定 K12 零池 CPT 权重、K24 attach、P2048、`novelty_tok`、span32、共享选位和 2K recent/flush，关闭旧版 `seed_stop`。三组都整段换出，已闭合旧段保留 1.1 倍加成。
 
 | 组别 | `log_kv_alpha_swap_policy` | 空位不足时如何决定是否置换 |
 |---|---|---|
@@ -471,7 +471,9 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p1024_alpha_cache_sp
 | [P3](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml) | `p3` | 从完整成本中扣除最后一个换出段多腾出的槽数乘以该段单位得分 |
 | [D11](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_d11.yaml) | `p3_guard` | 保留所有按 F 能通过的置换。仅当新段单位得分严格高于每个拟换出段时，才允许按 P3 折价 |
 
-精确检索定稿使用第一条命令。第二条复现 D11 消融。两者在模型前向中执行置换，无需 D9 归档或证据位置，可与[同条件 F](#alpha-defgh-正式长评) 比较。
+精确检索定稿使用第一条命令。第二条复现 D11 消融。两者在模型前向中执行置换，无需 D9 归档或证据位置。正式 P3、P3 Full、DH Exact First 和四档 DH Exact First No Log 均在 P2048 内固定保留开头 16 个 token，剩余 2032 个槽位用于片段选择。F、D11 和 D18 仍为 0 个 sink。下表历史结果均在 0 个 sink 下取得，当前 P3 与 F、D11 的差异还包括 sink 设置。
+
+两个四档 DH Exact First 入口均优先借用共享页保留原始行，再[按需合并](docs/evaluation-metrics.md#p3-摘要质量与注意力消融)。No Log 仅去掉读取时的 `log(w)` 偏置。
 
 ```bash
 # P3 精确检索定稿
@@ -481,7 +483,7 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_
 ```
 
 - **长度与任务。** 32K、64K、128K、256K、512K、1M 的 B′ 依次为 350、354、356、357、358、358。沿用 F 的每任务 100 条上限，覆盖 Long PPL、Books PPL、BABILong、NIAH Turns、LongBench2、RULER 和 InfiniteBench。InfiniteBench 截至 256K，RULER SQuAD 截至 128K。
-- **结果目录。** 在 checkpoint 目录下按 `evaluate/<eval_tag>/long<长度>/` 回收。F 的标签为 `ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32`，P3 和 D11 分别追加 `_p3`、`_d11`。同一档同时收集主任务和 RULER 的结果文件，核对启动日志中的 `alpha_swap_policy`。
+- **结果目录。** 在 checkpoint 目录下按 `evaluate/<eval_tag>/long<长度>/` 回收。F 的标签为 `ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32`，P3 和 D11 分别追加 `_p3_sink16`、`_d11`。上述四个启用 sink 的入口均给原标签追加 `_sink16`。同一档同时收集主任务和 RULER 的结果文件，核对启动日志中的 `alpha_swap_policy`。
 
 **128K 正式结果。** 分数取自 `eval.sh`，下表以百分数表示。D13 按 `prompt_hash` 对齐 Multivalue、Multiquery 和 Single 2 各 100 题。两项多目标任务各有 400 个目标，括号内为四个目标全中的题数。
 
@@ -497,7 +499,7 @@ bash eval.sh exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_
 
 #### D18 正式长评
 
-[D18 配置](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_d18.yaml)继承 [P3](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml)。除输出标签外，仅将 `log_kv_alpha_swap_policy` 从 `p3` 改为 `p3_joint`。每次更新先执行 P3，再对本次成功置换涉及的片段和随后回填的片段做[局部联合选择](docs/alpha-logkv.md#d18-局部联合置换)。实际写回选中的整段，后续更新沿用新的池状态。
+[D18 配置](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_d18.yaml)继承 [P3](exp/qwen8b-32k/eval_ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3.yaml)。D18 显式保留 `log_kv_sink_tokens: 0`，置换策略为 `p3_joint`。每次更新先执行 P3，再对本次成功置换涉及的片段和随后回填的片段做[局部联合选择](docs/alpha-logkv.md#d18-局部联合置换)。实际写回选中的整段，后续更新沿用新的池状态。
 
 在 ModelArts 仓库根目录运行。复用 K12 零池 CPT checkpoint，固定 K24 attach、P2048、`novelty_tok`、span32、共享选位、2K recent/flush 和 P3 的解码设置。无需 D19 归档，也不启用 D22-B 的 Beam Search。
 

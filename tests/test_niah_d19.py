@@ -98,9 +98,13 @@ def test_d19_p3_checkpoint_and_settings(tmp_path, monkeypatch):
     _, lm = trace.build_lm(args)
     opts = lm.opts
     assert lm.path == ckpt and opts["log_kv_alpha_swap_policy"] == "p3"
+    assert opts["log_kv_sink_tokens"] == 0
     assert opts["log_kv_B_prime"] == 356 and opts["eval_prefill_chunk"] == 32768
     assert opts["config_overrides"]["rope_adjustments"]["factor"] == 4
     assert opts["config_overrides"]["block_size"] == 132096
+    args.d19_from = None
+    assert trace.build_lm(args)[1].opts["log_kv_sink_tokens"] == 16
+    args.d19_from = report
     args.config = F_CONFIG
     with pytest.raises(ValueError, match="swap_policy"):
         trace.build_lm(args)

@@ -144,7 +144,8 @@ def test_k24_checkpoint_mount_priority(tmp_path, suffix, pass_count):
         done, passes = _launcher(tmp_path, config, env=env)
         assert done.returncode == 0, done.stderr
         assert len(passes) == pass_count
-        assert all(Path(entry[0]).parent.name == tag for entry in passes)
+        expected_tag = tag + ("_sink16" if suffix.endswith("_p3") else "")
+        assert all(Path(entry[0]).parent.name == expected_tag for entry in passes)
         return Path(passes[0][0]).parents[2]
 
     assert output_root() == notebook
@@ -270,7 +271,8 @@ def test_main_only_restores_the_main_suite_for_long_only_alpha_configs(tmp_path)
         done, rows = _launcher(tmp_path, path, env={"MAIN_ONLY": "1"})
         assert done.returncode == 0, done.stderr
         row, = rows
-        assert Path(row[0]) == Path(original[0][0]).parent and Path(row[0]).name == tag
+        expected_tag = tag + ("_sink16" if suffix == "p3" else "")
+        assert Path(row[0]) == Path(original[0][0]).parent and Path(row[0]).name == expected_tag
         assert row[1:-1] == main[1:-1]  # Same tasks, native window, optional datasets and no long_limit.
         assert row[-1] == original[0][-1]  # Keep this method's flags and native width.
 
@@ -300,7 +302,8 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
         assert [Path(row[0]).name for row in rows] == [
             "long32k", "long64k", "long128k", "long256k", "long512k", "long1m",
         ]
-        assert all(Path(row[0]).parent.name == tag for row in rows)
+        expected_tag = tag + ("_sink16" if tag.endswith("_p3") else "")
+        assert all(Path(row[0]).parent.name == expected_tag for row in rows)
         return rows
 
     reference = launch(base)
@@ -319,7 +322,8 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
             assert not row[5]  # Explicit suites are required, including both PPL datasets.
             assert "--log_kv_alpha_swap_policy" not in ref[-1]
             assert "--log_kv_alpha_bplus" not in ref[-1]
-            assert row[-1].replace(f" {option}", "") == ref[-1]
+            expected = ref[-1].replace("--log_kv_sink_tokens 0", "--log_kv_sink_tokens 16") if suffix == "p3" else ref[-1]
+            assert row[-1].replace(f" {option}", "") == expected
             assert option in row[-1]
 
 
@@ -356,7 +360,8 @@ def test_p3_256k_budget_sweep_only_runs_niah8_and_aggregation(tmp_path):
         assert Path(row[0]) == Path(base[0]).parents[1] / tag
         assert row[1] == base[1] and row[1].endswith("--limit 100")
         assert row[2:6] == ["none", ",".join(tasks), "[262144]", ""]
-        assert row[-1] == base[-1].replace("--log_kv_B 128", "--log_kv_B 256").replace(
+        expected = base[-1].replace("--log_kv_sink_tokens 16", "--log_kv_sink_tokens 0")
+        assert row[-1] == expected.replace("--log_kv_B 128", "--log_kv_B 256").replace(
             "--log_kv_B_prime 357", f"--log_kv_B_prime {width}")
 
 
@@ -388,6 +393,12 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         args = row[-1].split()
         return dict(zip(args[::2], args[1::2], strict=True))
 
+    assert Path(first[0]).name == "ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3_full_sink16"
+    assert all(flags(row)["--log_kv_sink_tokens"] == "16" for row in reference)
+
+    def legacy_flags(row):
+        return flags(row) | {"--log_kv_sink_tokens": "0"}
+
     def ladder_and_pool_bytes(row, *, add_width=0):
         args = flags(row)
         groups, dim = 8, 128  # Qwen3-8B
@@ -411,7 +422,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         for ref, row, width in zip(reference, rows, (widths[0], *widths), strict=True):
             assert Path(row[0]) == output / Path(ref[0]).relative_to(first[0])
             assert row[1:-1] == ref[1:-1]  # Includes tasks, generation margin, limit and YaRN.
-            expected = flags(ref)
+            expected = legacy_flags(ref)
             assert "--log_kv_ablation" not in expected
             expected["--log_kv_ablation"] = mode
             ceiling = ladder_and_pool_bytes(ref)
@@ -463,20 +474,25 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         tag = f"{mode}_tau4" if mode.endswith("_capped_log") else mode
         if name.endswith("_full"):
             tag += "_full"
+        if name == "dh_exact_first":
+            tag += "_sink16"
+            mode = "dh_exact_first_on_demand"
         output = Path(first[0]).parent / f"ulysses_k12_checkpoint_{tag}"
         for ref, row in zip(selected, rows, strict=True):
             assert Path(row[0]) == output / Path(ref[0]).name
             assert ref[1].endswith(" --limit 100")
             assert row[1] == (ref[1] if limited else ref[1].removesuffix(" --limit 100"))
             assert row[2:-1] == ref[2:-1] and not row[5]
-            assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
+            expected = flags(ref) if name == "dh_exact_first" else legacy_flags(ref)
+            assert flags(row) == expected | {"--log_kv_ablation": mode}
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
         if name == "dh_exact_first":
             done, variant = _launcher(tmp_path, configs / "eval_ablation_dh_exact_first_no_log_full.yaml")
             assert done.returncode == 0, done.stderr
             assert {model, samples, "BASENAME|full.json"} <= set(done.stdout.splitlines())
+            variant_output = output.parent / "ulysses_k12_checkpoint_dh_exact_first_no_log_full_sink16"
             for ref, row in zip(rows, variant, strict=True):
-                assert Path(row[0]) == output.with_name(f"{output.name}_no_log_full") / Path(ref[0]).name
+                assert Path(row[0]) == variant_output / Path(ref[0]).name
                 assert row[1:-1] == ref[1:-1]
                 assert flags(row) == flags(ref) | {"--log_kv_no_log": "true"}
         if formal or mode == "dh_exact_first_capped_log":
@@ -487,7 +503,9 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert subset == [[*full[:2], "niah_turns_128k", *full[3:]]]
             assert no_log[1] == subset[0][1].removesuffix(" --limit 100")
             assert no_log[2:-1] == subset[0][2:-1]
-            assert flags(no_log) == flags(full) | {"--log_kv_ablation": "dh_exact_first", "--log_kv_no_log": "true"}
+            assert flags(no_log) == legacy_flags(full) | {
+                "--log_kv_ablation": "dh_exact_first", "--log_kv_no_log": "true",
+            }
 
     ref, = [row for row in reference if row[4] == "[131072]"]
     for mode in ("deferred_flat", "deferred_hierarchical", "on_demand_flat", "no_log", "exact_only"):
@@ -501,7 +519,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert row[1:-1] == [ref[1], "niah_turns_128k", ref[3], "[131072]", ""]
         else:
             assert row[1:-1] == ref[1:-1]
-        assert flags(row) == flags(ref) | {"--log_kv_ablation": mode}
+        assert flags(row) == legacy_flags(ref) | {"--log_kv_ablation": mode}
         assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
 
     for mode in ("deferred_flat", "single_stage", "on_demand_flat"):
@@ -512,7 +530,7 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
         row, = rows
         assert Path(row[0]) == Path(first[0]).parent / f"ulysses_k12_checkpoint_{name}" / "long128k"
         assert row[1:-1] == [ref[1], "niah_turns_128k", ref[3], "[131072]", ""]
-        assert flags(row) == flags(ref) | {"--log_kv_ablation": mode, "--log_kv_no_log": "true"}
+        assert flags(row) == legacy_flags(ref) | {"--log_kv_ablation": mode, "--log_kv_no_log": "true"}
         assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
 
 

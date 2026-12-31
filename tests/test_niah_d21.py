@@ -4,6 +4,7 @@ import functools
 import json
 import sys
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -106,12 +107,19 @@ def test_d21_build_reuses_p3_yaml_and_step(tmp_path, monkeypatch):
         assert path == "original"
         assert kwargs["eval_prefill_chunk"] == 32768
         assert kwargs["log_kv_alpha_swap_policy"] == "p3"
+        assert kwargs["log_kv_sink_tokens"] == 0
         assert kwargs["log_kv_B_prime"] == 356
         assert kwargs["config_overrides"]["rope_adjustments"]["factor"] == 4
 
     monkeypatch.setattr(ev.LogKVLM, "__init__", capture)
     monkeypatch.setattr(trace, "_probe_model_paths", lambda *a: ("original", "base"))
     trace.build_lm(args)
+    custom = tmp_path / "custom.yaml"
+    custom.write_text(f"config: {Path(CONFIG).resolve()}\nlog_kv_sink_tokens: 16\n")
+    args.config = custom
+    with pytest.raises(ValueError, match="log_kv_sink_tokens=0"):
+        trace.build_lm(args)
+    args.config = CONFIG
     monkeypatch.setattr(trace, "_probe_model_paths", lambda *a: ("other", "base"))
     with pytest.raises(ValueError, match="another step"):
         trace.build_lm(args)

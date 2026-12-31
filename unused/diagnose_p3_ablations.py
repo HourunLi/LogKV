@@ -50,8 +50,9 @@ def locations(roots):
                                       full["eval_checkpoint_fallback_dir"]) if p
     ]
     paths = list(dict.fromkeys(paths))
-    legacy = FULL.with_name(yaml.safe_load(FULL.read_text())["config"])
-    tags = {"Full": [full["eval_tag"], yaml.safe_load(legacy.read_text())["eval_tag"]]}
+    # A1–A6 were measured against the original sink-free P3 runs.
+    p3 = "ulysses_k12_checkpoint_k24_p2048_alpha_novelty_tok_span32_p3"
+    tags = {"Full": [f"{p3}_full", p3]}
     for path in sorted(CONFIGS.glob("eval_ablation_a[1-6]_*.yaml")):
         options = config(path)
         arm = path.stem.split("_")[2].upper()
@@ -114,6 +115,8 @@ class Report:
 
 def inspect_report(path, arm, length):
     h = read_prefix(path)
+    if h.get("log_kv_sink_tokens", 0) != 0:
+        raise ValueError("historical P3 ablations require log_kv_sink_tokens=0")
     result = h.pop("results")
     speed = h.pop("inference_metrics", {})
     cache = h["cache_budget"]

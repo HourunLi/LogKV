@@ -50,6 +50,7 @@ def test_stages_match_logkvlm_across_chunks_and_documents(tmp_path, monkeypatch)
             log_kv_prefill_block=8,
             log_kv_semantic_flush_granularity=8,
             log_kv_alpha_exact_tokens=8,
+            log_kv_sink_tokens=2,
             log_kv_alpha_span_max_tokens=4,
         )
         ref = ev.LogKVLM(str(tmp_path), tokenizer_dir=str(tmp_path), device="cpu", **config)
@@ -74,7 +75,9 @@ def test_stages_match_logkvlm_across_chunks_and_documents(tmp_path, monkeypatch)
                 assert cache.token_count == len(ids) and block.attn._log_kv_pending is None
                 reference = original.attn.kv_cache
                 assert cache.alpha_valid.any() and torch.equal(cache.alpha_valid, reference.alpha_valid)
-                assert torch.equal(cache.alpha_pos[cache.alpha_valid], reference.alpha_pos[cache.alpha_valid])
+                positions = cache.alpha_pos[cache.alpha_valid]
+                assert {0, 1} <= set(positions.tolist())
+                assert torch.equal(positions, reference.alpha_pos[cache.alpha_valid])
                 for name in ("alpha_k_raw", "alpha_v"):
                     valid = cache.alpha_valid[:, None, :].expand(-1, cache.n_groups, -1)
                     assert torch.equal(getattr(cache, name)[valid], getattr(reference, name)[valid])
