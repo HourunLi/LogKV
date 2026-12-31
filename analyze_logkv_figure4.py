@@ -1,4 +1,8 @@
-"""Collect Figure 4 from matched P3 and single-cluster prefills of natural text."""
+"""Collect Figure 4 from matched P3 and single-cluster prefills of natural text.
+
+Run directly for one GPU, or use bash diag.sh --torchrun --nproc-per-node=8
+analyze_logkv_figure4.py for two concurrent four-stage pipelines on one host.
+"""
 
 import argparse
 import csv
@@ -10,6 +14,7 @@ import resource
 import sys
 import time
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -70,7 +75,19 @@ def layer_indices(value, n_layer):
     return layers
 
 
-def measure(lm, ids, doc, layers, series, spans, traffic):
+def pipeline_layout(configs, n_layer, world):
+    """One independent, ordered pipeline per cache policy. Layer ranges are half-open."""
+    width = world // len(configs)
+    if not width or width * len(configs) != world or n_layer < width:
+        raise ValueError("Each pipeline stage needs at least one layer, with equal GPU counts per policy")
+    return [
+        dict(series=series, start=i * n_layer // width, stop=(i + 1) * n_layer // width)
+        for series in configs
+        for i in range(width)
+    ]
+
+
+def measure(lm, ids, doc, layers, series, spans, traffic, forward=None):
     import torch
 
     import eval as ev
@@ -97,7 +114,10 @@ def measure(lm, ids, doc, layers, series, spans, traffic):
                 traces[i] = hooks.enter_context(MemberTrace(blocks[i].attn.kv_cache, len(ids)))
         ev._synchronize_inference_device(device)
         start = time.perf_counter()
-        lm._forward(tokens, 0, len(ids) - 1)
+        if forward is None:
+            lm._forward(tokens, 0, len(ids) - 1)
+        else:
+            forward(tokens)
         ev._synchronize_inference_device(device)
         end = time.perf_counter()
         for i in layers:
@@ -135,12 +155,26 @@ def measure(lm, ids, doc, layers, series, spans, traffic):
         )
 
 
+def collectors(panel, length):
+    spans = SpanStats() if panel != "b" else None
+    traffic = TrafficStats([k * 1024 for k in EDGES_K if k * 1024 < length] + [length]) if panel != "a" else None
+    return spans, traffic
+
+
+def write_stats(output, spans, traffic):
+    for name, stats in (("fig4a", spans), ("fig4b", traffic)):
+        if stats is not None:
+            rows = stats.rows()
+            with (output / f"{name}.csv").open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                writer.writeheader()
+                writer.writerows(rows)
+
+
 def collect(lm, configs, documents, layers, panel, output):
     import torch
 
-    length = len(documents[0])
-    spans = SpanStats() if panel != "b" else None
-    traffic = TrafficStats([k * 1024 for k in EDGES_K if k * 1024 < length] + [length]) if panel != "a" else None
+    spans, traffic = collectors(panel, len(documents[0]))
     measurements = []
     with torch.inference_mode():
         for series, config in configs.items():
@@ -156,14 +190,148 @@ def collect(lm, configs, documents, layers, panel, output):
                 row = measure(lm, ids, doc, layers, series, spans, traffic if series == "LogKV" else None)
                 measurements.append(row)
                 print(json.dumps(row), flush=True)
-    for name, stats in (("fig4a", spans), ("fig4b", traffic)):
-        if stats is not None:
-            rows = stats.rows()
-            with (output / f"{name}.csv").open("w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=rows[0].keys())
-                writer.writeheader()
-                writer.writerows(rows)
+    write_stats(output, spans, traffic)
     return measurements
+
+
+def collect_pipeline(args, report, documents, group):
+    import torch
+    import torch.distributed as dist
+
+    import eval as ev
+    from litgpt.log_kv_figure4_stage import Figure4Stage
+
+    rank = dist.get_rank()
+    part = report["pipeline"][rank]
+    series, start, stop = part["series"], part["start"], part["stop"]
+    config = report["configs"][series]
+    chunk = config["eval_prefill_chunk"]
+    if not chunk or chunk < 0:
+        raise ValueError("The Figure 4 pipeline needs a positive eval_prefill_chunk")
+    ev._reset_inference_peak_memory(args.device)
+    lm = Figure4Stage(report["checkpoint"], report["tokenizer"], config, args.device, start, stop)
+    load_peak = ev._inference_peak_memory(args.device)
+    layers = [i - start for i in report["layers"] if start <= i < stop]
+    spans, traffic = collectors(args.panel, report["length"])
+    measurements = []
+
+    def forward(tokens):
+        # Every stage sees the original IDs for Alpha. Only the hidden states cross devices.
+        for offset in range(0, len(tokens), chunk):
+            ids = tokens[offset : offset + chunk]
+            hidden = None
+            if start:
+                hidden = torch.empty((1, len(ids), lm.config.n_embd), device=args.device, dtype=torch.bfloat16)
+                dist.recv(hidden, src=rank - 1, group=group)
+            out = lm.forward_chunk(ids, offset, hidden)
+            if stop < lm.config.n_layer:
+                dist.send(out.contiguous(), dst=rank + 1, group=group)
+            elif not offset or (offset // chunk + 1) % 4 == 0 or offset + len(ids) == len(tokens):
+                print(
+                    f"{series} document {doc + 1}/{len(documents)}: {offset + len(ids)}/{len(tokens)} tokens",
+                    flush=True,
+                )
+            del hidden, out
+
+    with torch.inference_mode():
+        for doc, ids in enumerate(documents):
+            row = measure(lm, ids, doc, layers, series, spans, traffic if series == "LogKV" else None, forward)
+            measurements.append(dict(row, rank=rank, start=start, stop=stop))
+
+    # Gloo gathers CPU histograms and per-document sums, never the member arrays or K/V.
+    packets = [None] * dist.get_world_size() if rank == 0 else None
+    dist.gather_object((spans, traffic, measurements, load_peak), packets, dst=0)
+    if rank == 0:
+        for other_spans, other_traffic, _, _ in packets[1:]:
+            if spans is not None:
+                spans.merge(other_spans)
+            if traffic is not None:
+                traffic.merge(other_traffic)
+        report["measurements"] = [row for _, _, rows, _ in packets for row in rows]
+        report["model_load"] = [peak for _, _, _, peak in packets]
+        write_stats(args.output, spans, traffic)
+
+
+def inputs(args, source, configs, length, world):
+    import torch
+    from transformers import AutoTokenizer
+
+    import eval as ev
+    from eval_tasks.long_ppl.long_ppl_utils import select_documents
+    from unused.niah_needle_trace import _mount_candidates, _probe_model_paths
+
+    full = configs["LogKV"]
+    checkpoint, default_tok = _probe_model_paths(ev, source, args.checkpoint)
+    books = args.books or source["long_ppl_books"]
+    if not args.books:
+        books = next((str(p) for p in _mount_candidates(books) if p.exists()), books)
+    # Only rank zero selects the checkpoint, tokenizer and book prefixes.
+    tokenizer_dir = str(ev._probe_tokenizer_dir(checkpoint, args.tokenizer or default_tok))
+    arch = ev._config_for_evaluation(checkpoint, full["config_overrides"], full["arch_name"])
+    layers = layer_indices(args.layers, arch.n_layer)
+    layout = pipeline_layout(configs, arch.n_layer, world) if world > 1 else None
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
+    docs = select_documents(books, tokenizer, count=args.documents, longest=length)
+    if len(docs) != args.documents:
+        raise ValueError(f"Found only {len(docs)} separate documents with >= {length} tokens in {books}")
+    report = dict(
+        checkpoint=checkpoint,
+        tokenizer=tokenizer_dir,
+        books=books,
+        device=args.device,
+        torch=torch.__version__,
+        length=length,
+        panel=args.panel,
+        layers=layers,
+        kv_groups=arch.n_query_groups,
+        configs=configs,
+        document_sha256=[hashlib.sha256(np.asarray(ids, dtype="<i8")).hexdigest() for ids in docs],
+        code=ev._code_version(),
+        world_size=world,
+        pipeline=layout,
+    )
+    return report, docs
+
+
+def run(args, source, configs, length, world):
+    import torch
+    import torch.distributed as dist
+
+    import eval as ev
+
+    started = time.perf_counter()
+    if world == 1:
+        report, docs = inputs(args, source, configs, length, world)
+        ev._reset_inference_peak_memory(args.device)
+        lm = ev.LogKVLM(report["checkpoint"], tokenizer_dir=report["tokenizer"], device=args.device, **configs["LogKV"])
+        report["model_load"] = ev._inference_peak_memory(args.device)
+        args.output.mkdir(parents=True)
+        report["measurements"] = collect(lm, configs, docs, report["layers"], args.panel, args.output)
+    else:
+        cuda = torch.device(args.device).type == "cuda"
+        if cuda:
+            if args.device != "cuda" or torch.cuda.device_count() < world:
+                raise ValueError("Launch with eight visible GPUs and the default --device cuda")
+            torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
+        timeout = timedelta(hours=12)
+        dist.init_process_group("gloo", timeout=timeout)
+        try:
+            rank = dist.get_rank()
+            payload = [inputs(args, source, configs, length, world) if rank == 0 else None]
+            dist.broadcast_object_list(payload, src=0)
+            report, docs = payload[0]
+            if rank == 0:
+                args.output.mkdir(parents=True)
+                print(f"Figure 4 pipeline: {report['pipeline']}", flush=True)
+            group = dist.new_group(backend="nccl", timeout=timeout) if cuda else dist.group.WORLD
+            collect_pipeline(args, report, docs, group)
+            if rank:
+                return
+        finally:
+            dist.destroy_process_group()
+    report["elapsed_s"] = time.perf_counter() - started
+    (args.output / "run.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved Figure 4 statistics in {args.output}")
 
 
 def main(argv=None):
@@ -179,9 +347,10 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--plan", action="store_true", help="Show the YAML plan without weights, data or GPU")
     args = parser.parse_args(argv)
-    if args.documents < 1 or int(os.getenv("WORLD_SIZE", "1")) != 1:
-        parser.error("Use a single process and at least one document")
-    if not args.plan and args.output.exists():
+    world = int(os.getenv("WORLD_SIZE", "1"))
+    if args.documents < 1 or world not in (1, 8) or int(os.getenv("LOCAL_WORLD_SIZE", str(world))) != world:
+        parser.error("Use one process or eight local torchrun processes and at least one document")
+    if not args.plan and int(os.getenv("RANK", "0")) == 0 and args.output.exists():
         parser.error(f"{args.output} already exists, choose a new --output")
 
     import eval as ev
@@ -191,8 +360,9 @@ def main(argv=None):
     full = configs["LogKV"]
     if args.panel == "b":
         del configs["Single"]
-    books = args.books or source["long_ppl_books"]
     if args.plan:
+        if world > 1 and int(os.getenv("RANK", "0")):
+            return
         arch = ev.Config.from_name(full["arch_name"])
         layers = layer_indices(args.layers, arch.n_layer)
         g = arch.n_query_groups
@@ -201,12 +371,15 @@ def main(argv=None):
             json.dumps(
                 dict(
                     length=length,
+                    world_size=world,
+                    pipeline=pipeline_layout(configs, arch.n_layer, world) if world > 1 else None,
+                    prefill_chunk=full["eval_prefill_chunk"],
                     layers=layers,
                     kv_groups=g,
                     prefills=args.documents * len(configs),
                     trace_array_bytes=0 if args.panel == "a" else len(layers) * trace_bytes,
                     checkpoint=args.checkpoint or source["save_path"],
-                    books=books,
+                    books=args.books or source["long_ppl_books"],
                     overrides=full["config_overrides"],
                     arms={s: {k: c[k] for k in SWITCH} for s, c in configs.items()},
                 ),
@@ -215,45 +388,7 @@ def main(argv=None):
         )
         return
 
-    import torch
-    from transformers import AutoTokenizer
-
-    from eval_tasks.long_ppl.long_ppl_utils import select_documents
-    from unused.niah_needle_trace import _mount_candidates, _probe_model_paths
-
-    started = time.perf_counter()
-    checkpoint, default_tok = _probe_model_paths(ev, source, args.checkpoint)
-    if not args.books:
-        books = next((str(p) for p in _mount_candidates(books) if p.exists()), books)
-    tokenizer_dir = str(ev._find_tokenizer_dir(checkpoint, args.tokenizer or default_tok))
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, local_files_only=True)
-    docs = select_documents(books, tokenizer, count=args.documents, longest=length)
-    if len(docs) != args.documents:
-        parser.error(f"Found only {len(docs)} separate documents with >= {length} tokens in {books}")
-    del tokenizer
-    ev._reset_inference_peak_memory(args.device)
-    lm = ev.LogKVLM(checkpoint, tokenizer_dir=tokenizer_dir, device=args.device, **full)
-    layers = layer_indices(args.layers, lm.config.n_layer)
-    report = dict(
-        checkpoint=checkpoint,
-        tokenizer=tokenizer_dir,
-        books=books,
-        device=args.device,
-        torch=torch.__version__,
-        length=length,
-        panel=args.panel,
-        layers=layers,
-        kv_groups=lm.config.n_query_groups,
-        configs=configs,
-        document_sha256=[hashlib.sha256(np.asarray(ids, dtype="<i8")).hexdigest() for ids in docs],
-        model_load=ev._inference_peak_memory(args.device),
-        code=ev._code_version(),
-    )
-    args.output.mkdir(parents=True)
-    report["measurements"] = collect(lm, configs, docs, layers, args.panel, args.output)
-    report["elapsed_s"] = time.perf_counter() - started
-    (args.output / "run.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Saved Figure 4 statistics in {args.output}")
+    run(args, source, configs, length, world)
 
 
 if __name__ == "__main__":

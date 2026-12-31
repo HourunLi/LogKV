@@ -19,6 +19,25 @@ def test_span_matches_each_mass_before_pooling():
     assert rows["2", "LogKV"]["n"] == 0
 
 
+def test_span_merge_before_matching():
+    serial, merged = SpanStats(), SpanStats()
+    for series, masses, spans in [
+        ("LogKV", [1, 3, 3, 65], [0, 2, 4, 64]),
+        ("LogKV", [3, 3, 4], [4, 5, 8]),
+        ("Single", [3, 4, 4], [6, 9, 10]),
+        ("Single", [], []),
+    ]:
+        shard = SpanStats()
+        for stats in (serial, shard):
+            stats.add(series, masses, [0] * len(masses), spans)
+        merged.merge(shard)
+    for series in serial.counts:
+        np.testing.assert_array_equal(merged.counts[series], serial.counts[series])
+        for mass, hist in serial.hist[series].items():
+            np.testing.assert_array_equal(merged.hist[series][mass], hist)
+    assert merged.rows() == serial.rows()
+
+
 def test_traffic_future_batches_all_distances_ties_and_document_weights():
     stats = TrafficStats([6, 9])
     # Earlier positions enter later. Flows 0,0,1,2,3 split into {0,0}, {1}, {2,3}.
@@ -39,6 +58,15 @@ def test_traffic_future_batches_all_distances_ties_and_document_weights():
     assert stats.rows()[1] == dict(
         distance=9, low=None, medium=None, high=None, groups=0, n_low=0, n_medium=0, n_high=0, documents=0
     )
+    merged = TrafficStats([6, 9])
+    for doc, weights in [("a", [1, 2, 8, 4, 4, 8] + [1] * 6), ("a", [1] * 12), ("b", [4] * 12)]:
+        shard = TrafficStats([6, 9])
+        shard.add(doc, positions, batches, clusters, weights, 12)
+        merged.merge(shard)
+    merged.merge(TrafficStats([6, 9]))
+    with pytest.raises(ValueError):
+        merged.merge(TrafficStats([6, 10]))
+    assert merged.rows() == stats.rows()
 
 
 def test_missing_tier_excludes_whole_group():

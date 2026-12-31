@@ -32,18 +32,27 @@ class SpanStats:
         if series not in self.counts or np.any(w < 1) or np.any(hi - lo < w - 1):
             raise ValueError("invalid series, mass or span")
         self.counts[series] += np.bincount(w.clip(max=65), minlength=66)
-        hist = self.hist[series]
         for mass in np.unique(w[(w >= 2) & (w <= 64)]):
             mask = w == mass
             spans, freq = np.unique(hi[mask] - lo[mask], return_counts=True)
-            if mass in hist:
-                old_spans, old_freq = hist[mass]
-                merged = np.union1d(old_spans, spans)
-                counts = np.zeros_like(merged)
-                counts[merged.searchsorted(old_spans)] = old_freq
-                counts[merged.searchsorted(spans)] += freq
-                spans, freq = merged, counts
-            hist[mass] = spans, freq
+            self._add_hist(series, mass, spans, freq)
+
+    def _add_hist(self, series, mass, spans, freq):
+        hist = self.hist[series]
+        if mass in hist:
+            old_spans, old_freq = hist[mass]
+            merged = np.union1d(old_spans, spans)
+            counts = np.zeros_like(merged)
+            counts[merged.searchsorted(old_spans)] = old_freq
+            counts[merged.searchsorted(spans)] += freq
+            spans, freq = merged, counts
+        hist[mass] = spans, freq
+
+    def merge(self, other):
+        for series, counts in other.counts.items():
+            self.counts[series] += counts
+            for mass, (spans, freq) in other.hist[series].items():
+                self._add_hist(series, mass, spans, freq)
 
     def _quantiles(self, series, support, matched, total, percent):
         # Exact integer weights keep CDF equality at a percentile from rounding down.
@@ -145,6 +154,16 @@ class TrafficStats:
             self.docs[doc_id] = np.zeros((self.edges.size, 4))
         np.add.at(self.docs[doc_id][:, :3], bins, y[valid] / n[valid])
         np.add.at(self.docs[doc_id][:, 3], bins, 1)
+
+    def merge(self, other):
+        if not np.array_equal(self.edges, other.edges):
+            raise ValueError("distance upper bounds must match")
+        self.tokens += other.tokens
+        for doc_id, sums in other.docs.items():
+            if doc_id in self.docs:
+                self.docs[doc_id] += sums
+            else:
+                self.docs[doc_id] = sums.copy()
 
     def rows(self):
         rows = []
