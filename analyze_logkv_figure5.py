@@ -195,7 +195,7 @@ def run(args, source, configs, world):
         payload = [None]
         if not rank:
             payload[0] = inputs(args, source, configs, world)
-            args.output.mkdir(parents=True)
+            args.output.mkdir(parents=True, exist_ok=True)
         if world > 1:
             dist.broadcast_object_list(payload, src=0)
         report, docs = payload[0]
@@ -212,7 +212,8 @@ def run(args, source, configs, world):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("out/logkv-figure5"), help="New output directory")
+    parser.add_argument("--output", type=Path, default=Path("out/logkv-figure5"),
+                        help="Output directory (overwrites Figure 5 CSVs and run.json)")
     parser.add_argument("--length", choices=("128k", "512k"), default="128k")
     parser.add_argument("--documents", type=int, default=1)
     parser.add_argument("--layers", help="Zero-based indices or all (default 0,17,35 at 128k, all at 512k)")
@@ -231,8 +232,8 @@ def main(argv=None):
         parser.error("Use one process or a single-node torchrun launch")
     if args.documents < 1 or not 1 <= args.queries <= MARGIN or args.seed < 0:
         parser.error(f"Need positive --documents, 1 to {MARGIN} queries and a nonnegative seed")
-    if not args.plan and int(os.getenv("RANK", "0")) == 0 and args.output.exists():
-        parser.error(f"{args.output} already exists, choose a new --output")
+    if not args.plan and args.output.exists() and not args.output.is_dir():
+        parser.error(f"{args.output} is not a directory")
     if args.layers is None and args.length == "128k":
         args.layers = "0,17,35"
     elif args.layers == "all":

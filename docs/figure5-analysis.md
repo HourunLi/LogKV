@@ -16,13 +16,15 @@ bash run_figure5_128k.sh
 |---|---|
 | `EVAL_CHECKPOINT_DIR` | `ckpt-logKV/qwen8b-256k-ulysses-k12-gb8-2k`。可指向含 `lit_model.pth` 的指定 step 目录 |
 | `LONG_PPL_BOOKS` | `data/hf_cache/long_ppl_books_1m/emozilla--pg19` |
-| `FIGURE5_OUTPUT` | `figure5/128k-paired-日期-时间-进程号`。已有目录会被拒绝，以免覆盖结果 |
+| `FIGURE5_OUTPUT` | `figure5/128k-paired-日期-时间-进程号`。可指定已有目录 |
 
 加载器复用图 4 的分层加载逻辑，需要 PyTorch ZIP 格式的单文件 checkpoint 和支持 `mmap` 的挂载。用 `bash run_figure5_128k.sh --plan` 只检查配置。另跑 `bash run_figure5_128k.sh --identity` 可关闭置乱，检查两路成员映射、解量化摘要和指标能否复现，输出目录另建。这项对照会额外执行一次预填充。
 
 ## 怎样检查结果
 
-作业日志会打印输出路径、各层的入层批次、改变簇标签的数量和两张汇总表。每个目录有以下文件。
+同一输出目录可以重复使用。采集完成时覆盖同名 CSV 和 `run.json`，绘图时覆盖同名图片，其他文件保留。重跑会重新计算全部文档。
+
+作业日志会打印各层的入层批次和改变簇标签的数量。每个目录有以下文件。
 
 | 文件 | 核对内容 |
 |---|---|
@@ -43,8 +45,8 @@ bash run_figure5_128k.sh
 
 ## 扩展采集
 
-128K 验证后可另行使用 512K 配置。下例按 8 卡分层，每卡承担 4 或 5 层。512K 用独立的 B′=358 和 YaRN 系数 16，重新预填充；若图 4 选定文档的后续 token 不足，脚本会停止并指出问题。用 `--documents` 指定样本数。
+下例在单机 8 卡上依次采集 8 篇 512K 文档的全部 36 层，每卡承担 4 或 5 层。512K 使用 B′=358 和 YaRN 系数 16，重新预填充。若图 4 选定文档的后续 token 不足，脚本会停止并指出问题。
 
 ```bash
-out="/home/ma-user/work/bucket-pangu-green/lihourun/figure5/512k-$(date +%Y%m%d-%H%M%S)" && GLOO_SOCKET_IFNAME=lo bash diag.sh --torchrun --nnodes=1 --nproc-per-node=8 --master-addr=127.0.0.1 --master-port=29675 analyze_logkv_figure5.py --length 512k --documents 1 --output "$out" && bash diag.sh plot_logkv_figure5.py "$out"
+out=/home/ma-user/work/bucket-pangu-green/lihourun/figure5/512k-8docs && GLOO_SOCKET_IFNAME=lo bash diag.sh --torchrun --nnodes=1 --nproc-per-node=8 --master-addr=127.0.0.1 --master-port=29675 analyze_logkv_figure5.py --length 512k --documents 8 --output "$out" && bash diag.sh plot_logkv_figure5.py "$out"
 ```

@@ -46,8 +46,8 @@ def test_plan(capsys, monkeypatch):
 def test_paired_prefill_and_identity(tmp_path, tiny):
     flags = ["--checkpoint", tiny.checkpoint, "--books", tiny.books, "--device", "cpu", "--queries", "8",
              "--layers", "all", "--documents", "2"]
+    directory = tmp_path / "output"
     for control in (True, False):
-        directory = tmp_path / ("control" if control else "shuffled")
         command = [*flags, "--output", str(directory)] + (["--identity"] if control else [])
         fig5.main(command)
         report = json.loads((directory / "run.json").read_text())
@@ -63,8 +63,15 @@ def test_paired_prefill_and_identity(tmp_path, tiny):
             b = list(csv.DictReader(f))
         assert a and len(b) == 3 and all(row["n"] == "2" for row in b)
         assert all(float(row["delta"]) == 0 for row in a + b) == control
-        with pytest.raises(SystemExit):
-            fig5.main(command)
+        if control:
+            (directory / "keep.txt").write_text("keep")
+            for path in directory.glob("fig5*.csv"):
+                path.write_text("stale")
+    assert (directory / "keep.txt").read_text() == "keep"
+    for panel in "ab":
+        assert (directory / f"fig5{panel}_documents.csv").read_text().startswith("document,")
+    with pytest.raises(SystemExit):
+        fig5.main(["--output", tiny.books])
     source, configs = fig5.fig4.settings("512k")
     tiny.length = "512k"
     longer, docs = fig5.inputs(tiny, source, {"LogKV": configs["LogKV"]}, 1)
