@@ -421,6 +421,26 @@ LongBench v2 按 20 个子任务分别计数，每档共评测 503 题。
 )
 ```
 
+## DH Exact First 全层按需合并
+
+新入口默认只评测 128K、256K、1M 的长任务，继承对照的 K12 CPT、K24 路由、P2048（含 16 个 sink）、
+原始 `log(w)` 读偏置及各档 KV 预算。两组沿用相同的任务和样本上限。比较时用 `EVAL_CHECKPOINT_DIR` 固定同一训练步。
+
+```bash
+# 全层按需
+bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand.yaml
+# 对照，仅最近两个私有页按需
+EVAL_MAIN=0 EVAL_LENGTHS=128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first.yaml
+```
+
+两组都先借空闲共享页。全层版本 `dh_exact_first_all_on_demand` 在私有页和本簇借用页中，
+从最浅可配对深度选最老的两页。每次只处理本次写入的缺口 x，最多完成当前页对的剩余合并。
+Beta 把最老的 2x 行合成 x 行，后续行前移，给新行腾出 x 个槽位。页对完成后再选下一对。
+无法配对时，按缺口将最老的私有行送入共享顶层，沿用顶层的同簇相邻合并规则。
+
+全层版本的结果写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_all_on_demand_sink16/long<长度>/`，
+对照仍写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_sink16/long<长度>/`。
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

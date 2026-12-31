@@ -487,14 +487,18 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert flags(row) == expected | {"--log_kv_ablation": mode}
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
         if name == "dh_exact_first":
-            done, variant = _launcher(tmp_path, configs / "eval_ablation_dh_exact_first_no_log_full.yaml")
-            assert done.returncode == 0, done.stderr
-            assert {model, samples, "BASENAME|full.json"} <= set(done.stdout.splitlines())
-            variant_output = output.parent / "ulysses_k12_checkpoint_dh_exact_first_no_log_full_sink16"
-            for ref, row in zip(rows, variant, strict=True):
-                assert Path(row[0]) == variant_output / Path(ref[0]).name
-                assert row[1:-1] == ref[1:-1]
-                assert flags(row) == flags(ref) | {"--log_kv_no_log": "true"}
+            for suffix, passes, changes in (
+                ("no_log_full", rows, {"--log_kv_no_log": "true"}),
+                ("all_on_demand", rows[1:], {"--log_kv_ablation": "dh_exact_first_all_on_demand"}),
+            ):
+                done, variant = _launcher(tmp_path, configs / f"eval_ablation_dh_exact_first_{suffix}.yaml")
+                assert done.returncode == 0, done.stderr
+                assert {model, samples, "BASENAME|full.json"} <= set(done.stdout.splitlines())
+                variant_output = output.parent / f"ulysses_k12_checkpoint_dh_exact_first_{suffix}_sink16"
+                for ref, row in zip(passes, variant, strict=True):
+                    assert Path(row[0]) == variant_output / Path(ref[0]).name
+                    assert row[1:-1] == ref[1:-1]
+                    assert flags(row) == flags(ref) | changes
         if formal or mode == "dh_exact_first_capped_log":
             full, = [row for row in rows if row[4] == "[131072]"]
             done, subset = _launcher(tmp_path, config, env={"EVAL_LENGTHS": "128k", "EVAL_SUITES": "ruler,turns"})

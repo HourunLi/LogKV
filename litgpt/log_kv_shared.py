@@ -271,7 +271,7 @@ def _roll_borrowed(cache, lane, depths, oldest, moves, merges):
 
         newer = oldest if j < 0 else offset(owned[j])
         depth = combined[pair]
-        merges.setdefault(depth, []).append((lane, offset(older), newer, 0, cache.B))
+        merges.setdefault(depth, []).append((lane, (offset(older), newer), 0, cache.B))
         pool[older] = (c, depth + 1)
         if j < 0:
             depths.pop()
@@ -283,12 +283,60 @@ def _roll_borrowed(cache, lane, depths, oldest, moves, merges):
     return True
 
 
-def _page_ranges(older, newer, width, start, stop):
-    """Physical slices of [start, stop) across two logical pages."""
-    if start < width:
-        yield older + start, older + min(stop, width)
-    if stop > width:
-        yield newer + max(0, start - width), newer + stop - width
+def _page_ranges(pages, width, start, stop):
+    """Physical slices of [start, stop) in oldest-to-newest page order."""
+    while start < stop:
+        page, offset = divmod(start, width)
+        n = min(stop - start, width - offset)
+        yield pages[page] + offset, pages[page] + offset + n
+        start += n
+
+
+def _roll_partial(cache, lane, depths, physical, wanted, merges, spills):
+    """Use a full DH ladder as one ordered buffer until a page of arrivals is complete."""
+    b, g, c = lane
+    width, capacity = cache.B, len(depths)
+    progress = cache._on_demand_summaries
+    pool = cache._borrowed_pages.setdefault((b, g), {})
+    if lane not in progress and pool is not None and len(pool) < cache.K_max:
+        return False  # Borrow a free page first.
+
+    base = cache._semantic_lane_base(*lane)
+    pages = (base + physical[:capacity] * width).tolist()
+    owned = [i for i in reversed(pool) if pool[i][0] == c] if pool else []
+    combined = depths + [pool[i][1] for i in owned]
+    pair, done = progress[lane] if lane in progress else (_oldest_pair(combined), 0)
+    n = min(wanted, width - done)
+    if pair is None or pair + 1 >= len(combined):
+        # Another owner can switch this group to row-wise storage mid-pair.
+        # The remaining oldest private rows then drain to the tier one at a time.
+        cache._borrowed_pages[b, g] = None
+        pair = None
+        spills.append((lane, pages[::-1], n))
+    else:
+        if pair + 1 >= capacity:
+            pages.extend(cache._semantic_lane_base(b, g, i) + capacity * width for i in owned)
+            if cache.tier_insertions is not None:
+                cache.tier_insertions += n
+        depth = combined[pair]
+        merges.setdefault(depth, []).append((lane, pages[pair + 1::-1], done, n))
+
+    cache._set_semantic_level_count(*lane, 0, width - n)
+    if done + n < width:
+        progress[lane] = (pair, done + n)
+    else:
+        # Until this boundary the physical pages may mix depths. Commit the same
+        # logical change as an aligned DH roll, keeping the shifted pages in place.
+        progress.pop(lane)
+        if pair is None:
+            depths.pop()
+            cache._deferred_depths[lane] = depths
+        else:
+            combined[pair:pair + 2] = [depth + 1]
+            cache._deferred_depths[lane] = combined[:capacity - 1]
+            for slot, level in zip(owned, combined[capacity - 1:]):
+                pool[slot] = (c, level)
+    return True
 
 
 def _roll_private(cache, pending, fields, fused, row_counts):
@@ -309,6 +357,9 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         if len(depths) < capacity:
             reuse = len(depths)
             cache._set_semantic_level_count(*lane, reuse, width)
+        elif (cache.ablation == "dh_exact_first_all_on_demand" and (done or stop - start < width)
+              and _roll_partial(cache, lane, depths, physical, stop - start, merges, spills)):
+            continue
         elif (not done and cache._borrowed_pages is not None
               and (cache._borrow_exact_pages or capacity == 1 or depths[1] > 0)
               and _roll_borrowed(cache, lane, depths, base + physical[capacity - 1] * width, moves, merges)):
@@ -319,7 +370,7 @@ def _roll_private(cache, pending, fields, fused, row_counts):
             reuse = _oldest_pair(depths)
             if reuse is None:
                 reuse = capacity - 1
-                spills.append((lane, base + physical[reuse] * width))
+                spills.append((lane, (base + physical[reuse] * width,), width))
                 depths.pop()
             else:
                 depth = depths[reuse]
@@ -329,7 +380,7 @@ def _roll_private(cache, pending, fields, fused, row_counts):
                     # [done summaries | unmerged rows] spans both pages. Beta frees
                     # just enough space for the next append, keeping L0 unmerged.
                     n = min(stop - start, width - done)
-                    merges.setdefault(depth, []).append((lane, older, newer, done, n))
+                    merges.setdefault(depth, []).append((lane, (older, newer), done, n))
                     cache._set_semantic_level_count(*lane, 0, width - n)
                     if done + n == width:
                         progress.pop(lane, None)
@@ -337,7 +388,7 @@ def _roll_private(cache, pending, fields, fused, row_counts):
                     else:
                         progress[lane] = done + n
                     continue
-                merges.setdefault(depth, []).append((lane, older, newer, 0, width))
+                merges.setdefault(depth, []).append((lane, (older, newer), 0, width))
                 depths[reuse:reuse + 2] = [depth + 1]
         # Keep the result in the older page and recycle the free page as logical L0.
         cache._deferred_pages_dirty = True
@@ -353,12 +404,13 @@ def _roll_private(cache, pending, fields, fused, row_counts):
     device = fields[0].device
     for depth, jobs in merges.items():
         src, dst, move, keep = [], [], [], []
-        for lane, older, newer, done, n in jobs:
-            src.extend(_page_ranges(older, newer, width, done, done + 2 * n))
-            dst.append((older + done, older + done + n))
+        for lane, pages, done, n in jobs:
+            src.extend(_page_ranges(pages, width, done, done + 2 * n))
+            dst.append((pages[0] + done, pages[0] + done + n))
             if n < width:
-                move.extend(_page_ranges(older, newer, width, done + 2 * n, 2 * width))
-                keep.extend(_page_ranges(older, newer, width, done + n, 2 * width - n))
+                end = len(pages) * width
+                move.extend(_page_ranges(pages, width, done + 2 * n, end))
+                keep.extend(_page_ranges(pages, width, done + n, end - n))
         lengths = np.asarray([2 * job[-1] for job in jobs], dtype=np.int64)
         layout = make_layout(lengths, "cpu").numpy().ravel()
         take, dst, move, keep, metadata = cache._semantic_index_tensors(device, src, dst, move, keep, extra=layout)
@@ -388,9 +440,19 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         if row_counts is not None:
             row_counts["moved_rows"] += len(moves) * width
     if spills:
-        (take,) = cache._semantic_index_tensors(device, [(p, p + width) for _, p in spills])
-        _append_tier(cache, [lane for lane, _ in spills], [width] * len(spills),
+        src, move, keep = [], [], []
+        for lane, pages, n in spills:
+            src.append((pages[0], pages[0] + n))
+            if n < width:
+                end = len(pages) * width
+                move.extend(_page_ranges(pages, width, n, end))
+                keep.extend(_page_ranges(pages, width, 0, end - n))
+        take, move, keep = cache._semantic_index_tensors(device, src, move, keep)
+        _append_tier(cache, [job[0] for job in spills], [job[-1] for job in spills],
                      None, fused, [], None, source=take)
+        _move_int8_rows(cache, fields, move, keep)
+        if row_counts is not None:
+            row_counts["moved_rows"] += move.numel()
 
     if not clear:
         return

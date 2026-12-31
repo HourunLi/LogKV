@@ -24,6 +24,7 @@ CAPPED = (SHARED_FIRST, EXACT_FIRST)
 EXACT_SOFT = "dh_exact_first_soft_log"
 EXACT_STANDARD = "dh_exact_first"
 EXACT_DEMAND = "dh_exact_first_on_demand"
+EXACT_ALL = "dh_exact_first_all_on_demand"
 BORROWED_READS = (*CAPPED, EXACT_SOFT, EXACT_STANDARD)
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
 MASS_READS = ("large_no_log", "large_mask", "soft_log")
@@ -135,7 +136,7 @@ def test_single_stage_matches_full_int8_buffers(length_k, width):
     assert layout("single_stage") == full
     if length_k == 128:
         page_shape = full["level_count"][0]
-        for mode in (*DEFERRED, SHARED_FIRST, EXACT_FIRST, EXACT_DEMAND):
+        for mode in (*DEFERRED, SHARED_FIRST, EXACT_FIRST, EXACT_DEMAND, EXACT_ALL):
             assert layout(mode) == full | {"level_page_offsets": (page_shape, torch.int32, page_shape.numel() * 4)}
 
 
@@ -555,9 +556,10 @@ def test_shared_first_borrows_before_recursion_and_merges_oldest_pages(device, m
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", [EXACT_DEMAND, EXACT_ALL])
 @torch.inference_mode()
-def test_exact_first_on_demand_only_compacts_the_deficit_after_gamma_reinsert(device):
-    cache = cache_for(device, **P3, ablation=EXACT_DEMAND, cluster_k_max=2)
+def test_exact_first_on_demand_only_compacts_the_deficit_after_gamma_reinsert(device, mode):
+    cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
     width = cache.B
 
     def archive(positions, total, singletons=None):
@@ -619,12 +621,83 @@ def test_exact_first_on_demand_retains_asymmetric_summaries_and_finishes_before_
     assert cache.level_w.sum() == 50 and cache.level_sum_wp.sum() == sum(range(50))
 
 
-@pytest.mark.parametrize("width", [4, 28])
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode,freed", [(EXACT_DEMAND, 4), (EXACT_ALL, 1)])
 @torch.inference_mode()
-def test_exact_first_on_demand_matches_whole_pages_on_aligned_bursts(width):
+def test_exact_first_one_row_deficit_at_each_depth_and_first_spill(device, mode, freed):
+    cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
+    cache.tier_insertions = 0
+    block = block128([0] * 253, device)
+    start = 0
+
+    def append(stop):
+        nonlocal start
+        rows = tuple(x[start:stop] if x is not None else None for x in block)
+        cache._semantic_append_entries_batched([(0, 0, 0)], [stop - start], rows)
+        start = stop
+        idx, _, _, valid = cache._semantic_mid_attention_plan()
+        w = cache.level_w.flatten(2).gather(2, idx)[valid]
+        assert w.sum() == stop and cache.level_sum_wp.sum() == sum(range(stop))
+        lo = cache.level_p_lo.flatten(2).gather(2, idx)[valid]
+        return w[lo.argsort()]
+
+    # Six pages of four. Exercise borrowed, cross-boundary and private pairs,
+    # then the first row-wise spill when depths are 0, 1, 2, 3, 4, 5.
+    for full, mass in [(24, 1), (28, 1), (44, 2), (60, 2), (108, 4), (156, 8), (188, 16), (252, None)]:
+        before = append(full)
+        inserted = cache.tier_insertions
+        after = append(full + 1)
+        assert before.numel() == 24 and after.numel() == 24 - freed + 1
+        if mass is None:
+            assert cache.tier_insertions - inserted == freed
+        else:
+            assert (after == 2 * mass).sum() == (before == 2 * mass).sum() + freed
+            assert (after[:-1] >= after[1:]).all()  # Always coarsen the oldest rows of that depth.
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("spill_first", [True, False])
+@torch.inference_mode()
+def test_all_on_demand_spill_during_another_owners_partial_merge(device, spill_first):
+    cache = cache_for(device, **P3, ablation=EXACT_ALL, cluster_k_max=2, B_prime=5)
+    lanes = [(0, 0, 0), (0, 0, 1)]
+    block = block128([0] * 512, device)
+    block[1].normal_(generator=torch.Generator(device=device).manual_seed(53))
+    codes, scales = encode(block[1])
+    start = (0, 0)
+    # Both owners borrow one page. One spills at 156 while its peer is partway
+    # through the first depth-one merge across the borrowed/private boundary.
+    for stop in [(155, 46), (156, 47), (162, 51), (200, 178)]:
+        if not spill_first:
+            stop = stop[::-1]
+        indices = [256 * c + j for c in range(2) for j in range(start[c], stop[c])]
+        rows = tuple(x[indices] if x is not None else None for x in block)
+        cache._semantic_append_entries_batched(lanes, [end - old for old, end in zip(start, stop)], rows)
+        start = stop
+        for c, lane in enumerate(lanes):
+            owner = cache.tier_cluster[0, 0] == c
+
+            def entries(field):
+                return torch.cat((field[lane][:-1].flatten(0, 1), field[0, 0, :, -1].flatten(0, 1)[owner]))
+
+            w, lo, hi = (entries(x) for x in (cache.level_w, cache.level_p_lo, cache.level_p_hi))
+            order = lo.argsort()
+            assert (w > 0).all() and w.sum() == stop[c]
+            assert torch.equal(hi[order], 256 * c + w[order].long().cumsum(0) - 1)
+            assert torch.equal(hi - lo + 1, w)
+            assert torch.equal(2 * entries(cache.level_sum_wp), (lo + hi) * w.long())
+            singletons = lo[w == 1].long()
+            assert torch.equal(entries(cache.level_v)[w == 1], codes[singletons])
+            assert torch.equal(entries(cache.level_v_scale)[w == 1], scales[singletons])
+
+
+@pytest.mark.parametrize("width", [4, 28])
+@pytest.mark.parametrize("variant", [EXACT_DEMAND, EXACT_ALL])
+@torch.inference_mode()
+def test_exact_first_on_demand_matches_whole_pages_on_aligned_bursts(width, variant):
     # Width 28 leaves only L0 and the shared tier, so there is never a private pair.
     ref, demand = (cache_for(**P3, ablation=mode, cluster_k_max=2, B_prime=width)
-                   for mode in (EXACT_STANDARD, EXACT_DEMAND))
+                   for mode in (EXACT_STANDARD, variant))
     block = block128(range(112), "cpu")
     for cache in (ref, demand):
         cache._semantic_append_entries_batched([(0, 0, 0)], [112], block)
@@ -656,7 +729,7 @@ def test_shared_first_reclaims_by_owner_and_reuses_the_page(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("mode", (*DEFERRED, SHARED_FIRST, EXACT_FIRST, EXACT_DEMAND, "on_demand_flat"))
+@pytest.mark.parametrize("mode", (*DEFERRED, SHARED_FIRST, EXACT_FIRST, EXACT_DEMAND, EXACT_ALL, "on_demand_flat"))
 @torch.inference_mode()
 def test_deferred_ragged_bulk_append_preserves_visible_rows(device, mode):
     cache = cache_for(device, **P3, ablation=mode, cluster_k_max=2)
@@ -770,6 +843,7 @@ def test_ablation_prefill_decode_conservation_and_default_parity():
     run(ablation=SHARED_FIRST)
     run(ablation=EXACT_FIRST)
     run(ablation=EXACT_DEMAND, sink_tokens=2)
+    run(ablation=EXACT_ALL, sink_tokens=2)
     run(ablation="exact_only")
     for mode in MASS_READS:
         assert all(not torch.equal(a, b) for a, b in zip(baseline, run(ablation=mode)))

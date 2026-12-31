@@ -805,7 +805,8 @@ class LogStructuredKVCache(nn.Module):
         self.ablation = ablation
         self.no_log = no_log or ablation == "no_log"
         self._borrow_exact_pages = ablation in (
-            "dh_exact_first", "dh_exact_first_on_demand", _EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT,
+            "dh_exact_first", "dh_exact_first_on_demand", "dh_exact_first_all_on_demand",
+            _EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT,
         )
         borrow = self._borrow_exact_pages or ablation in (_SHARED_FIRST, _SHARED_FIRST + "_tau3")
         deferred = borrow or ablation in ("deferred_flat", "deferred_hierarchical")
@@ -1375,8 +1376,10 @@ class LogStructuredKVCache(nn.Module):
         self.register_buffer("level_page_offsets", torch.zeros_like(self.level_count, dtype=torch.int32)
                              if deferred else None, persistent=False)
         self._deferred_pages_dirty = False
-        # First-stage prefix in a flat FIFO or a partially compacted DH page. A 1|3 cut can leave w=1.
-        self._on_demand_summaries = {} if ablation in ("on_demand_flat", "dh_exact_first_on_demand") else None
+        # A 1|3 cut can leave w=1. Track the prefix explicitly, plus the active pair for all-depth DH.
+        self._on_demand_summaries = {} if ablation in (
+            "on_demand_flat", "dh_exact_first_on_demand", "dh_exact_first_all_on_demand",
+        ) else None
         self.register_buffer(
             "pad_mask",
             torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, dtype=torch.bool, device=device),
