@@ -121,6 +121,11 @@ class MemberTrace:
 
     def members(self, g, entries):
         """Return sorted positions, first batches, initial clusters and final masses."""
+        pos, roots, mass = self.member_roots(g, entries)
+        return pos, self.batches[pos], self.clusters[g, pos], mass[roots]
+
+    def member_roots(self, g, entries):
+        """Return sorted admissions, their final row minima, and mass by minimum."""
         _committed(self.cache)
         self._drain()
         tags, ages = self.tags[g], self.ages[g]
@@ -144,4 +149,4 @@ class MemberTrace:
                 or not np.array_equal(last[lo], hi) or not np.array_equal(clusters[lo], owner)
                 or not np.array_equal(clusters[pos], clusters[roots])):
             raise ValueError("member trace does not match snapshot mass, bounds or owner")
-        return pos, self.batches[pos], clusters[pos], mass[roots]
+        return pos, roots, mass
