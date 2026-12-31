@@ -377,7 +377,7 @@ def test_deferred_hierarchical_partial_page_and_first_spill(device):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("mode,no_log", [
-    *((mode, True) for mode in (*FLAT, EXACT_STANDARD, EXACT_DEMAND)),
+    *((mode, True) for mode in (*FLAT, EXACT_STANDARD, EXACT_DEMAND, EXACT_ALL)),
     *((mode, False) for mode in (*MASS_READS, *BORROWED_READS)),
 ])
 @torch.inference_mode()
@@ -393,10 +393,12 @@ def test_read_ablations_preserve_writes(device, mode, no_log):
     ref = cache_for(device, **P3, ablation=reference, cluster_k_max=2)
     combo = cache_for(device, **P3, ablation=mode, no_log=no_log, cluster_k_max=2)
     assert not ref.no_log and combo.no_log == no_log and combo.ablation == mode
-    borrowed = mode in (*BORROWED_READS, EXACT_DEMAND)
+    borrowed = mode in (*BORROWED_READS, EXACT_DEMAND, EXACT_ALL)
     stops = (17, 21, 25, 29, 37, 45, 128) if borrowed else (17, 28, 48)
     if mode == EXACT_DEMAND:
         stops = (24, 40, 41, 43, 45, 128)
+    elif mode == EXACT_ALL:
+        stops = (24, 25, 41, 45, 61, 109, 157, 189, 252, 253)
     block = block128(range(stops[-1]), device)
     start = 0
     # First private overflow, saturated summary queue, then shared-tier merges.

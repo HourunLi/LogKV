@@ -490,6 +490,8 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             for suffix, passes, changes in (
                 ("no_log_full", rows, {"--log_kv_no_log": "true"}),
                 ("all_on_demand", rows[1:], {"--log_kv_ablation": "dh_exact_first_all_on_demand"}),
+                ("all_on_demand_no_log", rows[1:],
+                 {"--log_kv_ablation": "dh_exact_first_all_on_demand", "--log_kv_no_log": "true"}),
             ):
                 done, variant = _launcher(tmp_path, configs / f"eval_ablation_dh_exact_first_{suffix}.yaml")
                 assert done.returncode == 0, done.stderr
