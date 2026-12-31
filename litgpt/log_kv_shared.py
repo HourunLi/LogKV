@@ -357,7 +357,7 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         if len(depths) < capacity:
             reuse = len(depths)
             cache._set_semantic_level_count(*lane, reuse, width)
-        elif (cache.ablation == "dh_exact_first_all_on_demand" and (done or stop - start < width)
+        elif (cache._all_on_demand and (done or stop - start < width)
               and _roll_partial(cache, lane, depths, physical, stop - start, merges, spills)):
             continue
         elif (not done and cache._borrowed_pages is not None

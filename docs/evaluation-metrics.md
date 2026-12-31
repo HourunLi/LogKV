@@ -400,7 +400,7 @@ InfiniteBench 跑到 256K，RULER SQuAD 跑到 128K。32K、128K、256K、1M 的
 设该页对已有 m 行一级摘要，待写入 n 行，取 x = min(n, B′ − m)。将剩余原始行中最老的 2x 行用 Beta 合成 x 行，再写入 x 行新数据。一级摘要凑满一页后恢复原有整页递归。
 两者均记录 `inference_metrics.top_tier`。No Log 仅去掉读取时的 `log(w)` 偏置。
 
-旧 128K `eval_ablation_dh_exact_first_no_log.yaml` 和 DH 的 Soft Log、Capped Log 均保留 0 个 sink，需与历史 0 sink DH Exact First 比较。
+旧 128K `eval_ablation_dh_exact_first_no_log.yaml` 和整页合并的 DH Soft Log、Capped Log 均保留 0 个 sink，需与历史 0 sink DH Exact First 比较。
 上述两个 16 sink 入口及 `eval_ablation_soft_log.yaml`、`eval_ablation_dh_exact_first_soft_log.yaml` 和
 `eval_ablation_dh_exact_first_capped_log_full.yaml` 默认依次跑 32K、128K、256K、1M，每档每个子任务最多 100 条。
 LongBench v2 按 20 个子任务分别计数，每档共评测 503 题。
@@ -423,28 +423,29 @@ LongBench v2 按 20 个子任务分别计数，每档共评测 503 题。
 
 ## DH Exact First 全层按需合并
 
-两个全层入口默认只评测 128K、256K、1M 的长任务，继承对照的 K12 CPT、K24 路由、P2048（含 16 个 sink）、
-各档 KV 预算和样本上限。比较时用 `EVAL_CHECKPOINT_DIR` 固定同一训练步。
+四个全层入口默认评测 128K、256K、1M，继承 K12 CPT、K24 路由、P2048（含 16 个 sink）、
+各档 KV 预算和样本上限。以下命令加入 32K 长任务，跳过主评测。比较时用 `EVAL_CHECKPOINT_DIR` 固定同一训练步。
 
 ```bash
-# 全层按需
-bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand.yaml
-# 全层按需 No Log
-bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand_no_log.yaml
+# 正常版、No Log、Soft Log、Capped Log（τ=4）
+EVAL_MAIN=0 EVAL_LENGTHS=32k,128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand.yaml
+EVAL_MAIN=0 EVAL_LENGTHS=32k,128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand_no_log.yaml
+EVAL_MAIN=0 EVAL_LENGTHS=32k,128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand_soft_log.yaml
+EVAL_MAIN=0 EVAL_LENGTHS=32k,128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand_capped_log.yaml
 # 对照，仅最近两个私有页按需
-EVAL_MAIN=0 EVAL_LENGTHS=128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first.yaml
+EVAL_MAIN=0 EVAL_LENGTHS=32k,128k,256k,1m bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first.yaml
 ```
 
-三组都先借空闲共享页。全层版本 `dh_exact_first_all_on_demand` 在私有页和本簇借用页中，
+全层版本和对照都先借空闲共享页。全层版本 `dh_exact_first_all_on_demand` 在私有页和本簇借用页中，
 从最浅可配对深度选最老的两页。每次只处理本次写入的缺口 x，最多完成当前页对的剩余合并。
 Beta 把最老的 2x 行合成 x 行，后续行前移，给新行腾出 x 个槽位。页对完成后再选下一对。
 无法配对时，按缺口将最老的私有行送入共享顶层，沿用顶层的同簇相邻合并规则。
 
-全层 No Log 只在预填充和解码时去掉注意力的 `log(w)` 偏置，合并与位置统计仍用真实质量。
-固定写入相同的 K/V 时，两种全层模式产生相同的缓存。模型前向中，读出差异可能改变后续层的 K/V 和路由。
+四组只改变预填充和解码的注意力偏置，依次为 `log(w)`、`0`、`0.5 log(w)` 和 `log(min(w, 4))`。
+合并与位置统计仍用真实质量。固定写入相同的 K/V 时，四组产生相同的缓存。模型前向中，读出差异可能改变后续层的 K/V 和路由。
 
-全层版本的结果写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_all_on_demand_sink16/long<长度>/`，
-No Log 写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_all_on_demand_no_log_sink16/long<长度>/`，
+四组分别写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_all_on_demand<后缀>_sink16/long<长度>/`。
+正常版后缀为空，其余依次为 `_no_log`、`_soft_log` 和 `_capped_log_tau4`。
 对照仍写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_sink16/long<长度>/`。
 
 ## 常驻 KV 字节压缩率

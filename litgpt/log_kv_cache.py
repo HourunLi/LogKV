@@ -653,11 +653,15 @@ class _UnifiedReduceTorch:
 _SHARED_FIRST = "dh_shared_first_capped_log"
 _EXACT_FIRST = "dh_exact_first_capped_log"
 _EXACT_FIRST_SOFT = "dh_exact_first_soft_log"
-_SOFT_LOG = ("soft_log", _EXACT_FIRST_SOFT)
+_ALL_ON_DEMAND = "dh_exact_first_all_on_demand"
+_ALL_ON_DEMAND_SOFT = _ALL_ON_DEMAND + "_soft_log"
+_ALL_ON_DEMAND_CAPPED = _ALL_ON_DEMAND + "_capped_log"
+_SOFT_LOG = ("soft_log", _EXACT_FIRST_SOFT, _ALL_ON_DEMAND_SOFT)
 # Only the read bias for w >= 4 changes. Keep the previous caps reproducible.
 CAPPED_LOG_TAU = {
     _SHARED_FIRST: 4.0,
     _EXACT_FIRST: 4.0,
+    _ALL_ON_DEMAND_CAPPED: 4.0,
     _SHARED_FIRST + "_tau3": 3.0,
     _EXACT_FIRST + "_tau3": 3.0,
 }
@@ -804,9 +808,9 @@ class LogStructuredKVCache(nn.Module):
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
         self.no_log = no_log or ablation == "no_log"
-        self._borrow_exact_pages = ablation in (
-            "dh_exact_first", "dh_exact_first_on_demand", "dh_exact_first_all_on_demand",
-            _EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT,
+        self._all_on_demand = ablation in (_ALL_ON_DEMAND, _ALL_ON_DEMAND_SOFT, _ALL_ON_DEMAND_CAPPED)
+        self._borrow_exact_pages = self._all_on_demand or ablation in (
+            "dh_exact_first", "dh_exact_first_on_demand", _EXACT_FIRST, _EXACT_FIRST + "_tau3", _EXACT_FIRST_SOFT,
         )
         borrow = self._borrow_exact_pages or ablation in (_SHARED_FIRST, _SHARED_FIRST + "_tau3")
         deferred = borrow or ablation in ("deferred_flat", "deferred_hierarchical")
@@ -1377,9 +1381,8 @@ class LogStructuredKVCache(nn.Module):
                              if deferred else None, persistent=False)
         self._deferred_pages_dirty = False
         # A 1|3 cut can leave w=1. Track the prefix explicitly, plus the active pair for all-depth DH.
-        self._on_demand_summaries = {} if ablation in (
-            "on_demand_flat", "dh_exact_first_on_demand", "dh_exact_first_all_on_demand",
-        ) else None
+        on_demand = self._all_on_demand or ablation in ("on_demand_flat", "dh_exact_first_on_demand")
+        self._on_demand_summaries = {} if on_demand else None
         self.register_buffer(
             "pad_mask",
             torch.zeros(batch_size, n_groups, self.K_max, self.L_alloc, B, dtype=torch.bool, device=device),

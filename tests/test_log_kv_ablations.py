@@ -25,7 +25,8 @@ EXACT_SOFT = "dh_exact_first_soft_log"
 EXACT_STANDARD = "dh_exact_first"
 EXACT_DEMAND = "dh_exact_first_on_demand"
 EXACT_ALL = "dh_exact_first_all_on_demand"
-BORROWED_READS = (*CAPPED, EXACT_SOFT, EXACT_STANDARD)
+EXACT_ALL_READS = (EXACT_ALL + "_soft_log", EXACT_ALL + "_capped_log")
+BORROWED_READS = (*CAPPED, EXACT_SOFT, EXACT_STANDARD, *EXACT_ALL_READS)
 FLAT = ("deferred_flat", "single_stage", "on_demand_flat")
 MASS_READS = ("large_no_log", "large_mask", "soft_log")
 LADDER_FIELDS = ("tier_cluster", "level_count", "level_w", "level_p_lo", "level_p_hi", "level_sum_wp",
@@ -388,6 +389,8 @@ def test_read_ablations_preserve_writes(device, mode, no_log):
         reference = mode + "_tau3"
     elif mode in (EXACT_SOFT, EXACT_STANDARD):
         reference = EXACT_FIRST
+    elif mode in EXACT_ALL_READS:
+        reference = EXACT_ALL
     else:
         reference = "none"
     ref = cache_for(device, **P3, ablation=reference, cluster_k_max=2)
@@ -397,7 +400,7 @@ def test_read_ablations_preserve_writes(device, mode, no_log):
     stops = (17, 21, 25, 29, 37, 45, 128) if borrowed else (17, 28, 48)
     if mode == EXACT_DEMAND:
         stops = (24, 40, 41, 43, 45, 128)
-    elif mode == EXACT_ALL:
+    elif reference == EXACT_ALL:
         stops = (24, 25, 41, 45, 61, 109, 157, 189, 252, 253)
     block = block128(range(stops[-1]), device)
     start = 0
@@ -878,6 +881,6 @@ def test_ablations_require_explicit_compatible_eval_modes():
         cache_for(no_log=True)
     with pytest.raises(ValueError, match="requires the P3"):
         cache_for(ablation="single_stage")
-    for mode in (*MASS_READS, *CAPPED, EXACT_SOFT, *(name + "_tau3" for name in CAPPED)):
+    for mode in (*MASS_READS, *CAPPED, EXACT_SOFT, *EXACT_ALL_READS, *(name + "_tau3" for name in CAPPED)):
         with pytest.raises(ValueError, match="no_log"):
             cache_for(**P3, ablation=mode, no_log=True)

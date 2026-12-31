@@ -487,17 +487,26 @@ def test_p3_ablation_launchers_match_the_reference(tmp_path):
             assert flags(row) == expected | {"--log_kv_ablation": mode}
             assert ladder_and_pool_bytes(row) == ladder_and_pool_bytes(ref)
         if name == "dh_exact_first":
-            for suffix, passes, changes in (
-                ("no_log_full", rows, {"--log_kv_no_log": "true"}),
-                ("all_on_demand", rows[1:], {"--log_kv_ablation": "dh_exact_first_all_on_demand"}),
-                ("all_on_demand_no_log", rows[1:],
+            for suffix, changes in (
+                ("no_log_full", {"--log_kv_no_log": "true"}),
+                ("all_on_demand", {"--log_kv_ablation": "dh_exact_first_all_on_demand"}),
+                ("all_on_demand_no_log",
                  {"--log_kv_ablation": "dh_exact_first_all_on_demand", "--log_kv_no_log": "true"}),
+                ("all_on_demand_soft_log", {"--log_kv_ablation": "dh_exact_first_all_on_demand_soft_log"}),
+                ("all_on_demand_capped_log", {"--log_kv_ablation": "dh_exact_first_all_on_demand_capped_log"}),
             ):
-                done, variant = _launcher(tmp_path, configs / f"eval_ablation_dh_exact_first_{suffix}.yaml")
+                variant_config = configs / f"eval_ablation_dh_exact_first_{suffix}.yaml"
+                done, variant = _launcher(tmp_path, variant_config)
                 assert done.returncode == 0, done.stderr
                 assert {model, samples, "BASENAME|full.json"} <= set(done.stdout.splitlines())
-                variant_output = output.parent / f"ulysses_k12_checkpoint_dh_exact_first_{suffix}_sink16"
-                for ref, row in zip(passes, variant, strict=True):
+                if suffix.startswith("all_on_demand"):
+                    env = {"EVAL_MAIN": "0", "EVAL_LENGTHS": "32k,128k,256k,1m"}
+                    done, four = _launcher(tmp_path, variant_config, env=env)
+                    assert done.returncode == 0 and four[1:] == variant, done.stderr
+                    variant = four
+                variant_tag = f"{suffix}_tau4" if suffix.endswith("_capped_log") else suffix
+                variant_output = output.parent / f"ulysses_k12_checkpoint_dh_exact_first_{variant_tag}_sink16"
+                for ref, row in zip(rows, variant, strict=True):
                     assert Path(row[0]) == variant_output / Path(ref[0]).name
                     assert row[1:-1] == ref[1:-1]
                     assert flags(row) == flags(ref) | changes

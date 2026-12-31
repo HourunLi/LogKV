@@ -77,6 +77,8 @@ def _reference_pack(cache, q, k, v, plan):
     ("dh_exact_first", False, 25, [2, 3, 4, 25]),
     ("dh_exact_first_all_on_demand", False, 25, [2, 3, 4, 25]),
     ("dh_exact_first_all_on_demand", True, 25, [1] * 4),
+    ("dh_exact_first_all_on_demand_soft_log", False, 25, [2**.5, 3**.5, 2, 5]),
+    ("dh_exact_first_all_on_demand_capped_log", False, 25, [2, 3, 4, 4]),
     ("dh_exact_first", True, 25, [1] * 4),
     ("dh_exact_first_capped_log", False, 25, [2, 3, 4, 4]),
     ("dh_exact_first_soft_log", False, 25, [2**.5, 3**.5, 2, 5]),
