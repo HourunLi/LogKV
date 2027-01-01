@@ -448,6 +448,16 @@ Beta 把最老的 2x 行合成 x 行，后续行前移，给新行腾出 x 个�
 正常版后缀为空，其余依次为 `_no_log`、`_soft_log` 和 `_capped_log_tau4`。
 对照仍写入 `evaluate/ulysses_k12_checkpoint_dh_exact_first_sink16/long<长度>/`。
 
+### 128K 全层按需 DH w/o CPT
+
+该入口固定使用 A6 的 Qwen3-8B-Base 权重和分词器，忽略 `EVAL_CHECKPOINT_DIR` 和 `EVAL_TOKENIZER_DIR`。
+与全层按需标准版的 128K 结果配对比较，保留 `log(w)`、K24、B′=356、P2048（含 16 个 sink）和每个子任务 100 条的上限。
+只运行 128K 长任务和 RULER，结果写入 `ckpt-logKV/qwen8b-base/evaluate/ulysses_base_dh_exact_first_all_on_demand_without_cpt_sink16/long128k/`。
+
+```bash
+EVAL_MAIN=0 EVAL_LENGTHS=128k bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand_without_cpt.yaml
+```
+
 ## 常驻 KV 字节压缩率
 
 每档评测在分配缓存后计算一次。分子 (C) 是单设备上所有层实际注册的缓存 buffer 字节数，

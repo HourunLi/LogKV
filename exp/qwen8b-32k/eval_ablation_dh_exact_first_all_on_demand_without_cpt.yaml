@@ -1,0 +1,9 @@
+config: eval_ablation_dh_exact_first_all_on_demand.yaml
+eval_lengths: [128k]
+save_path: null
+eval_checkpoint_fallback_dir: null
+eval_pin_model_paths: true
+checkpoint_dir: &base /home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base/
+tokenizer_dir: *base
+eval_tag: ulysses_base_dh_exact_first_all_on_demand_without_cpt_sink16
+output_path: /home/ma-user/work/bucket-pangu-green/lihourun/ckpt-logKV/qwen8b-base/evaluate/ulysses_base_dh_exact_first_all_on_demand_without_cpt_sink16

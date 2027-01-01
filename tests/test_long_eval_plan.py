@@ -327,9 +327,10 @@ def test_alpha_swap_evaluations_keep_all_six_alpha_f_passes(tmp_path):
             assert option in row[-1]
 
 
-def test_a6_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path):
-    parent = ROOT / "exp/qwen8b-32k/eval_ablation_a6_without_cpt.yaml"
-    config = tmp_path / "a6.yaml"
+@pytest.mark.parametrize("mode,pass_count", [("a6", 7), ("dh_exact_first_all_on_demand", 1)])
+def test_without_cpt_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path, mode, pass_count):
+    parent = ROOT / f"exp/qwen8b-32k/eval_ablation_{mode}_without_cpt.yaml"
+    config = tmp_path / "without_cpt.yaml"
     base = tmp_path / "base"
     step = base / "step_002000"
     step.mkdir(parents=True)
@@ -340,8 +341,24 @@ def test_a6_pins_base_weights_and_tokenizer_despite_cpt_environment(tmp_path):
         if available:
             (base / "lit_model.pth").touch()
         done, passes = _launcher(tmp_path, config, env)
-        assert done.returncode == 0 and len(passes) == 7, done.stderr
+        assert done.returncode == 0 and len(passes) == pass_count, done.stderr
         assert f"MODEL|{base}|{base}|{available}" in done.stdout.splitlines()
+
+
+def test_all_on_demand_without_cpt_matches_128k_only(tmp_path):
+    configs = ROOT / "exp/qwen8b-32k"
+    mode = "dh_exact_first_all_on_demand"
+    done, reference = _launcher(tmp_path, configs / f"eval_ablation_{mode}.yaml", env={"EVAL_LENGTHS": "128k"})
+    assert done.returncode == 0, done.stderr
+    ref, = reference
+    done, rows = _launcher(tmp_path, configs / f"eval_ablation_{mode}_without_cpt.yaml")
+    assert done.returncode == 0, done.stderr
+    base = "/home/ma-user/work/bucket-pangu-green/lihourun/checkpoints/Qwen/Qwen3-8B-Base/"
+    assert f"MODEL|{base}|{base}|" in done.stdout
+    assert "SAMPLES|unset|unset" in done.stdout.splitlines()
+    row, = rows
+    assert Path(row[0]).parts[-4:] == ("qwen8b-base", "evaluate", f"ulysses_base_{mode}_without_cpt_sink16", "long128k")
+    assert row[1:] == ref[1:]
 
 
 def test_p3_256k_budget_sweep_only_runs_niah8_and_aggregation(tmp_path):
