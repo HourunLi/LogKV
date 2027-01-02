@@ -1,4 +1,4 @@
-"""Exercise the 64K runner with the real YAML and synthetic RULER results."""
+"""Exercise the efficiency runner with the real YAML and synthetic RULER results."""
 import json
 import os
 import shutil
@@ -7,24 +7,34 @@ import sys
 
 import pytest
 
-from test_long_eval_plan import ROOT, _launcher, plan_module
+from test_long_eval_plan import ROOT, _launcher, _overrides, plan_module
 
 
-def test_flush4k_launch(tmp_path):
+@pytest.mark.parametrize("length,width", [(65536, "354"), (262144, "357")])
+def test_flush4k_launch(tmp_path, length, width):
     launches = []
+    env = dict(EVAL_MAIN="0", EVAL_LENGTHS=f"{length // 1024}k", EVAL_SUITES="ruler", LIMIT="2")
     for name, size in (("eval_ablation_dh_exact_first_all_on_demand", "2048"), ("eval_dh_on_demand_flush4k", "4096")):
-        done, passes = _launcher(tmp_path, ROOT / "exp/qwen8b-32k" / f"{name}.yaml",
-                                 env=dict(EVAL_MAIN="0", EVAL_LENGTHS="64k", EVAL_SUITES="ruler", LIMIT="2"))
+        done, passes = _launcher(tmp_path, ROOT / "exp/qwen8b-32k" / f"{name}.yaml", env=env)
         assert done.returncode == 0, done.stderr
         (entry,) = passes
-        assert entry[3].split(",") == plan_module.RULER and entry[4] == "[65536]"
+        assert entry[3].split(",") == plan_module.ruler_tasks(length) and entry[4] == f"[{length}]"
+        assert _overrides(entry[1])["rope_adjustments"]["factor"] == length // 32768
+        assert _overrides(entry[1])["block_size"] == length + 1024 and entry[1].endswith("--limit 2")
         args = entry[-1].split()
         flags = dict(zip(args[::2], args[1::2], strict=True))
         for k in ("recent_size", "prefill_block", "semantic_flush_granularity"):
             assert flags.pop("--log_kv_" + k) == size
         assert flags["--log_kv_alpha_exact_tokens"] == "2048"
+        assert flags["--log_kv_B_prime"] == width and flags["--log_kv_sink_tokens"] == "16"
+        assert flags["--eval_prefill_chunk"] == "32768" and flags["--ulysses_size"] == "1"
         launches.append((entry[1:-1], flags))
     assert launches[0] == launches[1]
+    if length == 262144:
+        done, passes = _launcher(tmp_path, ROOT / "exp/qwen8b-32k/eval_full_dense.yaml", env=env)
+        assert done.returncode == 0, done.stderr
+        (dense,) = passes
+        assert dense[1:-1] == launches[0][0] and "--log_kv_dense_mode true" in dense[-1]
 
 
 @pytest.mark.parametrize("mode,failure", [
@@ -58,30 +68,8 @@ mkdir -p "$EVAL_OUTPUT_ROOT/long64k/niah"
 cp "$arm.json" "$EVAL_OUTPUT_ROOT/long64k/niah/eval_results.json"
 if [[ $arm == kernels && $FAILURE == worker ]]; then exit 7; fi
 """)
-    fast = ["LOGKV_" + k for k in ("EVAL_SHARED_POS", "PREFILL_PAGE_PLAN", "ALPHA_PREFETCH_K_ONLY",
-                                    "FUSED_LADDER_READ", "FUSED_LADDER_MOVE", "DECODE_GQA")]
-    kernels = ["LOGKV_DIRECT_PAGE_PACK", "LOGKV_FUSED_LADDER_STORE", "LOGKV_FUSED_DECODE_REDUCE"]
     for arm in ("fast", "kernels", "flush4k"):
-        active = [] if arm == "fast" else kernels
-        size = 4096 if arm == "flush4k" else 2048
-        flags = fast + active + (["LOGKV_COMPACT_RECENT"] if arm == "flush4k" else [])
-        rows, samples, means = [], {}, {}
-        for task in plan_module.RULER:
-            changed = arm == "flush4k" and task == "ruler_vt"
-            samples[task] = [dict(doc_id=i, target_hash="abc", **{"65536": float(changed and i)}) for i in range(2)]
-            means[task] = {"65536,none": float(changed) / 2}
-            for i in (0, 1):
-                rows.append(dict(sample_id=f"rank0|task={task}|doc={i}", rank=0, prompt_len=65000, generated_tokens=3,
-                                 decode_tokens=2, prefill_time_s=2 if i else 500, decode_time_s=.1,
-                                 peak_memory_allocated_bytes=2**30, generated_token_sha256=("d" if changed and i else "c") * 64,
-                                 prompt_token_sha256=("b" if changed and failure == "prompt" else "a") * 64))
-        report = dict(launched_logkv_kernels=[] if failure == "kernel" else active,
-                      requested_logkv_optimizations=flags, generate_until=rows)
-        data = dict(log_kv_ablation="dh_exact_first_all_on_demand", log_kv_B_prime=354, log_kv_recent_size=size,
-                    log_kv_prefill_block=size, log_kv_semantic_flush_granularity=size, ulysses_size=1,
-                    metadata={"max_seq_lengths": [65536]}, cache_budget={"persistent_cache_bytes": 3984536448},
-                    inference_metrics=report, results=dict(samples=samples, results=means))
-        (tmp_path / f"{arm}.json").write_text(json.dumps(data))
+        (tmp_path / f"{arm}.json").write_text(json.dumps(_result(arm, 65536, failure)))
     parallel = tmp_path / "results/tune_parallel_n2"
     if failure == "stale":
         prior = parallel / "kernels/long64k/niah/eval_results.json"
@@ -111,3 +99,127 @@ if [[ $arm == kernels && $FAILURE == worker ]]; then exit 7; fi
         assert done.returncode == 0, done.stderr
         assert "flush4k 13 1.00000 3.71089 2.00000 32500.00 50.00000 26" in done.stdout
         assert "fast->flush4k 1 1 0 +3.85 1.000x 1.000x 24 1.000x" in done.stdout
+
+
+def _result(arm, length, failure=""):
+    external = arm in ("chunkkv", "kvzip")
+    rows, samples, means = [], {}, {}
+    for task in plan_module.ruler_tasks(length):
+        changed = arm == "flush4k" and task == "ruler_vt"
+        samples[task] = [dict(doc_id=i, target_hash="abc", prompt_hash=task + str(i),
+                              **{str(length): float(changed and i)}) for i in range(2)]
+        means[task] = {f"{length},none": float(changed) / 2}
+        for i in (0, 1):
+            row = dict(sample_id=f"rank0|task={task}|doc={i}", rank=0, prompt_len=length - 536, generated_tokens=3,
+                       decode_tokens=2, prefill_time_s=2 if i else 500, decode_time_s=.1,
+                       peak_memory_allocated_bytes=2**30 if i else 2**31)
+            if not external:
+                row.update(generated_token_sha256=("d" if changed and i else "c") * 64,
+                           prompt_token_sha256=("b" if changed and failure == "prompt" else "a") * 64)
+            rows.append(row)
+    budget = dict(dense_reference_window_tokens=length + 1024,
+                  persistent_cache_bytes=3984536448 if length == 65536 else 5475040128)
+    report = dict(generate_until=rows, world_size=1, inference_mlp_chunk_size=2048)
+    data = dict(metadata={"max_seq_lengths": [length]}, checkpoint_dir="Base", cache_budget=budget,
+                inference_metrics=report, results=dict(samples=samples, results=means))
+    if external:
+        stage = dict(limit=2, config_overrides=dict(rope_adjustments=dict(factor=8), block_size=263168))
+        data.update(model_backend=arm, resolved_eval={"stage": stage})
+        if arm == "chunkkv":
+            budget.update(method="ChunkKV", query_visibility="query_agnostic", reference_logkv_bytes=5475040128,
+                          persistent_cache_bytes=5474949408)
+        else:
+            budget.update(method="KVzip", reference_logkv_bytes=5474874240, persistent_cache_bytes=5474746368)
+        return data
+    data.update(ulysses_size=1, log_kv_dense_mode=arm == "fullkv")
+    if arm == "fullkv":
+        budget["persistent_cache_bytes"] = 38805700608
+        report.update(launched_logkv_kernels=[], requested_logkv_optimizations=[])
+        return dict(data, eval_prefill_chunk=2048)
+    fast = ["LOGKV_" + k for k in ("EVAL_SHARED_POS", "PREFILL_PAGE_PLAN", "ALPHA_PREFETCH_K_ONLY",
+                                   "FUSED_LADDER_READ", "FUSED_LADDER_MOVE", "DECODE_GQA")]
+    active = [] if arm == "fast" else ["LOGKV_DIRECT_PAGE_PACK", "LOGKV_FUSED_LADDER_STORE", "LOGKV_FUSED_DECODE_REDUCE"]
+    size = 4096 if arm == "flush4k" else 2048
+    flags = fast + active + (["LOGKV_COMPACT_RECENT"] if arm == "flush4k" else [])
+    report.update(launched_logkv_kernels=[] if failure == "kernel" else active, requested_logkv_optimizations=flags)
+    data.update(checkpoint_dir="DH", log_kv_ablation="dh_exact_first_all_on_demand",
+                log_kv_B_prime=354 if length == 65536 else 357, eval_prefill_chunk=32768, log_kv_recent_size=size,
+                log_kv_prefill_block=size, log_kv_semantic_flush_granularity=size, log_kv_sink_tokens=16,
+                log_kv_alpha_exact_tokens=2048)
+    return data
+
+
+def test_compare_256k(tmp_path):
+    script = (ROOT / "eval_64k_fast.sh").read_text()
+    (tmp_path / "run.sh").write_text(script.replace(
+        "/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/256k/compare_n2", "$PWD/results"))
+    shutil.copy(ROOT / "long_eval_plan.py", tmp_path)
+    arms = ("fullkv", "chunkkv", "kvzip", "kernels", "flush4k")
+    for arm in arms:
+        (tmp_path / f"{arm}.json").write_text(json.dumps(_result(arm, 262144)))
+    launcher = """set -eu
+arm=$(basename "$EVAL_OUTPUT_ROOT")
+folder="$EVAL_OUTPUT_ROOT"
+[[ $GPUS_PER_NODE == 1 && $MA_NUM_GPUS == 1 && $MA_NUM_HOSTS == 1 && $LIMIT == 2 ]]
+[[ $EVAL_LENGTHS == 256k && $EVAL_SUITES == ruler && $EVAL_MAIN == 0 && $EVAL_OVERWRITE == 1 ]]
+[[ -z ${LOGKV_PREFILL_PROFILE_DIR-} && $LOGKV_EVAL_TOKEN_HASH == 1 ]]
+[[ -z ${EVAL_CHECKPOINT_DIR-} && -z ${EVAL_TOKENIZER_DIR-} ]]
+case "$arm" in
+    fullkv) [[ $1 == */eval_full_dense.yaml && $LOGKV_EVAL_FAST == 0 ]] ;;
+    chunkkv)
+        [[ $PWD == "$BASELINE_ROOT/chunkKV" && $* == "--model-size 8b --no-main --yarn-mode per_length --logkv-budget-result $BASELINE_ROOT/results/dh-budget-256k.json --lengths 256k --suites ruler --limit 2 --long-limit 2 --output $folder" ]]
+        folder+=/query_agnostic/matched-dh-budget-256k ;;
+    kvzip) [[ $PWD == "$BASELINE_ROOT/KVzip" && $* == "configs/kvzip_8b.yaml --lengths 256k --suites ruler --limit 2 --long-limit 2 --output $folder" ]] ;;
+    kernels) [[ $1 == */eval_ablation_dh_exact_first_all_on_demand.yaml && $LOGKV_COMPACT_RECENT == 0 && $LOGKV_DIRECT_PAGE_PACK == 1 ]] ;;
+    flush4k) [[ $1 == */eval_dh_on_demand_flush4k.yaml && $LOGKV_COMPACT_RECENT == 1 && $LOGKV_DIRECT_PAGE_PACK == 1 ]] ;;
+esac
+echo "$CUDA_VISIBLE_DEVICES $MAIN_EVAL_MASTER_PORT $NIAH_EVAL_MASTER_PORT" > "$BASELINE_ROOT/$arm.started"
+mkdir -p "$folder/long256k/niah"
+cp "$BASELINE_ROOT/$arm.json" "$folder/long256k/niah/eval_results.json"
+"""
+    for name in ("eval.sh", "chunkKV/majob.sh", "KVzip/majob.sh"):
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(launcher)
+    env = dict(os.environ, PYTHON_BIN=sys.executable, BASELINE_ROOT=str(tmp_path), MA_NUM_GPUS="8",
+               LOGKV_PREFILL_PROFILE_DIR="bad", EVAL_CHECKPOINT_DIR="wrong", EVAL_TOKENIZER_DIR="wrong",
+               LOGKV_DIRECT_PAGE_PACK="0")
+
+    def run(mode):
+        return subprocess.run(["bash", "run.sh", mode], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
+
+    done = run("--compare-256k")
+    assert done.returncode == 0, (done, [(p.name, p.read_text()) for p in (tmp_path / "results").glob("*.log")])
+    for i, arm in enumerate(arms):
+        assert (tmp_path / f"{arm}.started").read_text().split() == [str(i), str(29620 + 2 * i), str(29621 + 2 * i)]
+    root = tmp_path / "results"
+    assert json.loads((root / "dh-budget-256k.json").read_text())["cache_budget"] == {
+        "dense_reference_window_tokens": 263168, "dense_persistent_cache_bytes": 38805700608,
+        "persistent_cache_bytes": 5475040128}
+    assert "Matched 24 prompts" in done.stdout and "Mean12" in done.stdout and "SQuAD" not in done.stdout
+    assert "CPT (kernels, flush4k) DH" in done.stdout and "Base (fullkv, chunkkv, kvzip)" in done.stdout
+    assert "fullkv 12 1.00000 36.14062 2.00000 130804.00 50.00000 24" in done.stdout
+    assert "kernels->flush4k 1 1 0 +4.17 1.000x 1.000x 22 1.000x" in done.stdout
+    env["BASELINE_ROOT"] = "missing"
+    replay = run("--report-256k")
+    assert replay.returncode == 0 and done.stdout.endswith(replay.stdout)
+    kernels = root / "kernels/long256k/niah/eval_results.json"
+    kernels.write_text(json.dumps(dict(_result("kernels", 262144), checkpoint_dir="Base")))
+    assert "expected CPT weights" in run("--report-256k").stderr
+    shutil.copy(tmp_path / "kernels.json", kernels)
+    path = root / "kvzip/long256k/niah/eval_results.json"
+    for failure in ("prompt", "budget", "missing"):
+        bad = _result("kvzip", 262144)
+        if failure == "prompt":
+            bad["results"]["samples"]["ruler_vt"][0]["prompt_hash"] = "other"
+        elif failure == "budget":
+            bad["cache_budget"]["persistent_cache_bytes"] += 1
+        else:
+            bad["inference_metrics"]["generate_until"].pop()
+        path.write_text(json.dumps(bad))
+        invalid = run("--report-256k")
+        assert invalid.returncode and "Peak_GiB" not in invalid.stdout
+    env["BASELINE_ROOT"] = str(tmp_path)
+    stale = run("--compare-256k")
+    assert stale.returncode and "fullkv on GPU 0 failed" in stale.stderr
+    assert "Incomplete 256K run" in run("--report-256k").stderr

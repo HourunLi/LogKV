@@ -5,6 +5,9 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 arms=(fast compact)
 limit=2
 parallel=0
+length=64k
+gpus=(5 6 7)
+port_base=29612
 root=/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/64k/logkv_ab
 if (( $# == 1 )) && [[ $1 == --with-ref ]]; then
     arms=(ref fast compact)
@@ -17,8 +20,20 @@ elif (( $# == 1 || $# == 2 )) && [[ ( $1 == --tune || $1 == --tune-parallel ) &&
     else
         root="$root/tune_n$limit"
     fi
+elif (( $# == 1 )) && [[ $1 == --compare-256k || $1 == --report-256k ]]; then
+    arms=(fullkv chunkkv kvzip kernels flush4k)
+    length=256k
+    root=/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/256k/compare_n2
+    if [[ $1 == --compare-256k ]]; then
+        parallel=1
+        gpus=(0 1 2 3 4)
+        port_base=29620
+        baselines=${BASELINE_ROOT:-/data/lihourun/baselineForLogKV}
+        # Use the configured weights even if a previous evaluation exported overrides.
+        unset "${!LOGKV_@}" EVAL_RESULT_BASENAME EVAL_CHECKPOINT_DIR EVAL_TOKENIZER_DIR
+    fi
 elif (( $# )); then
-    echo "Usage: $0 [--with-ref | {--tune|--tune-parallel} [samples-per-task: 2..100]]" >&2
+    echo "Usage: $0 [--with-ref | {--tune|--tune-parallel} [samples-per-task: 2..100] | --compare-256k | --report-256k]" >&2
     exit 2
 fi
 
@@ -30,7 +45,9 @@ unset "${flags[@]}" LOGKV_PREFILL_PROFILE_DIR DIAG_ARGS
 
 run_arm() {
     local arm=$1 gpu=$2 port=$3 tag=$4 result old fast compact config flag
-    result="$root/$arm/long64k/niah/eval_results.json"
+    local folder="$root/$arm" cmd=(bash eval.sh)
+    if [[ $arm == chunkkv ]]; then folder+=/query_agnostic/matched-dh-budget-256k; fi
+    result="$folder/long$length/niah/eval_results.json"
     old=""
     if [[ -f "$result" ]]; then old=$(cksum < "$result"); fi
     fast=1
@@ -46,15 +63,35 @@ run_arm() {
         compact=1
         config=exp/qwen8b-32k/eval_dh_on_demand_flush4k.yaml
     fi
-    echo "===== 64K RULER $arm ====="
+    echo "===== ${length%k}K RULER $arm ====="
+    if [[ $length == 256k ]]; then
+        export MA_NUM_GPUS=1 NPROC_PER_NODE=1 MASTER_PORT="$port" EVAL_MASTER_PORT=$((port + 1))
+        case "$arm" in
+            fullkv)
+                fast=0
+                config=exp/qwen8b-32k/eval_full_dense.yaml ;;
+            chunkkv)
+                cd "$baselines/chunkKV"
+                cmd=(bash majob.sh --model-size 8b --no-main --yarn-mode per_length
+                     --logkv-budget-result "$root/dh-budget-256k.json") ;;
+            kvzip)
+                cd "$baselines/KVzip"
+                cmd=(bash majob.sh configs/kvzip_8b.yaml) ;;
+        esac
+    fi
+    if [[ $arm == chunkkv || $arm == kvzip ]]; then
+        cmd+=(--lengths 256k --suites ruler --limit "$limit" --long-limit "$limit" --output "$root/$arm")
+    else
+        cmd+=("$config")
+    fi
     CUDA_VISIBLE_DEVICES="$gpu" GPUS_PER_NODE=1 MA_NUM_HOSTS=1 LITGPT_EXPECTED_WORLD_SIZE=1 \
         MAIN_EVAL_MASTER_PORT="$port" NIAH_EVAL_MASTER_PORT=$((port + 1)) \
         MAIN_ONLY=0 NIAH_ONLY=0 YARN_MODE=per_length LOGKV_EVAL_MLP_CHUNK=2048 \
-        EVAL_MAIN=0 EVAL_LENGTHS=64k EVAL_SUITES=ruler LIMIT="$limit" \
+        EVAL_MAIN=0 EVAL_LENGTHS="$length" EVAL_SUITES=ruler LIMIT="$limit" \
         LOGKV_ROUTE_OVERLAP=0 LOGKV_EVAL_FAST="$fast" LOGKV_COMPACT_RECENT="$compact" \
-        LOGKV_EVAL_TOKEN_HASH=1 EVAL_OVERWRITE=1 EVAL_BARRIER_TAG="eff_dh_64k_$tag" \
+        LOGKV_EVAL_TOKEN_HASH=1 EVAL_OVERWRITE=1 EVAL_BARRIER_TAG="eff_dh_${length}_$tag" \
         EVAL_OUTPUT_ROOT="$root/$arm" \
-        bash eval.sh "$config"
+        "${cmd[@]}"
     if [[ ! -s "$result" || "$old" == "$(cksum < "$result")" ]]; then
         echo "STOP $arm: missing or unchanged $result" >&2
         exit 1
@@ -63,15 +100,22 @@ run_arm() {
 
 if (( parallel )); then
     mkdir -p "$root"
+    if [[ $length == 256k ]]; then
+        # Invalidate the previous run before any arm can overwrite its files.
+        echo running > "$root/launch.status"
+        for entry in "$baselines/chunkKV/majob.sh" "$baselines/KVzip/majob.sh"; do
+            if [[ ! -f $entry ]]; then echo "Missing $entry. Check BASELINE_ROOT." >&2; exit 2; fi
+        done
+        printf '%s\n' '{"cache_budget":{"dense_reference_window_tokens":263168,"dense_persistent_cache_bytes":38805700608,"persistent_cache_bytes":5475040128}}' > "$root/dh-budget-256k.json"
+    fi
     # Give each job a process group so an interrupt also reaches eval.sh and torchrun.
     set -m
     trap 'for pid in $(jobs -p); do kill -TERM -- "-$pid" 2>/dev/null || :; done; wait; exit 130' INT TERM HUP
-    gpus=(5 6 7)
     for i in "${!arms[@]}"; do
         gpu=${gpus[i]}
         arm=${arms[i]}
         echo "GPU $gpu $arm  $root/$arm.log"
-        run_arm "$arm" "$gpu" "$((29612 + 2 * i))" "parallel_$arm" > "$root/$arm.log" 2>&1 &
+        run_arm "$arm" "$gpu" "$((port_base + 2 * i))" "parallel_$arm" > "$root/$arm.log" 2>&1 &
         pids[i]=$!
     done
     status=0
@@ -85,6 +129,12 @@ if (( parallel )); then
     trap - INT TERM HUP
     set +m
     if (( status )); then exit "$status"; fi
+    if [[ $length == 256k ]]; then echo complete > "$root/launch.status"; fi
+elif [[ $length == 256k ]]; then
+    if [[ ! -f $root/launch.status || $(<"$root/launch.status") != complete ]]; then
+        echo "Incomplete 256K run. Check $root/*.log and rerun --compare-256k." >&2
+        exit 1
+    fi
 else
     for arm in "${arms[@]}"; do run_arm "$arm" 0 29610 "$arm"; done
 fi
@@ -101,65 +151,113 @@ if not __debug__:
 root, limit, flags, kernels, *arms = sys.argv[1:]
 limit = int(limit)
 tune = "kernels" in arms
+compare = "fullkv" in arms
+length = 262144 if compare else 65536
+label = f"{length // 1024}K"
 if tune:
-    from long_eval_plan import RULER
+    from long_eval_plan import ruler_tasks
+    tasks = ruler_tasks(length)
 
 def ruler_scores(results, rows):
     values = {}
-    for task in RULER:
+    for task in tasks:
         samples = results["samples"][task]
         for sample in samples:
             key = task, sample["doc_id"]
             assert key in rows and key not in values and sample.get("filter", "none") == "none", key
-            score = sample["65536"]
+            score = sample[str(length)]
             assert 0 <= score <= 1 and sample["target_hash"], key
-            values[key] = (sample["target_hash"], score)
-        mean = sum(s["65536"] for s in samples) / limit
-        assert math.isclose(mean, results["results"][task]["65536,none"], abs_tol=1e-6), task
+            if compare:
+                assert sample["prompt_hash"], key
+            values[key] = (sample["target_hash"], sample.get("prompt_hash"), score)
+        mean = sum(s[str(length)] for s in samples) / limit
+        assert math.isclose(mean, results["results"][task][f"{length},none"], abs_tol=1e-6), task
     assert values.keys() == rows.keys(), "Incomplete RULER scores"
     return values
+
+def check_256k(arm, d, budget):
+    assert d["inference_metrics"]["world_size"] == 1, arm
+    assert d["inference_metrics"]["inference_mlp_chunk_size"] == 2048, arm
+    assert budget["dense_reference_window_tokens"] == length + 1024, arm
+    dh_bytes = 5475040128
+    if arm == "fullkv":
+        assert d["log_kv_dense_mode"] and d["eval_prefill_chunk"] == 2048, arm
+        return (length + 1024) * 36 * 4096
+    if arm in ("chunkkv", "kvzip"):
+        assert d["model_backend"].lower() == arm and budget["method"].lower() == arm, arm
+        stage = d["resolved_eval"]["stage"]
+        assert stage["config_overrides"]["rope_adjustments"]["factor"] == 8, arm
+        assert stage["limit"] == limit and stage["config_overrides"]["block_size"] == length + 1024, arm
+        assert Path(d["checkpoint_dir"]).resolve() == base_checkpoint, (arm, "base weights")
+        if arm == "chunkkv":
+            assert budget["query_visibility"] == "query_agnostic", arm
+        # The native KVzip ceiling predates the DH sink. Both methods allocate whole slots.
+        target = dh_bytes if arm == "chunkkv" else 5474874240
+        entry = 36 * (4104 if arm == "chunkkv" else 4096)
+        assert budget["reference_logkv_bytes"] == target, (arm, "target bytes")
+        return target // entry * entry
+    assert not d["log_kv_dense_mode"] and d["eval_prefill_chunk"] == 32768, arm
+    assert d["log_kv_sink_tokens"] == 16 and d["log_kv_alpha_exact_tokens"] == 2048, arm
+    assert Path(d["checkpoint_dir"]).resolve() != base_checkpoint, (arm, "expected CPT weights")
+    return dh_bytes
 
 summaries = {}
 quality = {}
 generations = {}
+first_config = None
 for arm in arms:
-    path = Path(root) / arm / "long64k/niah/eval_results.json"
-    d = json.loads(path.read_text())
+    external = arm in ("chunkkv", "kvzip")
+    path = Path(root) / arm
+    if arm == "chunkkv":
+        path /= "query_agnostic/matched-dh-budget-256k"
+    d = json.loads((path / f"long{label.lower()}/niah/eval_results.json").read_text())
     m = d["inference_metrics"]
-    expected = set() if arm == "ref" else set(flags.split())
-    if arm in ("compact", "flush4k"):
-        expected.add("LOGKV_COMPACT_RECENT")
-    enabled = set(kernels.split()) if arm in ("kernels", "flush4k") else set()
-    expected.update(enabled)
-    assert set(m["requested_logkv_optimizations"]) == expected, (arm, "flags")
-    if tune:
-        actual = set(m["launched_logkv_kernels"])
-        assert actual == enabled, (arm, "kernel dispatch mismatch", actual ^ enabled)
-    assert d["log_kv_ablation"] == "dh_exact_first_all_on_demand" and d["log_kv_B_prime"] == 354, arm
-    assert d["ulysses_size"] == 1, arm
-    fields = ("checkpoint_dir", "benchmark", "metadata", "inference_mlp_chunk_size", "eval_prefill_chunk", "git_commit", "git_dirty")
-    config = {k: v for k, v in d.items() if k in fields or k.startswith("log_kv_")}
-    for k in ("log_kv_recent_size", "log_kv_prefill_block", "log_kv_semantic_flush_granularity"):
-        assert config.pop(k) == (4096 if arm == "flush4k" else 2048), (arm, k)
-    kv = d["cache_budget"]["persistent_cache_bytes"]
-    assert kv == 3984536448 - (453574656 if arm == "compact" else 0), (arm, "KV bytes", kv)
+    if not external:
+        assert d["ulysses_size"] == 1, arm
+        expected = set() if arm in ("ref", "fullkv") else set(flags.split())
+        if arm in ("compact", "flush4k"):
+            expected.add("LOGKV_COMPACT_RECENT")
+        enabled = set(kernels.split()) if arm in ("kernels", "flush4k") else set()
+        expected.update(enabled)
+        assert set(m["requested_logkv_optimizations"]) == expected, (arm, "flags")
+        if tune:
+            actual = set(m["launched_logkv_kernels"])
+            assert actual == enabled, (arm, "kernel dispatch mismatch", actual ^ enabled)
+    if arm == "fullkv":
+        base_checkpoint = Path(d["checkpoint_dir"]).resolve()
+    elif not external:
+        assert d["log_kv_ablation"] == "dh_exact_first_all_on_demand", arm
+        assert d["log_kv_B_prime"] == (357 if compare else 354), arm
+        fields = ("checkpoint_dir", "benchmark", "metadata", "inference_mlp_chunk_size", "eval_prefill_chunk", "git_commit", "git_dirty")
+        config = {k: v for k, v in d.items() if k in fields or k.startswith("log_kv_")}
+        for k in ("log_kv_recent_size", "log_kv_prefill_block", "log_kv_semantic_flush_granularity"):
+            assert config.pop(k) == (4096 if arm == "flush4k" else 2048), (arm, k)
+        if first_config is None:
+            first_config = config
+        assert config == first_config, (arm, "configuration or version differs")
+    budget = d["cache_budget"]
+    kv = budget["persistent_cache_bytes"]
+    expected_kv = check_256k(arm, d, budget) if compare else 3984536448 - (453574656 if arm == "compact" else 0)
+    assert kv == expected_kv, (arm, "KV bytes", kv, expected_kv)
     rows = {}
     for r in m["generate_until"]:
         parts = dict(s.split("=", 1) for s in r["sample_id"].split("|") if "=" in s)
         key = parts["task"], int(parts["doc"])
         assert key not in rows and r["rank"] == 0, (arm, key)
         assert r["decode_tokens"] == max(0, r["generated_tokens"] - 1), (arm, key)
-        for k in ("prompt_token_sha256", "generated_token_sha256"):
-            assert re.fullmatch("[0-9a-f]{64}", r[k]), (arm, key, k)
+        if not external:
+            for k in ("prompt_token_sha256", "generated_token_sha256"):
+                assert re.fullmatch("[0-9a-f]{64}", r[k]), (arm, key, k)
         rows[key] = r
-    tasks = {task for task, doc in rows}
-    assert len(tasks) == 13 and set(rows) == {(t, i) for t in tasks for i in range(limit)}, arm
+    if not tune:
+        tasks = {task for task, doc in rows}
+        assert len(tasks) == 13, arm
+    assert set(rows) == {(t, i) for t in tasks for i in range(limit)}, (arm, "sample IDs")
     if arm == arms[0]:
-        first_config, first_rows = config, rows
+        first_rows = rows
     else:
-        assert config == first_config, (arm, "configuration or version differs")
         assert rows.keys() == first_rows.keys(), (arm, "sample IDs")
-        checks = ("prompt_len", "prompt_token_sha256")
+        checks = ("prompt_len",) if external else ("prompt_len", "prompt_token_sha256")
         if not tune:
             checks += ("generated_tokens", "generated_token_sha256", "decode_tokens")
         for k in checks:
@@ -168,12 +266,12 @@ for arm in arms:
                 raise SystemExit(f"STOP {arm} {k} differs in {bad}")
 
     if tune:
-        assert tasks == set(RULER) and d["metadata"]["max_seq_lengths"] == [65536], arm
+        assert d["metadata"]["max_seq_lengths"] == [length], arm
         scores = ruler_scores(d["results"], rows)
-        if arm == "fast":
-            targets = {key: v[0] for key, v in scores.items()}
-        assert all(targets[k] == v[0] for k, v in scores.items()), (arm, "targets differ")
-        quality[arm] = {k: v[1] for k, v in scores.items()}
+        if arm == arms[0]:
+            identities = {key: v[:2] for key, v in scores.items()}
+        assert all(identities[k] == v[:2] for k, v in scores.items()), (arm, "prompts or targets differ")
+        quality[arm] = {k: v[2] for k, v in scores.items()}
         generations[arm] = rows
         del d["results"]  # Release long raw prompts before reading the next file.
 
@@ -189,24 +287,30 @@ for arm in arms:
     assert all(map(math.isfinite, summaries[arm])), arm
 
 print("Matched", len(rows), "prompts" if tune else "prompts and generated token sequences", "per arm, including warm-up")
-if "ref" not in arms:
+if compare:
+    print("Base (fullkv, chunkkv, kvzip)", base_checkpoint)
+    print("CPT (kernels, flush4k)", first_config["checkpoint_dir"])
+    print("All arms matched prompt hashes, targets and input lengths. Token IDs checked on FullKV and LogKV only.")
+elif "ref" not in arms:
     print("No reference run. Output parity against the original path is unverified.")
 print("Commit", d.get("git_commit"), "dirty", d.get("git_dirty"))
 print("Arm N Peak_GiB KV_GiB TTFT_s Prefill_tok_s Decode_ms_tok Decode_tokens")
 for arm, (peak, kv, ttft, throughput, ms, count) in summaries.items():
     print(f"{arm} {n} {peak:.5f} {kv:.5f} {ttft:.5f} {throughput:.2f} {ms:.5f} {count}")
 if tune:
-    print("RULER 64K scores (%) including warm-up,", limit, "per task. Small runs are only a smoke test.")
-    print("Arm NIAH-8 VT Agg HotpotQA SQuAD Mean13")
-    groups = ("niah_", "ruler_vt", ("ruler_cwe", "ruler_fwe"), "ruler_qa_hotpot", "ruler_qa_squad", "")
+    print(f"RULER {label} scores (%) including warm-up,", limit, "per task. Small runs are only a smoke test.")
+    print("Arm NIAH-8 VT Agg HotpotQA", "Mean12" if compare else "SQuAD Mean13")
+    groups = ("niah_", "ruler_vt", ("ruler_cwe", "ruler_fwe"), "ruler_qa_hotpot")
+    groups += ("",) if compare else ("ruler_qa_squad", "")
     for arm, data in quality.items():
         def mean(prefix):
             vals = [v for (task, _), v in data.items() if task.startswith(prefix)]
             return 100 * sum(vals) / len(vals)
         print(arm, *(f"{mean(k):.2f}" for k in groups))
-    print("Comparison Changed_generations Score_up Score_down Delta_mean13_pp TTFT_speedup Decode_speedup"
+    print(f"Comparison Changed_generations Score_up Score_down Delta_mean{len(tasks)}_pp TTFT_speedup Decode_speedup"
           " Same_output_decode_tokens Same_output_decode_speedup")
-    for a, b in (("fast", "kernels"), ("kernels", "flush4k"), ("fast", "flush4k")):
+    pairs = (("kernels", "flush4k"),) if compare else (("fast", "kernels"), ("kernels", "flush4k"), ("fast", "flush4k"))
+    for a, b in pairs:
         x, y = generations[a], generations[b]
         delta = [quality[b][k] - quality[a][k] for k in x]
         same = [k for k in x if x[k]["generated_token_sha256"] == y[k]["generated_token_sha256"]]

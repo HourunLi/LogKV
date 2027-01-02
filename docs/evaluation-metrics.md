@@ -598,6 +598,36 @@ GPU 数值一致性还需运行相应的 CUDA 测试。
 `Mean13` 为 13 项等权均值，`Score_up` 和 `Score_down` 按逐题分数升降计数，包含部分得分变化。
 生成 token 变化与得分升降分别统计。每任务 2 题只能用来筛查，无法证明精度无损。
 
+### 256K 五组推理效率对照
+
+在 LogKV 仓库根目录运行 `bash eval_64k_fast.sh --compare-256k`。脚本从
+`/data/lihourun/baselineForLogKV` 下的 `chunkKV` 和 `KVzip` 目录分别调用原生 `majob.sh`。
+如两个仓库放在其他位置，可用 `BASELINE_ROOT` 指定共同的父目录。
+该模式按 YAML 选择权重和分词器，忽略终端中已有的 `EVAL_CHECKPOINT_DIR` 和 `EVAL_TOKENIZER_DIR`。
+汇总会打印实际使用的 Base 和 CPT 检查点路径。
+
+| GPU | 组名 | 权重 | 36 层常驻 KV 预期字节数 |
+|---|---|---|---:|
+| 0 | `fullkv` | Qwen3-8B-Base | 38,805,700,608 |
+| 1 | `chunkkv` | Qwen3-8B-Base | 5,474,949,408 |
+| 2 | `kvzip` | Qwen3-8B-Base | 5,474,746,368 |
+| 3 | `kernels` | LogKV CPT，2K 双窗口 | 5,475,040,128 |
+| 4 | `flush4k` | 同一 LogKV CPT，4K 单窗口 | 5,475,040,128 |
+
+五组并行，每卡每次处理一条请求，窗口为 262144 + 1024，YaRN 倍率为 8，MLP 分块为 2048。
+两个 LogKV 组使用 `dh_exact_first_all_on_demand`，每页 357 行，精确池 2048，sink 16。
+ChunkKV 按该字节预算分配整槽，每槽含位置索引。KVzip 采用原生 5,474,874,240 字节上限，
+取整后每层比按 DH 预算分配少 1 槽。汇总中的 `KV_GiB` 取各组 JSON 的实际常驻分配。
+
+256K 的 RULER 共 12 项，含 VT 和 HotpotQA，排除 SQuAD。每项 2 题，第 0 题只用于预热和评分。
+速度和峰值取其余 12 个请求，`Mean12` 按全部 24 题计算。五组核对题号、提示文本哈希、目标答案哈希
+和输入长度，FullKV 与两个 LogKV 组还核对输入 token 哈希。逐题生成变化和相同输出下的解码加速比
+仅比较 `kernels` 与 `flush4k`。小样本得分仅供筛查。
+
+日志和结果固定写入 `/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/256k/compare_n2/`。
+重复运行会覆盖该目录的同名结果，请勿同时启动两轮。五组均成功写入新结果后自动汇总。
+可用 `bash eval_64k_fast.sh --report-256k` 重新核对并打印汇总，无需启动模型。
+
 ## BABILong 32K 回答前缀诊断
 
 在仓库根目录运行 [独立诊断](../unused/babilong_prefix.py)。每张可见 GPU 默认加载一份原始
