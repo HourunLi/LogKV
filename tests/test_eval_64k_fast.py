@@ -102,7 +102,7 @@ if [[ $arm == kernels && $FAILURE == worker ]]; then exit 7; fi
 
 
 def _result(arm, length, failure=""):
-    external = arm in ("chunkkv", "kvzip")
+    external = arm in ("chunkkv", "kvzip", "h2o")
     rows, samples, means = [], {}, {}
     for task in plan_module.ruler_tasks(length):
         changed = arm == "flush4k" and task == "ruler_vt"
@@ -128,6 +128,13 @@ def _result(arm, length, failure=""):
         if arm == "chunkkv":
             budget.update(method="ChunkKV", query_visibility="query_agnostic", reference_logkv_bytes=5475040128,
                           persistent_cache_bytes=5474949408)
+        elif arm == "h2o":
+            data["query_visibility"] = "query_agnostic"
+            data["resolved_eval"]["evaluated_model"] = {"weight_role": "base"}
+            plan = dict(score_dtype="float32", score_slots_per_layer=34808, kv_slots_per_layer=36856,
+                        prefill_chunk_size=2048)
+            budget.update(method="H2O", reference_logkv_bytes=5474874240, persistent_cache_bytes=5474737152,
+                          cache_plan=plan)
         else:
             budget.update(method="KVzip", reference_logkv_bytes=5474874240, persistent_cache_bytes=5474746368)
         return data
@@ -149,13 +156,16 @@ def _result(arm, length, failure=""):
     return data
 
 
-def test_compare_256k(tmp_path):
+ARMS_256K = ("fullkv", "chunkkv", "kvzip", "kernels", "flush4k", "h2o")
+
+
+@pytest.fixture
+def run_256k(tmp_path):
     script = (ROOT / "eval_64k_fast.sh").read_text()
     (tmp_path / "run.sh").write_text(script.replace(
         "/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/256k/compare_n2", "$PWD/results"))
     shutil.copy(ROOT / "long_eval_plan.py", tmp_path)
-    arms = ("fullkv", "chunkkv", "kvzip", "kernels", "flush4k")
-    for arm in arms:
+    for arm in ARMS_256K:
         (tmp_path / f"{arm}.json").write_text(json.dumps(_result(arm, 262144)))
     launcher = """set -eu
 arm=$(basename "$EVAL_OUTPUT_ROOT")
@@ -170,6 +180,10 @@ case "$arm" in
         [[ $PWD == "$BASELINE_ROOT/chunkKV" && $* == "--model-size 8b --no-main --yarn-mode per_length --logkv-budget-result $BASELINE_ROOT/results/dh-budget-256k.json --lengths 256k --suites ruler --limit 2 --long-limit 2 --output $folder" ]]
         folder+=/query_agnostic/matched-dh-budget-256k ;;
     kvzip) [[ $PWD == "$BASELINE_ROOT/KVzip" && $* == "configs/kvzip_8b.yaml --lengths 256k --suites ruler --limit 2 --long-limit 2 --output $folder" ]] ;;
+    h2o)
+        [[ $PWD == "$BASELINE_ROOT/H2O" && $* == "configs/h2o_8b.yaml --lengths 256k --suites ruler --limit 2 --long-limit 2 --output $folder" ]]
+        [[ $CUDA_VISIBLE_DEVICES == 5 && $MAIN_EVAL_MASTER_PORT == 29630 && $NIAH_EVAL_MASTER_PORT == 29631 ]]
+        if [[ ${FAIL_H2O:-0} == 1 ]]; then exit 7; fi ;;
     kernels) [[ $1 == */eval_ablation_dh_exact_first_all_on_demand.yaml && $LOGKV_COMPACT_RECENT == 0 && $LOGKV_DIRECT_PAGE_PACK == 1 ]] ;;
     flush4k) [[ $1 == */eval_dh_on_demand_flush4k.yaml && $LOGKV_COMPACT_RECENT == 1 && $LOGKV_DIRECT_PAGE_PACK == 1 ]] ;;
 esac
@@ -177,35 +191,43 @@ echo "$CUDA_VISIBLE_DEVICES $MAIN_EVAL_MASTER_PORT $NIAH_EVAL_MASTER_PORT" > "$B
 mkdir -p "$folder/long256k/niah"
 cp "$BASELINE_ROOT/$arm.json" "$folder/long256k/niah/eval_results.json"
 """
-    for name in ("eval.sh", "chunkKV/majob.sh", "KVzip/majob.sh"):
+    for name in ("eval.sh", "chunkKV/majob.sh", "KVzip/majob.sh", "H2O/majob.sh"):
         path = tmp_path / name
         path.parent.mkdir(exist_ok=True)
         path.write_text(launcher)
+    (tmp_path / "H2O/configs").mkdir()
+    (tmp_path / "H2O/configs/h2o_8b.yaml").touch()
     env = dict(os.environ, PYTHON_BIN=sys.executable, BASELINE_ROOT=str(tmp_path), MA_NUM_GPUS="8",
                LOGKV_PREFILL_PROFILE_DIR="bad", EVAL_CHECKPOINT_DIR="wrong", EVAL_TOKENIZER_DIR="wrong",
                LOGKV_DIRECT_PAGE_PACK="0")
 
-    def run(mode):
-        return subprocess.run(["bash", "run.sh", mode], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
+    def run(mode, **overrides):
+        return subprocess.run(["bash", "run.sh", mode], cwd=tmp_path, env={**env, **overrides},
+                              capture_output=True, text=True, timeout=20)
 
-    done = run("--compare-256k")
+    return run
+
+
+def test_compare_256k(tmp_path, run_256k):
+    done = run_256k("--compare-256k")
     assert done.returncode == 0, (done, [(p.name, p.read_text()) for p in (tmp_path / "results").glob("*.log")])
-    for i, arm in enumerate(arms):
+    for i, arm in enumerate(ARMS_256K):
         assert (tmp_path / f"{arm}.started").read_text().split() == [str(i), str(29620 + 2 * i), str(29621 + 2 * i)]
     root = tmp_path / "results"
     assert json.loads((root / "dh-budget-256k.json").read_text())["cache_budget"] == {
         "dense_reference_window_tokens": 263168, "dense_persistent_cache_bytes": 38805700608,
         "persistent_cache_bytes": 5475040128}
     assert "Matched 24 prompts" in done.stdout and "Mean12" in done.stdout and "SQuAD" not in done.stdout
-    assert "CPT (kernels, flush4k) DH" in done.stdout and "Base (fullkv, chunkkv, kvzip)" in done.stdout
+    assert "CPT (kernels, flush4k) DH" in done.stdout and "Base (fullkv, chunkkv, kvzip, h2o)" in done.stdout
     assert "fullkv 12 1.00000 36.14062 2.00000 130804.00 50.00000 24" in done.stdout
+    assert "h2o 12 1.00000 5.09875 2.00000 130804.00 50.00000 24" in done.stdout
+    assert "h2o 0.00 0.00 0.00 0.00 0.00" in done.stdout
     assert "kernels->flush4k 1 1 0 +4.17 1.000x 1.000x 22 1.000x" in done.stdout
-    env["BASELINE_ROOT"] = "missing"
-    replay = run("--report-256k")
+    replay = run_256k("--report-256k", BASELINE_ROOT="missing")
     assert replay.returncode == 0 and done.stdout.endswith(replay.stdout)
     kernels = root / "kernels/long256k/niah/eval_results.json"
     kernels.write_text(json.dumps(dict(_result("kernels", 262144), checkpoint_dir="Base")))
-    assert "expected CPT weights" in run("--report-256k").stderr
+    assert "expected CPT weights" in run_256k("--report-256k").stderr
     shutil.copy(tmp_path / "kernels.json", kernels)
     path = root / "kvzip/long256k/niah/eval_results.json"
     for failure in ("prompt", "budget", "missing"):
@@ -217,9 +239,69 @@ cp "$BASELINE_ROOT/$arm.json" "$folder/long256k/niah/eval_results.json"
         else:
             bad["inference_metrics"]["generate_until"].pop()
         path.write_text(json.dumps(bad))
-        invalid = run("--report-256k")
+        invalid = run_256k("--report-256k")
         assert invalid.returncode and "Peak_GiB" not in invalid.stdout
-    env["BASELINE_ROOT"] = str(tmp_path)
-    stale = run("--compare-256k")
+    stale = run_256k("--compare-256k")
     assert stale.returncode and "fullkv on GPU 0 failed" in stale.stderr
-    assert "Incomplete 256K run" in run("--report-256k").stderr
+    assert "Incomplete 256K run" in run_256k("--report-256k").stderr
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_h2o_only_and_retry(tmp_path, run_256k, legacy):
+    root = tmp_path / "results"
+    # An H2O failure must leave all five existing results usable without launching them again.
+    failed = run_256k("--compare-256k", FAIL_H2O="1")
+    assert failed.returncode == 7 and "h2o on GPU 5 failed" in failed.stderr
+    assert "Incomplete H2O run" in run_256k("--report-256k").stderr
+    assert (root / "launch.status").read_text().strip() == "complete"
+    if legacy:
+        (root / "h2o.status").unlink()  # Previously published five-arm runs have no H2O marker.
+        old = run_256k("--report-256k")
+        assert old.returncode == 0 and "fullkv 12 " in old.stdout and "\nh2o " not in old.stdout
+    for name in ("eval.sh", "chunkKV/majob.sh", "KVzip/majob.sh"):
+        (tmp_path / name).unlink()
+    added = run_256k("--h2o-256k")
+    assert added.returncode == 0 and "GPU 5 h2o " in added.stdout and added.stdout.count("GPU ") == 1
+    assert "fullkv 12 " in added.stdout and "h2o 12 " in added.stdout
+    assert added.stdout.endswith(run_256k("--report-256k").stdout)
+    h2o = root / "h2o/long256k/niah/eval_results.json"
+    other = _result("h2o", 262144)
+    other["results"]["samples"]["ruler_vt"][0]["prompt_hash"] = "other"
+    h2o.write_text(json.dumps(other))
+    mismatch = run_256k("--report-256k")
+    assert mismatch.returncode and "prompts or targets differ" in mismatch.stderr and "Peak_GiB" not in mismatch.stdout
+    shutil.copy(tmp_path / "h2o.json", h2o)
+    stale = run_256k("--h2o-256k")
+    assert stale.returncode and "Incomplete H2O run" in run_256k("--report-256k").stderr
+    assert (root / "launch.status").read_text().strip() == "complete"
+
+
+def test_h2o_while_five_jobs_are_running(tmp_path, run_256k):
+    root = tmp_path / "results"
+    root.mkdir()
+    (root / "launch.status").write_text("running\n")
+    done = run_256k("--h2o-256k")
+    assert done.returncode == 0 and "H2O only" in done.stdout and "Matched" not in done.stdout
+    assert (root / "launch.status").read_text() == "running\n"
+    assert "Incomplete 256K run" in run_256k("--report-256k").stderr
+
+
+def test_h2o_standalone(tmp_path, run_256k):
+    root = tmp_path / "results"
+    done = run_256k("--h2o-256k")
+    assert done.returncode == 0 and "H2O only" in done.stdout and "Matched" not in done.stdout
+    assert "h2o 12 " in done.stdout and "kernels->" not in done.stdout
+    assert not (root / "launch.status").exists() and not (root / "dh-budget-256k.json").exists()
+    assert done.stdout.endswith(run_256k("--report-256k").stdout)
+    path = root / "h2o/long256k/niah/eval_results.json"
+    for failure in ("scores", "kv", "checkpoint"):
+        bad = _result("h2o", 262144)
+        if failure == "scores":
+            bad["cache_budget"]["cache_plan"]["score_dtype"] = "float16"
+        elif failure == "kv":
+            bad["cache_budget"]["persistent_cache_bytes"] -= 34808 * 8 * 4 * 36
+        else:
+            bad["resolved_eval"]["evaluated_model"]["weight_role"] = "cpt"
+        path.write_text(json.dumps(bad))
+        invalid = run_256k("--report-256k")
+        assert invalid.returncode and "Peak_GiB" not in invalid.stdout

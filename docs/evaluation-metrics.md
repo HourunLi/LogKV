@@ -598,11 +598,14 @@ GPU 数值一致性还需运行相应的 CUDA 测试。
 `Mean13` 为 13 项等权均值，`Score_up` 和 `Score_down` 按逐题分数升降计数，包含部分得分变化。
 生成 token 变化与得分升降分别统计。每任务 2 题只能用来筛查，无法证明精度无损。
 
-### 256K 五组推理效率对照
+### 256K 六组推理效率对照
 
-在 LogKV 仓库根目录运行 `bash eval_64k_fast.sh --compare-256k`。脚本从
-`/data/lihourun/baselineForLogKV` 下的 `chunkKV` 和 `KVzip` 目录分别调用原生 `majob.sh`。
-如两个仓库放在其他位置，可用 `BASELINE_ROOT` 指定共同的父目录。
+在 LogKV 仓库根目录运行 `bash eval_64k_fast.sh --compare-256k` 可启动全部六组。
+若已有前五组结果，运行 `bash eval_64k_fast.sh --h2o-256k` 只在 GPU 5 补跑 H2O。
+该命令保留前五组的日志、预算和结果。前五组已完成时自动核对并汇总六组，否则先打印 H2O 单组指标。
+
+脚本从 `/data/lihourun/baselineForLogKV` 下的 `chunkKV`、`KVzip` 和 `H2O` 目录调用原生 `majob.sh`。
+可用 `BASELINE_ROOT` 指定共同的父目录。补跑只需 H2O 分支，其 8B 入口须支持 `EVAL_OVERWRITE=1`。
 该模式按 YAML 选择权重和分词器，忽略终端中已有的 `EVAL_CHECKPOINT_DIR` 和 `EVAL_TOKENIZER_DIR`。
 汇总会打印实际使用的 Base 和 CPT 检查点路径。
 
@@ -613,20 +616,24 @@ GPU 数值一致性还需运行相应的 CUDA 测试。
 | 2 | `kvzip` | Qwen3-8B-Base | 5,474,746,368 |
 | 3 | `kernels` | LogKV CPT，2K 双窗口 | 5,475,040,128 |
 | 4 | `flush4k` | 同一 LogKV CPT，4K 单窗口 | 5,475,040,128 |
+| 5 | `h2o` | Qwen3-8B-Base | 5,474,737,152 |
 
-五组并行，每卡每次处理一条请求，窗口为 262144 + 1024，YaRN 倍率为 8，MLP 分块为 2048。
+六组并行，每卡每次处理一条请求，窗口为 262144 + 1024，YaRN 倍率为 8，MLP 分块为 2048。
 两个 LogKV 组使用 `dh_exact_first_all_on_demand`，每页 357 行，精确池 2048，sink 16。
-ChunkKV 按该字节预算分配整槽，每槽含位置索引。KVzip 采用原生 5,474,874,240 字节上限，
-取整后每层比按 DH 预算分配少 1 槽。汇总中的 `KV_GiB` 取各组 JSON 的实际常驻分配。
+ChunkKV 按该字节预算分配整槽，每槽含位置索引。KVzip 和 H2O 使用各自原生的 5,474,874,240 字节上限。
+H2O 用 `configs/h2o_8b.yaml` 的 `query_agnostic` 协议，每层每个 KV 头保留 34,808 个文档槽，
+并为预填和后缀共用 2,048 个追加槽。汇总中的 `KV_GiB` 取各组 JSON 的实际常驻分配，H2O 包含
+36 层、8 个 KV 头共 40,098,816 字节的 FP32 累计分数。
 
 256K 的 RULER 共 12 项，含 VT 和 HotpotQA，排除 SQuAD。每项 2 题，第 0 题只用于预热和评分。
-速度和峰值取其余 12 个请求，`Mean12` 按全部 24 题计算。五组核对题号、提示文本哈希、目标答案哈希
+速度和峰值取其余 12 个请求，`Mean12` 按全部 24 题计算。跨组核对题号、提示文本哈希、目标答案哈希
 和输入长度，FullKV 与两个 LogKV 组还核对输入 token 哈希。逐题生成变化和相同输出下的解码加速比
 仅比较 `kernels` 与 `flush4k`。小样本得分仅供筛查。
 
 日志和结果固定写入 `/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/256k/compare_n2/`。
-重复运行会覆盖该目录的同名结果，请勿同时启动两轮。五组均成功写入新结果后自动汇总。
-可用 `bash eval_64k_fast.sh --report-256k` 重新核对并打印汇总，无需启动模型。
+重复运行覆盖相应组的同名结果，请勿同时启动两轮 H2O。用 `bash eval_64k_fast.sh --report-256k`
+重新核对并打印汇总，无需启动模型。旧五组报告仍可读取。若只有 H2O 失败，查看 `h2o.log` 后
+可用 `--h2o-256k` 单独重试，脚本不会采用上次遗留的 H2O 结果。
 
 ## BABILong 32K 回答前缀诊断
 

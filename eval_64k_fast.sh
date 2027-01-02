@@ -20,20 +20,26 @@ elif (( $# == 1 || $# == 2 )) && [[ ( $1 == --tune || $1 == --tune-parallel ) &&
     else
         root="$root/tune_n$limit"
     fi
-elif (( $# == 1 )) && [[ $1 == --compare-256k || $1 == --report-256k ]]; then
-    arms=(fullkv chunkkv kvzip kernels flush4k)
+elif (( $# == 1 )) && [[ $1 == --compare-256k || $1 == --h2o-256k || $1 == --report-256k ]]; then
+    original=(fullkv chunkkv kvzip kernels flush4k)
     length=256k
     root=/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/256k/compare_n2
-    if [[ $1 == --compare-256k ]]; then
+    if [[ $1 != --report-256k ]]; then
         parallel=1
-        gpus=(0 1 2 3 4)
-        port_base=29620
+        if [[ $1 == --h2o-256k ]]; then
+            arms=(h2o)
+            gpus=(5)
+        else
+            arms=("${original[@]}" h2o)
+            gpus=(0 1 2 3 4 5)
+        fi
+        port_base=$((29620 + 2 * gpus[0]))
         baselines=${BASELINE_ROOT:-/data/lihourun/baselineForLogKV}
         # Use the configured weights even if a previous evaluation exported overrides.
         unset "${!LOGKV_@}" EVAL_RESULT_BASENAME EVAL_CHECKPOINT_DIR EVAL_TOKENIZER_DIR
     fi
 elif (( $# )); then
-    echo "Usage: $0 [--with-ref | {--tune|--tune-parallel} [samples-per-task: 2..100] | --compare-256k | --report-256k]" >&2
+    echo "Usage: $0 [--with-ref | {--tune|--tune-parallel} [samples-per-task: 2..100] | --compare-256k | --h2o-256k | --report-256k]" >&2
     exit 2
 fi
 
@@ -77,9 +83,12 @@ run_arm() {
             kvzip)
                 cd "$baselines/KVzip"
                 cmd=(bash majob.sh configs/kvzip_8b.yaml) ;;
+            h2o)
+                cd "$baselines/H2O"
+                cmd=(bash majob.sh configs/h2o_8b.yaml) ;;
         esac
     fi
-    if [[ $arm == chunkkv || $arm == kvzip ]]; then
+    if [[ $arm == chunkkv || $arm == kvzip || $arm == h2o ]]; then
         cmd+=(--lengths 256k --suites ruler --limit "$limit" --long-limit "$limit" --output "$root/$arm")
     else
         cmd+=("$config")
@@ -101,12 +110,17 @@ run_arm() {
 if (( parallel )); then
     mkdir -p "$root"
     if [[ $length == 256k ]]; then
-        # Invalidate the previous run before any arm can overwrite its files.
-        echo running > "$root/launch.status"
-        for entry in "$baselines/chunkKV/majob.sh" "$baselines/KVzip/majob.sh"; do
+        entries=("$baselines/H2O/majob.sh" "$baselines/H2O/configs/h2o_8b.yaml")
+        if [[ $1 == --compare-256k ]]; then entries+=("$baselines/chunkKV/majob.sh" "$baselines/KVzip/majob.sh"); fi
+        for entry in "${entries[@]}"; do
             if [[ ! -f $entry ]]; then echo "Missing $entry. Check BASELINE_ROOT." >&2; exit 2; fi
         done
-        printf '%s\n' '{"cache_budget":{"dense_reference_window_tokens":263168,"dense_persistent_cache_bytes":38805700608,"persistent_cache_bytes":5475040128}}' > "$root/dh-budget-256k.json"
+        # A separate marker allows H2O to be added without touching the first five jobs.
+        if [[ $1 == --compare-256k ]]; then
+            echo running > "$root/launch.status"
+            printf '%s\n' '{"cache_budget":{"dense_reference_window_tokens":263168,"dense_persistent_cache_bytes":38805700608,"persistent_cache_bytes":5475040128}}' > "$root/dh-budget-256k.json"
+        fi
+        echo running > "$root/h2o.status"
     fi
     # Give each job a process group so an interrupt also reaches eval.sh and torchrun.
     set -m
@@ -119,24 +133,40 @@ if (( parallel )); then
         pids[i]=$!
     done
     status=0
+    original_status=0
     for i in "${!arms[@]}"; do
-        wait "${pids[i]}" || {
+        arm=${arms[i]}
+        if wait "${pids[i]}"; then
+            if [[ $arm == h2o ]]; then echo complete > "$root/h2o.status"; fi
+        else
             status=$?
-            arm=${arms[i]}
+            if [[ $arm != h2o ]]; then original_status=$status; fi
             echo "STOP $arm on GPU ${gpus[i]} failed (exit $status), see $root/$arm.log" >&2
-        }
+        fi
     done
     trap - INT TERM HUP
     set +m
+    if [[ $1 == --compare-256k && $original_status == 0 ]]; then echo complete > "$root/launch.status"; fi
     if (( status )); then exit "$status"; fi
-    if [[ $length == 256k ]]; then echo complete > "$root/launch.status"; fi
-elif [[ $length == 256k ]]; then
-    if [[ ! -f $root/launch.status || $(<"$root/launch.status") != complete ]]; then
+elif [[ $length == 64k ]]; then
+    for arm in "${arms[@]}"; do run_arm "$arm" 0 29610 "$arm"; done
+fi
+
+if [[ $length == 256k ]]; then
+    arms=()
+    if [[ -f $root/launch.status && $(<"$root/launch.status") == complete ]]; then
+        arms=("${original[@]}")
+    elif [[ $1 != --h2o-256k && ( -f $root/launch.status || ! -f $root/h2o.status ) ]]; then
         echo "Incomplete 256K run. Check $root/*.log and rerun --compare-256k." >&2
         exit 1
     fi
-else
-    for arm in "${arms[@]}"; do run_arm "$arm" 0 29610 "$arm"; done
+    if [[ -f $root/h2o.status ]]; then
+        if [[ $(<"$root/h2o.status") != complete ]]; then
+            echo "Incomplete H2O run. Check $root/h2o.log and rerun --h2o-256k." >&2
+            exit 1
+        fi
+        arms+=(h2o)
+    fi
 fi
 
 "${PYTHON_BIN:-python3}" - "$root" "$limit" "${flags[*]}" "${kernels[*]}" "${arms[@]}" <<'PY'
@@ -150,8 +180,10 @@ if not __debug__:
     raise SystemExit("Use Python without -O or PYTHONOPTIMIZE")
 root, limit, flags, kernels, *arms = sys.argv[1:]
 limit = int(limit)
-tune = "kernels" in arms
-compare = "fullkv" in arms
+h2o_only = arms == ["h2o"]
+compare = "fullkv" in arms or h2o_only
+tune = "kernels" in arms or h2o_only
+baselines = ("chunkkv", "kvzip", "h2o")
 length = 262144 if compare else 65536
 label = f"{length // 1024}K"
 if tune:
@@ -183,7 +215,7 @@ def check_256k(arm, d, budget):
     if arm == "fullkv":
         assert d["log_kv_dense_mode"] and d["eval_prefill_chunk"] == 2048, arm
         return (length + 1024) * 36 * 4096
-    if arm in ("chunkkv", "kvzip"):
+    if arm in baselines:
         assert d["model_backend"].lower() == arm and budget["method"].lower() == arm, arm
         stage = d["resolved_eval"]["stage"]
         assert stage["config_overrides"]["rope_adjustments"]["factor"] == 8, arm
@@ -191,10 +223,20 @@ def check_256k(arm, d, budget):
         assert Path(d["checkpoint_dir"]).resolve() == base_checkpoint, (arm, "base weights")
         if arm == "chunkkv":
             assert budget["query_visibility"] == "query_agnostic", arm
-        # The native KVzip ceiling predates the DH sink. Both methods allocate whole slots.
+        # KVzip and H2O use the native P3 ceiling, before the DH sink was added.
         target = dh_bytes if arm == "chunkkv" else 5474874240
-        entry = 36 * (4104 if arm == "chunkkv" else 4096)
         assert budget["reference_logkv_bytes"] == target, (arm, "target bytes")
+        if arm == "h2o":
+            assert d["query_visibility"] == "query_agnostic", arm
+            assert d["resolved_eval"]["evaluated_model"]["weight_role"] == "base", arm
+            plan = budget["cache_plan"]
+            # 2048 append slots share space with prefill. Only retained slots have FP32 scores.
+            lanes = 36 * 8
+            kept = (target - lanes * 2048 * 512) // (lanes * (512 + 4))
+            assert plan["score_dtype"] == "float32" and plan["score_slots_per_layer"] == kept, arm
+            assert plan["kv_slots_per_layer"] == kept + 2048 and plan["prefill_chunk_size"] == 2048, arm
+            return lanes * ((kept + 2048) * 512 + kept * 4)
+        entry = 36 * (4104 if arm == "chunkkv" else 4096)
         return target // entry * entry
     assert not d["log_kv_dense_mode"] and d["eval_prefill_chunk"] == 32768, arm
     assert d["log_kv_sink_tokens"] == 16 and d["log_kv_alpha_exact_tokens"] == 2048, arm
@@ -206,7 +248,7 @@ quality = {}
 generations = {}
 first_config = None
 for arm in arms:
-    external = arm in ("chunkkv", "kvzip")
+    external = arm in baselines
     path = Path(root) / arm
     if arm == "chunkkv":
         path /= "query_agnostic/matched-dh-budget-256k"
@@ -223,7 +265,7 @@ for arm in arms:
         if tune:
             actual = set(m["launched_logkv_kernels"])
             assert actual == enabled, (arm, "kernel dispatch mismatch", actual ^ enabled)
-    if arm == "fullkv":
+    if arm == "fullkv" or h2o_only:
         base_checkpoint = Path(d["checkpoint_dir"]).resolve()
     elif not external:
         assert d["log_kv_ablation"] == "dh_exact_first_all_on_demand", arm
@@ -286,14 +328,19 @@ for arm in arms:
     summaries[arm] = (peak / 2**30, kv / 2**30, pre / n, total("prompt_len") / pre, 1000 * dec / count, count)
     assert all(map(math.isfinite, summaries[arm])), arm
 
-print("Matched", len(rows), "prompts" if tune else "prompts and generated token sequences", "per arm, including warm-up")
-if compare:
-    print("Base (fullkv, chunkkv, kvzip)", base_checkpoint)
+if h2o_only:
+    print("H2O only. Use --report-256k once the other five jobs finish to check matched inputs.")
+    print("Base (h2o)", base_checkpoint)
+else:
+    print("Matched", len(rows), "prompts" if tune else "prompts and generated token sequences", "per arm, including warm-up")
+if "fullkv" in arms:
+    print("Base (fullkv, chunkkv, kvzip, h2o)" if "h2o" in arms else "Base (fullkv, chunkkv, kvzip)", base_checkpoint)
     print("CPT (kernels, flush4k)", first_config["checkpoint_dir"])
     print("All arms matched prompt hashes, targets and input lengths. Token IDs checked on FullKV and LogKV only.")
-elif "ref" not in arms:
+elif not h2o_only and "ref" not in arms:
     print("No reference run. Output parity against the original path is unverified.")
-print("Commit", d.get("git_commit"), "dirty", d.get("git_dirty"))
+version = first_config or d
+print("Commit", version.get("git_commit"), "dirty", version.get("git_dirty"))
 print("Arm N Peak_GiB KV_GiB TTFT_s Prefill_tok_s Decode_ms_tok Decode_tokens")
 for arm, (peak, kv, ttft, throughput, ms, count) in summaries.items():
     print(f"{arm} {n} {peak:.5f} {kv:.5f} {ttft:.5f} {throughput:.2f} {ms:.5f} {count}")
@@ -307,6 +354,8 @@ if tune:
             vals = [v for (task, _), v in data.items() if task.startswith(prefix)]
             return 100 * sum(vals) / len(vals)
         print(arm, *(f"{mean(k):.2f}" for k in groups))
+    if h2o_only:
+        sys.exit(0)
     print(f"Comparison Changed_generations Score_up Score_down Delta_mean{len(tasks)}_pp TTFT_speedup Decode_speedup"
           " Same_output_decode_tokens Same_output_decode_speedup")
     pairs = (("kernels", "flush4k"),) if compare else (("fast", "kernels"), ("kernels", "flush4k"), ("fast", "flush4k"))
