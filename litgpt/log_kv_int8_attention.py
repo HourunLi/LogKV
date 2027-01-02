@@ -1,4 +1,6 @@
 """Tiled group-32 KV reads with online softmax. Short queries split the prefix across CTAs."""
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -126,6 +128,13 @@ def attention(cache, q, k, v, scale, causal):
     # A=0 masks all exact-pool reads. Supply existing buffers as unused pointers.
     pool_pos = getattr(cache, "alpha_pos", cache.recent_pos)
     offsets = cache._semantic_page_offsets() if n else None
+    if (split and qt == 1 and t in (1, 2) and h == 4 * cache.n_groups
+            and os.environ.get("LOGKV_DECODE_GQA") == "1" and not torch.is_grad_enabled()):
+        # One query sees the entire tail, including the pending pair. Treat its four
+        # sibling heads as rows of one noncausal tile. H*QT and flat OUT/LSE order
+        # stay unchanged, so the split reduction still uses the original layout.
+        h, qt, causal = cache.n_groups, 4, False
+        q = q.view(b, h, qt, dim)
     _attention[(triton.cdiv(qt, 16), b*h, chunks)](
         q, k, v, cache.level_k, cache.level_v, cache.level_k_scale, cache.level_v_scale,
         cache.level_w, offsets, getattr(cache, "alpha_k_raw", cache.level_k), getattr(cache, "alpha_v", cache.level_v),

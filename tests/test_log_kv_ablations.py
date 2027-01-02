@@ -121,7 +121,8 @@ def test_fixed_top_preserves_the_lightest_age_adjacent_rule():
 
 
 @pytest.mark.parametrize("length_k,width", [(32, 350), (64, 354), (128, 356), (256, 357), (512, 358), (1024, 358)])
-def test_single_stage_matches_full_int8_buffers(length_k, width):
+def test_single_stage_matches_full_int8_buffers(length_k, width, monkeypatch):
+    monkeypatch.delenv("LOGKV_COMPACT_RECENT", raising=False)
     shape = (1, 8, length_k * 1024 + 1024, 128)
     opts = dict(F, **P3, cluster_k_max=24, B_prime=width, recent_size=2048, semantic_flush_granularity=2048,
                 alpha_exact_tokens=2048, alpha_span_max_tokens=32, dtype=torch.bfloat16, allocate_second_order=False,
@@ -139,6 +140,16 @@ def test_single_stage_matches_full_int8_buffers(length_k, width):
         page_shape = full["level_count"][0]
         for mode in (*DEFERRED, SHARED_FIRST, EXACT_FIRST, EXACT_DEMAND, EXACT_ALL):
             assert layout(mode) == full | {"level_page_offsets": (page_shape, torch.int32, page_shape.numel() * 4)}
+    if length_k in (64, 128, 256):
+        baseline = layout(EXACT_ALL)
+        monkeypatch.setattr(LogStructuredKVCache, "_route_overlap", False)
+        monkeypatch.setenv("LOGKV_COMPACT_RECENT", "1")
+        compact = layout(EXACT_ALL)
+        for name in ("recent_k", "recent_k_raw", "recent_v", "recent_pos"):
+            _, dtype, size = baseline[name]
+            expected = (1, 2048) if name == "recent_pos" else (1, 8, 2048, 128)
+            baseline[name] = (torch.Size(expected), dtype, size // 2)
+        assert compact == baseline
 
 
 @pytest.mark.parametrize("device", DEVICES)

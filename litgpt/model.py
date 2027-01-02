@@ -7,6 +7,7 @@ https://github.com/EleutherAI/gpt-neox/tree/main/megatron/model.
 """
 
 import math
+import os
 from contextlib import nullcontext
 from functools import partial
 from typing import Any
@@ -235,6 +236,21 @@ class GPT(nn.Module):
                     first._assert_log_kv_input_pos_contiguous(input_pos, T)
                     deferred = []
                     span_kwargs["deferred_updates"] = deferred
+
+        if (input_pos is not None and deferred is None and ulysses is None
+                and not self.training and not torch.is_grad_enabled()
+                and os.environ.get("LOGKV_EVAL_SHARED_POS") == "1" and self.transformer.h
+                and (input_pos.ndim == 1 or input_pos.size(0) == idx.size(0))
+                and all(isinstance(b.attn.kv_cache, LogStructuredKVCache) and b.attn.kv_cache.semantic_clusters
+                        and b.attn.kv_cache.batch_size == idx.size(0) for b in self.transformer.h)):
+            # The position tensor is common to all layers. Check their host counters before any layer writes.
+            first = self.transformer.h[0].attn
+            first._assert_log_kv_input_pos_contiguous(input_pos, T)
+            start = first._log_kv_next_position()
+            for block in self.transformer.h:
+                if block.attn._log_kv_next_position() != start:
+                    block.attn._assert_log_kv_input_pos_contiguous(input_pos, T)
+            span_kwargs["shared_log_kv_pos"] = True
 
         for block_idx, block in enumerate(self.transformer.h):
             if self.config.rope_indices is not None:
@@ -1084,6 +1100,7 @@ class Block(nn.Module):
         input_pos_maxp1: int | None = None,
         span_ends: list[list[bool]] | None = None,
         deferred_updates: list | None = None,
+        shared_log_kv_pos: bool = False,
     ) -> torch.Tensor:
         """
         Non-parallel residual       Parallel residual
@@ -1108,6 +1125,7 @@ class Block(nn.Module):
 
         x_normed = self.norm_1(x)
         attention_output = self.attn(x_normed, cos, sin, mask, input_pos, input_pos_maxp1,
+                                     **({"shared_log_kv_pos": True} if shared_log_kv_pos else {}),
                                      **({"deferred_updates": deferred_updates} if deferred_updates is not None else {}),
                                      **({"span_ends": span_ends} if span_ends is not None else {}))
         attention_output = self.post_attention_norm(attention_output)
@@ -1231,6 +1249,7 @@ class CausalSelfAttention(nn.Module):
         input_pos_maxp1: int | None = None,
         span_ends: list[list[bool]] | None = None,
         deferred_updates: list | None = None,
+        shared_log_kv_pos: bool = False,
     ) -> torch.Tensor:
         # Notation:
         # - B          | batch size
@@ -1357,14 +1376,14 @@ class CausalSelfAttention(nn.Module):
                 raise TypeError("You need to call `gpt.set_kv_cache()`")
 
             if isinstance(self.kv_cache, LogStructuredKVCache):
-                if deferred_updates is None:
+                if deferred_updates is None and not shared_log_kv_pos:
                     self._assert_log_kv_input_pos_contiguous(input_pos, T)
                 # Inference uses the same streaming chunker for prefill and decode.
                 # A trailing single token is kept pending so an odd-length prompt
                 # pairs with the first decode token, matching training chunks.
                 return self._log_kv_training_forward(
                     q, k, v, B, T, reset_cache=False, defer_last_single=True, k_raw=k_raw, input_pos=input_pos, span_ends=span_ends,
-                    deferred_updates=deferred_updates
+                    deferred_updates=deferred_updates, shared_log_kv_pos=shared_log_kv_pos,
                 )
 
             if self.apply_sliding_window_attention:
@@ -1476,6 +1495,10 @@ class CausalSelfAttention(nn.Module):
             cache(pos, k[:, :, start:end], v[:, :, start:end])
         return self.proj(torch.cat(outputs, dim=1).reshape(batch, length, -1))
 
+    def _log_kv_next_position(self) -> int:
+        pending_len = 0 if self._log_kv_pending is None else self._log_kv_pending[0].size(2)
+        return self.kv_cache.token_count + pending_len
+
     def _assert_log_kv_input_pos_contiguous(self, input_pos: torch.Tensor, T: int) -> None:
         """Validate the append-only LogKV cache contract.
 
@@ -1495,8 +1518,7 @@ class CausalSelfAttention(nn.Module):
         elif input_pos.dim() != 1:
             raise ValueError(f"LogKV cache requires 1-D or shared 2-D input_pos, got shape {tuple(input_pos.shape)}.")
 
-        pending_len = 0 if self._log_kv_pending is None else self._log_kv_pending[0].size(2)
-        expected_start = self.kv_cache.token_count + pending_len
+        expected_start = self._log_kv_next_position()
         expected = torch.arange(expected_start, expected_start + T, device=input_pos.device, dtype=input_pos.dtype)
         if not torch.equal(input_pos, expected):
             got = input_pos.detach().cpu().tolist()
@@ -1582,6 +1604,7 @@ class CausalSelfAttention(nn.Module):
         span_ends: list[list[bool]] | None = None,
         input_pos: torch.Tensor | None = None,
         deferred_updates: list | None = None,
+        shared_log_kv_pos: bool = False,
     ) -> torch.Tensor:
         """Reference forward simulating the logKV streaming compaction with a
         sliding window.
@@ -1681,7 +1704,8 @@ class CausalSelfAttention(nn.Module):
             )
             outputs.append(y_b)
 
-            pos_b = _pos_slice(0, 1)
+            # add_recent(input_pos=None) reconstructs the range from token_count, including the pending token.
+            pos_b = None if shared_log_kv_pos else _pos_slice(0, 1)
             cache.add_recent(
                 torch.cat([pk, k_b.detach()], dim=2),
                 torch.cat([pv, v_b.detach()], dim=2),
@@ -1768,7 +1792,7 @@ class CausalSelfAttention(nn.Module):
                         k[:, :, start:commit_end, :].detach(),
                         v[:, :, start:commit_end, :].detach(),
                         k_raw=k_raw[:, :, start:commit_end, :].detach() if cache.semantic_clusters else None,
-                        input_pos=_pos_slice(start, commit_end) if deferred_updates is None else None,
+                        input_pos=None if shared_log_kv_pos or deferred_updates is not None else _pos_slice(start, commit_end),
                         span_ends=[row[start:commit_end] for row in span_ends] if span_ends is not None else None,
                     )
                     if deferred_updates is None:

@@ -1,8 +1,11 @@
 """Exercise cache byte reporting and eval request methods on CPU."""
 
 import ast
+import hashlib
+import json
 import math
 import os
+import struct
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +17,25 @@ import litgpt.model as model_module
 from litgpt.config import Config
 from litgpt.generate.base import generate
 from litgpt.model import GPT
+
+
+def test_eval_fast_cli_is_opt_in_and_preserves_overrides():
+    source = Path(__file__).resolve().parents[1] / "eval.py"
+    tree = ast.parse(source.read_text())
+    flags = next(node for node in tree.body if isinstance(node, ast.Assign)
+                 and getattr(node.targets[0], "id", None) == "_LOGKV_EVAL_FAST_FLAGS")
+    entry = compile(ast.Module(body=[flags, tree.body[-1]], type_ignores=[]), str(source), "exec")
+    for enabled in (False, True):
+        env = {"LOGKV_EVAL_FAST": "1", "LOGKV_DECODE_GQA": "0"} if enabled else {}
+        scope = dict(__name__="__main__", os=SimpleNamespace(environ=env, getenv=env.get),
+                     run_cli=lambda fn: fn(), main=lambda: None)
+        exec(entry, scope)
+        if not enabled:
+            assert not env
+        else:
+            for flag in scope["_LOGKV_EVAL_FAST_FLAGS"]:
+                assert env[flag] == ("0" if flag == "LOGKV_DECODE_GQA" else "1")
+            assert "LOGKV_COMPACT_RECENT" not in env and "LOGKV_EVAL_TOKEN_HASH" not in env
 
 
 class Tokenizer:
@@ -220,6 +242,25 @@ def test_scoring_preserves_score_and_resets_cache(wrapper_class, backend, seq_le
     assert speed["forward_time_s"] > 0
     assert speed["forward_tokens_per_sec"] == pytest.approx(seq_len / speed["forward_time_s"])
     assert_cache_reset(lm)
+
+
+@torch.no_grad()
+def test_generation_hashes_truncated_prompt_and_all_tokens_before_text_stop(wrapper_class, monkeypatch):
+    monkeypatch.delenv("LOGKV_EVAL_TOKEN_HASH", raising=False)
+    lm = make_lm(wrapper_class, "dense", block_size=6)
+    lm.model.lm_head.weight.zero_()
+    request = SimpleNamespace(args=("1 2 3 4", {"max_gen_toks": 3, "until": ["0"]}))
+    assert lm.generate_until([request]) == [""]
+    assert "prompt_token_sha256" not in lm.gen_metrics[-1]
+    assert "generated_token_sha256" not in lm.gen_metrics[-1]
+
+    monkeypatch.setenv("LOGKV_EVAL_TOKEN_HASH", "1")
+    for eos_id, count in [(0, 1), (None, 3)]:
+        lm.tokenizer.eos_id = eos_id
+        assert lm.generate_until([request]) == [""]
+        row = json.loads(json.dumps(lm.gen_metrics[-1]))
+        assert row["prompt_token_sha256"] == hashlib.sha256(struct.pack("<3q", 2, 3, 4)).hexdigest()
+        assert row["generated_token_sha256"] == hashlib.sha256(struct.pack("<q", 0) * count).hexdigest()
 
 
 @torch.no_grad()

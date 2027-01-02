@@ -44,6 +44,14 @@ import tqdm
 from utils import *
 
 
+# Timing candidates share one CLI opt-in. Compact recent storage changes the
+# resident budget, so it always requires a separate opt-in.
+_LOGKV_EVAL_FAST_FLAGS = (
+    "LOGKV_EVAL_SHARED_POS", "LOGKV_PREFILL_PAGE_PLAN", "LOGKV_ALPHA_PREFETCH_K_ONLY",
+    "LOGKV_FUSED_LADDER_READ", "LOGKV_FUSED_LADDER_MOVE", "LOGKV_DECODE_GQA",
+)
+
+
 # ==========================================
 # 🧩 分布式小工具
 # ==========================================
@@ -2339,6 +2347,13 @@ class LogKVLM(LM):
                 **peak_memory,
             })
 
+            if os.environ.get("LOGKV_EVAL_TOKEN_HASH") == "1":
+                import hashlib
+
+                for name, tokens in (("prompt", prompt_tensor), ("generated", generated_tokens)):
+                    ids = tokens.cpu().numpy().astype("<i8", order="C", copy=False)
+                    self.gen_metrics[-1][f"{name}_token_sha256"] = hashlib.sha256(ids).hexdigest()
+
             if os.environ.get("LOGKV_P1_DIR"):
                 from litgpt.log_kv_p1 import emit
                 emit("timing", dict(prefill_s=prefill_time_s, prompt_len=int(prompt_len)))
@@ -2977,6 +2992,10 @@ def main(
                 "generate_until": gen_metrics,
                 "loglikelihood": ppl_metrics,
             }
+            if os.getenv("LOGKV_EVAL_TOKEN_HASH") == "1":
+                inference_report["requested_logkv_optimizations"] = [
+                    key for key in (*_LOGKV_EVAL_FAST_FLAGS, "LOGKV_COMPACT_RECENT") if os.getenv(key) == "1"
+                ]
             if lm_model.tier_stats is not None:
                 tier = Counter()
                 for rank in speed_samples:
@@ -3298,4 +3317,7 @@ def output_from_cache(
         extract_results_to_csv(results, benchmark, output_file)
 
 if __name__ == "__main__":
+    if os.getenv("LOGKV_EVAL_FAST") == "1":
+        for flag in _LOGKV_EVAL_FAST_FLAGS:
+            os.environ.setdefault(flag, "1")
     run_cli(main)

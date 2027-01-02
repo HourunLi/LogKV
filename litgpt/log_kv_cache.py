@@ -1245,7 +1245,12 @@ class LogStructuredKVCache(nn.Module):
             self.tier_insertions = None  # Enabled by the evaluator for top-tier diagnostics.
             self.register_buffer("tier_cluster", torch.full((batch_size, n_groups, self.K_max * B), -1,
                                                            dtype=torch.int16, device=device), persistent=False)
-        self.recent_capacity = self.recent_size * 2 if self.semantic_clusters else self.recent_size
+        # This evaluation-only ablation can flush a complete window before storing its successor.
+        self._compact_recent = (
+            ablation == _ALL_ON_DEMAND and self.real_int8 and not self._route_overlap
+            and self.semantic_flush_granularity == self.recent_size and os.environ.get("LOGKV_COMPACT_RECENT") == "1"
+        )
+        self.recent_capacity = self.recent_size * (2 if self.semantic_clusters and not self._compact_recent else 1)
 
         # Total tokens ever committed (scalar bookkeeping only — replaces the
         # former Θ(N) per-token position-key buffer).
@@ -4569,10 +4574,15 @@ class LogStructuredKVCache(nn.Module):
                             width, self.alpha_span_max_tokens, sink_tokens=self.sink_tokens)
         if cut is None:
             return
-        from litgpt.log_kv_int8 import exact_prefix
-        old_k, old_v, _, _ = exact_prefix(self, width)
+        from litgpt.log_kv_int8 import decode, exact_prefix
+        # novelty_tok scores only keys. The following flush still gathers both K and V.
+        if self.real_int8 and self.alpha_score == "novelty_tok" and os.getenv("LOGKV_ALPHA_PREFETCH_K_ONLY") == "1":
+            old_k = decode(self.alpha_k_raw[:, :, :width], self.alpha_k_raw_scale[:, :, :width], self.recent_k.dtype)
+            old_v = None
+        else:
+            old_k, old_v, _, _ = exact_prefix(self, width)
         keys = torch.cat((old_k, self.recent_k_raw[:, :, :take]), dim=2)
-        values = torch.cat((old_v, self.recent_v[:, :, :take]), dim=2)
+        values = None if old_v is None else torch.cat((old_v, self.recent_v[:, :, :take]), dim=2)
         device_scores = score_spans(keys, values, cut.merged if self.gamma_query_pool_tokens else cut,
                                     beta_novelty=self.beta_novelty, alpha_score=self.alpha_score,
                                     centroids=self.centroid, centroid_valid=self.alive,
@@ -6850,6 +6860,7 @@ class LogStructuredKVCache(nn.Module):
         self,
         flush_len: int,
         *,
+        refill=None,
         record_op_log: bool = False,
         replay_op_log: torch.Tensor | None = None,
         replay_op_log_len: torch.Tensor | None = None,
@@ -6878,7 +6889,10 @@ class LogStructuredKVCache(nn.Module):
                 span_ends=[row[:take] for row in self._recent_span_ends] if self.alpha_exact_tokens else None,
             )
             remaining = self.recent_count - take
-            if remaining > 0:
+            if refill is not None:
+                # A single full-window flush. Install its successor before publishing readiness or scoring Alpha.
+                remaining = refill()
+            elif remaining > 0:
                 # Disjoint ranges (remaining <= take, the training/prefill shape)
                 # copy in place; only an overlapping shift needs a staging copy.
                 stage = (lambda x: x) if remaining <= take else torch.Tensor.clone
@@ -6924,32 +6938,57 @@ class LogStructuredKVCache(nn.Module):
             raise ValueError(f"chunk size {n} exceeds recent_size {self.recent_size}")
         if k_raw.shape[:3] != k_roped.shape[:3] or k_raw.size(-1) != self.k_dim:
             raise ValueError(f"k_raw shape {tuple(k_raw.shape)} does not match semantic cache shape")
+        if self._compact_recent and (k_raw.ndim != 4 or k_roped.shape != (self.batch_size, self.n_groups, n, self.slot_k_dim)
+                                     or v.shape != (self.batch_size, self.n_groups, n, self.v_dim)):
+            raise ValueError("compact recent K/V shape does not match semantic cache shape")
         positions = self._semantic_input_positions(n, input_pos)
         positions_host = self._semantic_input_positions_host(n, input_pos)
         if self.alpha_exact_tokens:
             if span_ends is None or len(span_ends) != self.batch_size or any(len(row) != n for row in span_ends):
                 raise ValueError("AlphaLogKV span boundaries must match the input batch and token count")
-            for b in range(self.batch_size):
-                self._recent_span_ends[b][self.recent_count:self.recent_count + n] = span_ends[b]
         self._count_tokens(n)
-        if self.recent_count + n > self.recent_capacity:
-            raise RuntimeError(
-                f"semantic LogKV recent buffer overflow: recent_count={self.recent_count}, n={n}, "
-                f"capacity={self.recent_capacity}"
+
+        def write(offset, begin, end):
+            dst = slice(offset, offset + end - begin)
+            whole = begin == 0 and end == n
+            self.recent_k[:, :, dst] = k_roped if whole else k_roped[:, :, begin:end]
+            self.recent_k_raw[:, :, dst] = k_raw if whole else k_raw[:, :, begin:end]
+            self.recent_v[:, :, dst] = v if whole else v[:, :, begin:end]
+            self.recent_pos[:, dst] = positions if whole else positions[:, begin:end]
+            for b in range(self.batch_size):
+                self._recent_pos_host[b][dst] = positions_host[b] if whole else positions_host[b][begin:end]
+                if self.alpha_exact_tokens:
+                    self._recent_span_ends[b][dst] = span_ends[b] if whole else span_ends[b][begin:end]
+            return end - begin
+
+        overflow = self.recent_count + n - self.recent_size
+        refill = None
+        if self._compact_recent and overflow > 0:
+            # Direct cache callers can pass views of recent or pool rows that the flush will overwrite.
+            shared = self._semantic_buffer_storages()
+            k_roped, k_raw, v, positions = (
+                x.clone() if x.untyped_storage().data_ptr() in shared else x for x in (k_roped, k_raw, v, positions)
             )
-        dst = slice(self.recent_count, self.recent_count + n)
-        self.recent_k[:, :, dst, :] = k_roped
-        self.recent_k_raw[:, :, dst, :] = k_raw
-        self.recent_v[:, :, dst, :] = v
-        self.recent_pos[:, dst] = positions
-        for b in range(self.batch_size):
-            self._recent_pos_host[b][self.recent_count:self.recent_count + n] = positions_host[b]
-        self.recent_count += n
-        overflow = self.recent_count - self.recent_size
+            split = n - overflow
+            if split:
+                if any(row is old for row in span_ends for old in self._recent_span_ends):
+                    span_ends = [row[:] for row in span_ends]
+                self.recent_count += write(self.recent_count, 0, split)
+
+            def refill():
+                return write(0, split, n)
+        else:
+            if self.recent_count + n > self.recent_capacity:
+                raise RuntimeError(
+                    f"semantic LogKV recent buffer overflow: recent_count={self.recent_count}, n={n}, "
+                    f"capacity={self.recent_capacity}"
+                )
+            self.recent_count += write(self.recent_count, 0, n)
         if overflow > 0:
             flush_len = self.semantic_flush_granularity * ((overflow + self.semantic_flush_granularity - 1) // self.semantic_flush_granularity)
             self._semantic_flush_tokens(
                 flush_len,
+                refill=refill,
                 record_op_log=record_op_log,
                 replay_op_log=replay_op_log,
                 replay_op_log_len=replay_op_log_len,
@@ -7220,7 +7259,7 @@ class LogStructuredKVCache(nn.Module):
         slot_valid = torch.arange(pooled_slots, device=flat_valid.device).view(1, 1, -1) < valid_count.unsqueeze(-1)
         return physical_idx, anchor_sel, M_s, slot_valid
 
-    def _semantic_mid_attention_plan(self):
+    def _semantic_mid_attention_plan(self, *, pack_only=False):
         """Enumerate occupied ranges from host counts; no sort, flip, or CUDA scalar read.
 
         Midpoints of positive-weight entries already lie inside [lo, hi], so
@@ -7239,11 +7278,27 @@ class LogStructuredKVCache(nn.Module):
         starts = ((np.arange(self.K_max)[:, None] * self.L_alloc + levels) * self.B_prime).reshape(-1, counts.shape[1])
         sizes = counts.sum(1)
         width = int(sizes.max(initial=0))
+        shape = (self.batch_size, self.n_groups, width)
+        if pack_only and self.semantic_anchor_mode == "post_rope_mean":
+            # Append a negative range for each lane's padding. Only page bounds cross
+            # to CUDA, with identical row order and the original padded Flash width.
+            spans = np.empty((len(sizes), counts.shape[1] + 1, 2), dtype=np.int64)
+            spans[:, :-1, 0] = starts
+            spans[:, :-1, 1] = starts + counts
+            spans[:, -1, 0] = sizes - width
+            spans[:, -1, 1] = 0
+            (flat,) = self._semantic_index_tensors(self.level_w.device, spans.reshape(-1, 2))
+            indices = flat.view(shape)
+            valid = indices >= 0
+            indices.clamp_min_(0)
+            valid &= self.level_w.flatten(2).gather(2, indices) > 0
+            # Both packers ignore ladder anchors and multiplicities for post-RoPE
+            # keys. Supply the same storage for their unused arguments, only here.
+            return indices, indices, indices, valid
         indices = np.full((len(counts), width), -1, dtype=np.int64)
         flat = _spans_to_index_array(np.stack((np.broadcast_to(starts, counts.shape), starts + counts), -1).reshape(-1, 2))
         lane = np.repeat(np.arange(len(counts)), sizes)
         indices[lane, np.arange(len(flat)) - np.repeat(np.cumsum(sizes) - sizes, sizes)] = flat
-        shape = (self.batch_size, self.n_groups, width)
         physical_idx = _upload(indices, self.level_w.device).view(shape)
         occupied = physical_idx >= 0
         physical_idx = physical_idx.clamp_min(0)
@@ -8174,6 +8229,11 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
             skip_pooled = True
         else:
             plan = cache._semantic_attention_plan() if plan is None else plan
+    elif (plan is None and reuse_prefix and q.size(2) > 4 and not torch.is_grad_enabled()
+          and cache.real_int8 and cache.semantic_anchor_mode == "post_rope_mean"
+          and os.getenv("LOGKV_PREFILL_PAGE_PLAN") == "1"):
+        with logkv_timed("plan"):
+            plan = cache._semantic_mid_attention_plan(pack_only=True)
     else:
         plan = cache._semantic_attention_plan() if plan is None else plan
     with logkv_timed("pack"):

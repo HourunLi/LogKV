@@ -209,6 +209,51 @@ def test_p3_prefill_releases_padded_blocks_and_preserves_projection_and_decode(m
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA and Triton"))])
+@torch.inference_mode()
+def test_prefill_page_plan_preserves_packed_bytes_and_padding(monkeypatch, device):
+    from test_alpha_bplus import cache_for
+
+    torch.manual_seed(31)
+    cache = cache_for(device, alpha_swap_policy="p3", ablation="dh_exact_first_all_on_demand",
+                      semantic_pack_backend="triton" if device == "cuda" else "torch")
+    cache._convert_dtype(torch.bfloat16)
+    k, v = torch.randn(2, 2, 2, 8, 128, dtype=torch.bfloat16, device=device)
+    q = k.repeat_interleave(4, dim=1)
+    for step in range(12):
+        # Unequal lane lengths, shared pages with holes and rotations after the first roll.
+        if step == 1:
+            cache._set_semantic_level_count(0, 0, 0, 0, 3)
+            cache.level_w[0, 0, 0, 0, :3] = 1
+        ref = cache._semantic_attention_plan()
+        # Exercise device-side interval expansion on CPU too.
+        with patch.object(cache, "_semantic_expand_on_device", return_value=True):
+            plan = cache._semantic_mid_attention_plan(pack_only=True)
+        assert torch.equal(ref[0], plan[0]) and torch.equal(ref[3], plan[3])
+        old = packing.pack_mid_kv(cache, ref, k, v, 136)
+        new = packing.pack_mid_kv(cache, plan, k, v, 136)
+        for x, y in zip(old, new):
+            assert torch.equal(x.view(torch.int16), y.view(torch.int16))
+        if step == 1:
+            cache.reset_parameters()
+        cache.add_recent(k, v, k_raw=k, span_ends=[[True] * 8, [False] * 8])
+    assert cache._shared_tier_started
+    # The switch affects immediate prefill packing only. Explicit plans take precedence.
+    monkeypatch.setenv("LOGKV_PREFILL_PAGE_PLAN", "1")
+    with (
+        patch.object(kv, "_mid_flash_supported", return_value=True),
+        patch.object(kv, "_packed_flash_attention", _math_packed),
+        patch.object(cache, "_semantic_mid_attention_plan", wraps=cache._semantic_mid_attention_plan) as make,
+    ):
+        expected = kv.log_kv_chunk_attention(cache, q, k, v, 128**-0.5, 0., cache._semantic_attention_plan(),
+                                             reuse_prefix=True)
+        make.assert_called_once_with()
+        actual = kv.log_kv_chunk_attention(cache, q, k, v, 128**-0.5, 0., reuse_prefix=True)
+        make.assert_called_with(pack_only=True)
+        assert torch.equal(expected.view(torch.int16), actual.view(torch.int16))
+
+
 def test_mid_plan_ignores_endpoints_and_never_sorts_or_reads_device_scalars():
     from torch.utils._python_dispatch import TorchDispatchMode
     cache = _cache()

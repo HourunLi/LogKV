@@ -539,6 +539,31 @@ cgroup 主机内存最大值，采样从 Fabric 启动后覆盖到最后一步�
 明细选取相同长度、预热后的记录。边界同步和跨卡统计有少量开销，不逐 decode token
 增加同步，不自动执行额外训练或评测。
 
+### 全层按需合并的推理 A/B 验证
+
+以下开关默认关闭。用 `LOGKV_EVAL_FAST=1 bash eval.sh exp/qwen8b-32k/eval_ablation_dh_exact_first_all_on_demand.yaml`
+请求下列六项优化。单项也可独立设为 `1`，显式设为 `0` 会覆盖组合开关。仅在满足相应执行条件时生效。
+
+| 环境变量 | 适用路径与作用 |
+|---|---|
+| `LOGKV_EVAL_SHARED_POS` | 单卡语义缓存共用连续位置检查，各层仍核对已提交和待提交长度 |
+| `LOGKV_PREFILL_PAGE_PLAN` | INT8 的 post-RoPE 预填打包只传页范围，保留原顺序和补齐宽度 |
+| `LOGKV_ALPHA_PREFETCH_K_ONLY` | 仅在 `novelty_tok` 预取打分时省去旧 V 的解码与拼接 |
+| `LOGKV_FUSED_LADDER_READ` | 全层按需合并的私有页读取融合 INT8 取行与反量化 |
+| `LOGKV_FUSED_LADDER_MOVE` | 私有页搬移先暂存再写回元数据与量化尺度，允许源和目标重叠 |
+| `LOGKV_DECODE_GQA` | 单 token 分段解码中，同一 KV 组的四个查询头共用一次读取 |
+
+`LOGKV_COMPACT_RECENT=1` 单独启用单窗口存储。仅适用于 `dh_exact_first_all_on_demand` 的实际 INT8 缓存、
+整窗刷出且未开启路由重叠时。该设置保留逻辑窗口，改变常驻字节。等字节速度对照时两组均关闭，
+单测显存时重新核对 `cache_budget.persistent_cache_bytes`。
+
+两组都设 `LOGKV_EVAL_TOKEN_HASH=1` 时，普通生成在计时和峰值采集后，按小端 int64 token ID 序列计算 SHA-256。
+JSON 的 `inference_metrics.generate_until` 逐条增加 `prompt_token_sha256`（截断后）和
+`generated_token_sha256`（含实际生成的 EOS，文本停止词裁剪前）。
+`inference_metrics.requested_logkv_optimizations` 记录请求开启的选项，无法据此判断算子是否实际执行。
+同一权重、输入和生成设置下先按样本核对两项摘要，再比较预热后的速度。生成一致只覆盖这些样本，
+GPU 数值一致性还需运行相应的 CUDA 测试。
+
 ## BABILong 32K 回答前缀诊断
 
 在仓库根目录运行 [独立诊断](../unused/babilong_prefix.py)。每张可见 GPU 默认加载一份原始

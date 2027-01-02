@@ -1,4 +1,6 @@
 """Private Beta ladders and a fixed-capacity top tier shared by the clusters of each KV group."""
+import os
+
 import numpy as np
 import torch
 
@@ -341,7 +343,7 @@ def _roll_partial(cache, lane, depths, physical, wanted, merges, spills):
 
 def _roll_private(cache, pending, fields, fused, row_counts):
     """Make room in L0 only on lanes with a full L0 and more arrivals."""
-    from litgpt.log_kv_cache import _upload
+    from litgpt.log_kv_cache import _ALL_ON_DEMAND, _upload
 
     width, capacity = cache.B, cache.L_alloc - 1
     merges, spills, clear, moves = {}, [], [], []
@@ -402,6 +404,9 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         cache._set_semantic_level_count(*lane, 0, 0)
 
     device = fields[0].device
+    private = (fused is not None and cache.ablation == _ALL_ON_DEMAND and cache.real_int8
+               and not torch.is_grad_enabled() and not cache.allocate_second_order)
+    mover = fused if private and os.getenv("LOGKV_FUSED_LADDER_MOVE") == "1" else None
     for depth, jobs in merges.items():
         src, dst, move, keep = [], [], [], []
         for lane, pages, done, n in jobs:
@@ -413,8 +418,12 @@ def _roll_private(cache, pending, fields, fused, row_counts):
                 keep.extend(_page_ranges(pages, width, done + n, end - n))
         lengths = np.asarray([2 * job[-1] for job in jobs], dtype=np.int64)
         layout = make_layout(lengths, "cpu").numpy().ravel()
-        take, dst, move, keep, metadata = cache._semantic_index_tensors(device, src, dst, move, keep, extra=layout)
-        compact = ladder_rows(cache, fields, take)
+        take, dst, move_idx, keep_idx, metadata = cache._semantic_index_tensors(device, src, dst, move, keep, extra=layout)
+        # The page ranges let us validate indices without synchronizing the device.
+        if private and os.getenv("LOGKV_FUSED_LADDER_READ") == "1":
+            compact = fused._gather_private_rows(cache, fields, take, src)
+        else:
+            compact = ladder_rows(cache, fields, take)
         layout = metadata.view(-1, 3)
         stage, cuts = _merge_private(cache, fused, compact, lengths, layout, depth, None)
         if getattr(cache, "_phase2_merges", None) is not None:
@@ -422,10 +431,10 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         del compact
         store_rows(cache, fields, dst, stage)
         del stage
-        _move_int8_rows(cache, fields, move, keep)
+        _move_int8_rows(cache, fields, move_idx, keep_idx, mover, (move, keep))
         if row_counts is not None:
             row_counts["computed_rows"] += dst.numel()
-            row_counts["moved_rows"] += move.numel()
+            row_counts["moved_rows"] += move_idx.numel()
     if moves:
         # Read both Beta inputs before recycling either address. Move raw INT8 and scales once.
         take, slots, owners = _upload(np.asarray(moves, dtype=np.int64).T, device)
@@ -447,12 +456,12 @@ def _roll_private(cache, pending, fields, fused, row_counts):
                 end = len(pages) * width
                 move.extend(_page_ranges(pages, width, n, end))
                 keep.extend(_page_ranges(pages, width, 0, end - n))
-        take, move, keep = cache._semantic_index_tensors(device, src, move, keep)
+        take, move_idx, keep_idx = cache._semantic_index_tensors(device, src, move, keep)
         _append_tier(cache, [job[0] for job in spills], [job[-1] for job in spills],
                      None, fused, [], None, source=take)
-        _move_int8_rows(cache, fields, move, keep)
+        _move_int8_rows(cache, fields, move_idx, keep_idx, mover, (move, keep))
         if row_counts is not None:
-            row_counts["moved_rows"] += move.numel()
+            row_counts["moved_rows"] += move_idx.numel()
 
     if not clear:
         return
@@ -470,11 +479,27 @@ def _int8_fields(cache, fields):
     return (*fields, cache.level_k_scale.flatten(0, 4), cache.level_v_scale.flatten(0, 4))
 
 
-def _move_int8_rows(cache, fields, move, keep):
-    if move.numel():
-        for field in _int8_fields(cache, fields):
-            if field is not None:
-                field.index_copy_(0, keep, field.index_select(0, move))
+def _move_int8_rows(cache, fields, move, keep, mover=None, ranges=None):
+    if not move.numel():
+        return
+    data = _int8_fields(cache, fields)
+    rows = len(fields[0])
+    if (mover is not None and ranges is not None
+            and all(x.ndim == 1 and x.dtype == torch.long and x.is_contiguous() and x.device == fields[0].device
+                    for x in (move, keep))
+            and all(x.is_contiguous() and x.device == fields[0].device for x in data[2:] if x is not None)
+            and all(x.shape == (rows, 4) and x.dtype == torch.bfloat16 and x.storage_offset() % 4 == 0
+                    for x in data[-2:])):
+        # These spans generated move and keep. Check them on host, never read indices back.
+        dst = sorted(ranges[1])
+        if (move.numel() != keep.numel() or any(not 0 <= a < b <= rows for spans in ranges for a, b in spans)
+                or any(b > c for (_, b), (c, _) in zip(dst, dst[1:]))):
+            raise ValueError("invalid or overlapping private ladder move destinations")
+        mover._move_private_metadata(data, move, keep)
+        data = data[:2]
+    for field in data:
+        if field is not None:
+            field.index_copy_(0, keep, field.index_select(0, move))
 
 
 def _push_flat(cache, fields, lanes, starts, lengths, stage, fused, row_counts):

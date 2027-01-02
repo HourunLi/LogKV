@@ -15,6 +15,66 @@ from litgpt.log_kv_timing import logkv_cache_diagnostics, logkv_timed
 _FIELDS = (0, 1, 2, 8, 9, 10, 11, 12)
 
 
+@triton.jit(do_not_specialize=["N"])
+def _move_int8_meta(S, D, INDEX, N, GATHER: tl.constexpr, BT: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    live = r < N
+    index = tl.load(INDEX + r, live, 0)
+    src = index if GATHER else r
+    dst = r if GATHER else index
+    for i in tl.static_range(8):
+        tl.store(D[i] + dst, tl.load(S[i] + src, live, 0), live)
+
+
+def _move_private_metadata(fields, move, keep):
+    # Each group-32 scale row is exactly four BF16s. Copy its bits as one int64.
+    data = tuple(fields[i] for i in _FIELDS[2:]) + tuple(x.view(torch.int64).view(-1) for x in fields[-2:])
+    n = move.numel()
+    stage = tuple(x.new_empty(n) for x in data)
+    grid = (triton.cdiv(n, 256),)
+    # All blocks must finish reading before any overlapping destination is written.
+    _move_int8_meta[grid](data, stage, move, n, True, 256, num_warps=4)
+    _move_int8_meta[grid](stage, data, keep, n, False, 256, num_warps=4)
+
+
+@triton.jit(do_not_specialize=["N"])
+def _gather_int8_rows(F, S, O, INDEX, N, BT: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    live = r < N
+    src = tl.load(INDEX + r, live, 0)
+    d = tl.arange(0, 128)
+    for i in tl.static_range(2):
+        codes = tl.load(F[i] + src[:, None] * 128 + d[None, :], live[:, None], 0)
+        scales = tl.load(S[i] + src[:, None] * 4 + d[None, :] // 32, live[:, None], 0)
+        value = codes.to(tl.float32) * scales.to(tl.float32)
+        tl.store(O[i] + r[:, None] * 128 + d[None, :], value, live[:, None])
+    for i in tl.static_range(2, 8):
+        tl.store(O[i] + r, tl.load(F[i] + src, live, 0), live)
+
+
+def _gather_private_rows(cache, fields, indices, ranges):
+    """Indices are the device expansion of the host page ranges from _roll_private."""
+    inputs = tuple(fields[i] for i in _FIELDS)
+    scales = (cache.level_k_scale, cache.level_v_scale)
+    rows = len(fields[0])
+    if (not isinstance(indices, torch.Tensor) or indices.ndim != 1 or indices.dtype != torch.long
+            or not indices.is_contiguous() or any(not 0 <= a < b <= rows for a, b in ranges)
+            or any(x.shape != (rows, 128) for x in inputs[:2])
+            or any(x.shape[-1] != 4 or x.numel() != rows * 4 for x in scales)
+            or any(not x.is_contiguous() or x.device != indices.device for x in (*inputs, *scales))):
+        from litgpt.log_kv_int8 import ladder_rows
+        return ladder_rows(cache, fields, indices)
+    n = indices.numel()
+    outputs = tuple(x.new_empty((n, *x.shape[1:]), dtype=torch.float32 if i < 2 else x.dtype)
+                    for i, x in enumerate(inputs))
+    if n:
+        _gather_int8_rows[(triton.cdiv(n, 8),)](inputs, scales, outputs, indices, n, 8, num_warps=4)
+    result = [None] * len(fields)
+    for i, tensor in zip(_FIELDS, outputs):
+        result[i] = tensor
+    return tuple(result)
+
+
 @triton.jit
 def _read(F, S, SI, GI, index, stored_rows, d, mask, DIM: tl.constexpr):
     stored = index < stored_rows
