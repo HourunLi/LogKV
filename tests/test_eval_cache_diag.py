@@ -212,7 +212,8 @@ def test_task_selection_skips_blank_or_none_stages_and_supports_niah_only():
 
 
 @pytest.mark.parametrize("lengths", ["", "256k"])
-def test_eval_launch_uses_selected_python_for_both_jobs(lengths):
+@pytest.mark.parametrize("overwrite", ["0", "1"])
+def test_eval_launch_uses_selected_python_for_both_jobs(lengths, overwrite):
     source = (Path(__file__).resolve().parents[1] / "eval.sh").read_text()
     # The stages (run_stages), run once for a single-length YAML; the trailing barrier cleanup is inert with NODE_RANK=1.
     start = source.index("# The main stage, then the NIAH stage")
@@ -228,11 +229,14 @@ selected_python() { printf 'CALL'; printf ' <%s>' "$@"; printf '\\n'; }
 torchrun() { echo WRONG_INTERPRETER; return 99; }
 '''
     result = subprocess.run(["bash", "-c", shell + source[start:]], capture_output=True, text=True,
-                            env=dict(os.environ, EVAL_LENGTHS=lengths, EVAL_MAIN="1"))
+                            env=dict(os.environ, EVAL_LENGTHS=lengths, EVAL_MAIN="1", EVAL_OVERWRITE=overwrite))
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.count("CALL <-m> <torch.distributed.run>") == 2
     assert result.stdout.count("</checkpoint with spaces>") >= 2
-    if lengths:
+    if overwrite == "1":
+        for stage in ("main", "niah"):
+            assert result.stdout.count(f"<--output_path> </results with spaces/long256k/{stage}>") == 1
+    elif lengths:
         for stage in ("long_tasks", "ruler"):
             assert result.stdout.count(f"<--output_path> </results with spaces/long256k/eval_results_p1024_{stage}.json>") == 1
     else:
@@ -275,8 +279,9 @@ if __name__ == "__main__":
     test_repair_hf_cache_runs_on_node_zero_before_its_barrier()
     test_both_launchers_default_to_every_niah_task()
     test_task_selection_skips_blank_or_none_stages_and_supports_niah_only()
-    test_eval_launch_uses_selected_python_for_both_jobs("")
-    test_eval_launch_uses_selected_python_for_both_jobs("256k")
+    for lengths in ("", "256k"):
+        for overwrite in ("0", "1"):
+            test_eval_launch_uses_selected_python_for_both_jobs(lengths, overwrite)
     test_eval_barrier_is_one_folder_per_job()
     print("HF cache diagnostic check passed")
 

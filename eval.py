@@ -370,7 +370,7 @@ class SafeJSONEncoder(json.JSONEncoder):
         return super().default(obj)
 
 
-def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> None:
+def extract_results_to_csv(results: dict, benchmark: str, output_path: Path, *, raise_on_error: bool = False) -> None:
     """
     从 results 中提取各数据集的 acc 或 acc_norm 数值，输出为 CSV 文件。
     - HellaSwag 数据集：提取 acc_norm,none
@@ -411,6 +411,8 @@ def extract_results_to_csv(results: dict, benchmark: str, output_path: Path) -> 
         print(f"📊 CSV 结果已保存到: {csv_file}")
     except Exception as e:
         print(f"❌ 保存 CSV 失败: {e}")
+        if raise_on_error:
+            raise
 
 BASE = '/home/ma-user/work/bucket-pangu-green/lihourun/data/hf_cache'
 os.environ['HF_HOME'] = BASE
@@ -3021,7 +3023,17 @@ def main(
                 print(f"🔬 诊断汇总已保存到: {diag_file}")
 
             # 🌟 第一步：立即保存原始 results 对象，便于后续恢复
+            overwrite = output_path is not None and os.environ.get("EVAL_OVERWRITE") == "1"
             results_cache_file = Path(os.environ.get("EVAL_RESULTS_CACHE_FILE") or "eval_results_cache.json").expanduser()
+            if output_path is not None:
+                base = Path(output_path).expanduser()
+                if base.suffix.lower() != ".json":
+                    base = base / "eval_results.json"
+                if overwrite:
+                    output_file = base
+                    results_cache_file = base.with_name(f"{base.stem}_cache.json")
+                else:
+                    output_file = base.with_name(f"{base.stem}_{ts}{base.suffix}")
             try:
                 results_cache_file.parent.mkdir(parents=True, exist_ok=True)
                 with open(results_cache_file, "w", encoding="utf-8") as f:
@@ -3038,6 +3050,8 @@ def main(
                     print(f"💾 results 已以字符串形式缓存到: {results_cache_file}")
                 except Exception as e2:
                     print(f"❌ 备用方案也失败了: {e2}")
+                    if overwrite:
+                        raise
                     return
 
             # 🌟 第二步：打印表格
@@ -3135,11 +3149,6 @@ def main(
                     "results": results,
                 }
 
-                base = Path(output_path).expanduser()
-                if base.suffix.lower() == ".json":
-                    output_file = base.with_name(f"{base.stem}_{ts}{base.suffix}")
-                else:
-                    output_file = base / f"eval_results_{ts}.json"
                 output_file.parent.mkdir(parents=True, exist_ok=True)
 
                 try:
@@ -3156,6 +3165,8 @@ def main(
                         print(f"✅ 完整结果已以备用方案保存到: {output_file}")
                     except Exception as e2:
                         print(f"❌ 备用方案也失败了: {e2}")
+                        if overwrite:
+                            raise
 
                 # 🌟 第四步：保存推理时延 xlsx
                 inference_xlsx = output_file.with_suffix(".inference_metrics.xlsx")
@@ -3188,9 +3199,11 @@ def main(
                     print(f"📊 推理时延指标已保存至 {inference_xlsx}")
                 except Exception as e:
                     print(f"⚠️ 推理时延 xlsx 保存失败: {e}")
+                    if overwrite:
+                        inference_xlsx.unlink(missing_ok=True)
 
                 # 🌟 第五步：生成 CSV 结果文件
-                extract_results_to_csv(results, benchmark, output_file)
+                extract_results_to_csv(results, benchmark, output_file, raise_on_error=overwrite)
 
         eval_done = True
     finally:

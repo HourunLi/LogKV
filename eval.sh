@@ -261,7 +261,7 @@ for path in (tokenizer_dir, save_dir, resume_dir, ckpt_dir, os.path.join("checkp
 emit("SAVE_DIR", save_dir)
 emit("EVAL_CHECKPOINT_AVAILABLE", int(checkpoint_available))
 emit("EVAL_ARCH_NAME", cfg.get("arch_name") or "")
-emit("EVAL_OUTPUT_DIR", output_path)
+emit("EVAL_OUTPUT_DIR", os.environ.get("EVAL_OUTPUT_ROOT") or output_path)
 emit("EVAL_OUTPUT_BASENAME", result_basename)
 emit("CONFIG_BENCHMARKS", benchmark)
 emit("LOG_KV_B", value_or("log_kv_B", 512))
@@ -830,7 +830,11 @@ run_stages() {
         output_path="${output_path%/}/${EVAL_OUTPUT_BASENAME}"
     fi
     local ruler_output_path=${output_path}
-    if [ -n "${EVAL_LENGTHS}" ] && [[ ${EVAL_OUTPUT_BASENAME} == *.json ]]; then
+    if [ "${EVAL_OVERWRITE:-0}" = "1" ]; then
+        # Each stage writes its own eval_results.json and companion files.
+        output_path="${EVAL_OUTPUT_DIR%/}/main"
+        ruler_output_path="${EVAL_OUTPUT_DIR%/}/niah"
+    elif [ -n "${EVAL_LENGTHS}" ] && [[ ${EVAL_OUTPUT_BASENAME} == *.json ]]; then
         # Both stages can finish in the same second within one length directory.
         ruler_output_path="${output_path%.json}_ruler.json"
         output_path="${output_path%.json}_long_tasks.json"
