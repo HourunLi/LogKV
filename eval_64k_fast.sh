@@ -4,15 +4,21 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 arms=(fast compact)
 limit=2
+parallel=0
 root=/home/ma-user/work/bucket-pangu-green/lihourun/efficiency/64k/logkv_ab
 if (( $# == 1 )) && [[ $1 == --with-ref ]]; then
     arms=(ref fast compact)
-elif (( $# == 1 || $# == 2 )) && [[ $1 == --tune && ${2-2} =~ ^([2-9]|[1-9][0-9]|100)$ ]]; then
+elif (( $# == 1 || $# == 2 )) && [[ ( $1 == --tune || $1 == --tune-parallel ) && ${2-2} =~ ^([2-9]|[1-9][0-9]|100)$ ]]; then
     arms=(fast kernels flush4k)
     limit=${2-2}
-    root="$root/tune_n$limit"
+    if [[ $1 == --tune-parallel ]]; then
+        parallel=1
+        root="$root/tune_parallel_n$limit"
+    else
+        root="$root/tune_n$limit"
+    fi
 elif (( $# )); then
-    echo "Usage: $0 [--with-ref | --tune [samples-per-task: 2..100]]" >&2
+    echo "Usage: $0 [--with-ref | {--tune|--tune-parallel} [samples-per-task: 2..100]]" >&2
     exit 2
 fi
 
@@ -21,7 +27,9 @@ flags=(LOGKV_EVAL_SHARED_POS LOGKV_PREFILL_PAGE_PLAN LOGKV_ALPHA_PREFETCH_K_ONLY
 kernels=(LOGKV_DIRECT_PAGE_PACK LOGKV_FUSED_LADDER_STORE LOGKV_FUSED_DECODE_REDUCE)
 # eval.py uses setdefault for fast flags, so inherited values would contaminate the comparison.
 unset "${flags[@]}" LOGKV_PREFILL_PROFILE_DIR DIAG_ARGS
-for arm in "${arms[@]}"; do
+
+run_arm() {
+    local arm=$1 gpu=$2 port=$3 tag=$4 result old fast compact config flag
     result="$root/$arm/long64k/niah/eval_results.json"
     old=""
     if [[ -f "$result" ]]; then old=$(cksum < "$result"); fi
@@ -39,19 +47,45 @@ for arm in "${arms[@]}"; do
         config=exp/qwen8b-32k/eval_dh_on_demand_flush4k.yaml
     fi
     echo "===== 64K RULER $arm ====="
-    CUDA_VISIBLE_DEVICES=0 GPUS_PER_NODE=1 MA_NUM_HOSTS=1 LITGPT_EXPECTED_WORLD_SIZE=1 \
-        MAIN_EVAL_MASTER_PORT=29610 NIAH_EVAL_MASTER_PORT=29611 \
+    CUDA_VISIBLE_DEVICES="$gpu" GPUS_PER_NODE=1 MA_NUM_HOSTS=1 LITGPT_EXPECTED_WORLD_SIZE=1 \
+        MAIN_EVAL_MASTER_PORT="$port" NIAH_EVAL_MASTER_PORT=$((port + 1)) \
         MAIN_ONLY=0 NIAH_ONLY=0 YARN_MODE=per_length LOGKV_EVAL_MLP_CHUNK=2048 \
         EVAL_MAIN=0 EVAL_LENGTHS=64k EVAL_SUITES=ruler LIMIT="$limit" \
         LOGKV_ROUTE_OVERLAP=0 LOGKV_EVAL_FAST="$fast" LOGKV_COMPACT_RECENT="$compact" \
-        LOGKV_EVAL_TOKEN_HASH=1 EVAL_OVERWRITE=1 EVAL_BARRIER_TAG="eff_dh_64k_$arm" \
+        LOGKV_EVAL_TOKEN_HASH=1 EVAL_OVERWRITE=1 EVAL_BARRIER_TAG="eff_dh_64k_$tag" \
         EVAL_OUTPUT_ROOT="$root/$arm" \
         bash eval.sh "$config"
     if [[ ! -s "$result" || "$old" == "$(cksum < "$result")" ]]; then
         echo "STOP $arm: missing or unchanged $result" >&2
         exit 1
     fi
-done
+}
+
+if (( parallel )); then
+    mkdir -p "$root"
+    # Give each job a process group so an interrupt also reaches eval.sh and torchrun.
+    set -m
+    trap 'for pid in $(jobs -p); do kill -TERM -- "-$pid" 2>/dev/null || :; done; wait; exit 130' INT TERM HUP
+    for gpu in "${!arms[@]}"; do
+        arm=${arms[gpu]}
+        echo "GPU $gpu $arm  $root/$arm.log"
+        run_arm "$arm" "$gpu" "$((29612 + 2 * gpu))" "parallel_$arm" > "$root/$arm.log" 2>&1 &
+        pids[gpu]=$!
+    done
+    status=0
+    for gpu in "${!arms[@]}"; do
+        wait "${pids[gpu]}" || {
+            status=$?
+            arm=${arms[gpu]}
+            echo "STOP $arm on GPU $gpu failed (exit $status), see $root/$arm.log" >&2
+        }
+    done
+    trap - INT TERM HUP
+    set +m
+    if (( status )); then exit "$status"; fi
+else
+    for arm in "${arms[@]}"; do run_arm "$arm" 0 29610 "$arm"; done
+fi
 
 "${PYTHON_BIN:-python3}" - "$root" "$limit" "${flags[*]}" "${kernels[*]}" "${arms[@]}" <<'PY'
 import json

@@ -564,11 +564,16 @@ JSON 的 `inference_metrics.generate_until` 逐条增加 `prompt_token_sha256`�
 同一权重、输入和生成设置下先按样本核对两项摘要，再比较预热后的速度。生成一致只覆盖这些样本，
 GPU 数值一致性还需运行相应的 CUDA 测试。
 
-### 64K 单卡算子和 flush 对照
+### 64K 算子和 flush 对照
 
-`bash eval_64k_fast.sh --tune` 在 GPU 0 上依次运行下列三组。每次仅推理一条请求，使用同一检查点和
-13 个 RULER 任务。每任务默认 2 题，追加整数可指定 2–100 题，例如 `bash eval_64k_fast.sh --tune 8`。
-输出覆盖 `efficiency/64k/logkv_ab/tune_n<题数>/<组名>/long64k/niah/eval_results.json`。
+`bash eval_64k_fast.sh --tune-parallel` 同时启动三组，GPU 0 跑 `fast`，GPU 1 跑 `kernels`，GPU 2 跑 `flush4k`。
+各组独立使用一张卡，每次仅推理一条请求，使用同一检查点和 13 个 RULER 任务。每任务默认 2 题，
+追加整数可指定 2–100 题，例如 `bash eval_64k_fast.sh --tune-parallel 8`。
+并行结果写入 `efficiency/64k/logkv_ab/tune_parallel_n<题数>/`，各组日志为 `<组名>.log`，
+数据为 `<组名>/long64k/niah/eval_results.json`。重复运行覆盖同一目录，三组都成功才汇总。
+
+`bash eval_64k_fast.sh --tune` 保留 GPU 0 串行对照，写入 `efficiency/64k/logkv_ab/tune_n<题数>/`。
+并行适合快速筛查。不同卡的负载和共享 CPU 资源可能影响计时，正式报告前建议用串行模式复核。
 无参数和 `--with-ref` 仍使用原来的 2K 对照，严格核对生成 token。
 
 | 组名 | 运行设置 | 近期窗口 / flush / 预填块 | 物理存储 |

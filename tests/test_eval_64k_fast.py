@@ -27,19 +27,36 @@ def test_flush4k_launch(tmp_path):
     assert launches[0] == launches[1]
 
 
-@pytest.mark.parametrize("failure", ["", "prompt", "kernel"])
-def test_tune_report(tmp_path, failure):
+@pytest.mark.parametrize("mode,failure", [
+    ("--tune", ""), ("--tune", "prompt"), ("--tune", "kernel"),
+    ("--tune-parallel", ""), ("--tune-parallel", "worker"), ("--tune-parallel", "stale"),
+])
+def test_tune_report(tmp_path, mode, failure):
     script = (ROOT / "eval_64k_fast.sh").read_text()
     root = next(line for line in script.splitlines() if line.startswith("root="))
     (tmp_path / "run.sh").write_text(script.replace(root, 'root="$PWD/results"'))
     shutil.copy(ROOT / "long_eval_plan.py", tmp_path)
     (tmp_path / "eval.sh").write_text("""set -e
 arm=$(basename "$EVAL_OUTPUT_ROOT")
-[[ $CUDA_VISIBLE_DEVICES == 0 && $GPUS_PER_NODE == 1 && $LIMIT == 2 ]]
+[[ $GPUS_PER_NODE == 1 && $MA_NUM_HOSTS == 1 && $LITGPT_EXPECTED_WORLD_SIZE == 1 && $LIMIT == 2 ]]
+if [[ $MODE == --tune-parallel ]]; then
+    echo "$CUDA_VISIBLE_DEVICES $MAIN_EVAL_MASTER_PORT $NIAH_EVAL_MASTER_PORT $EVAL_BARRIER_TAG" > "$arm.started"
+    # No job may finish until all three have started.
+    for i in {1..150}; do
+        if [[ -f fast.started && -f kernels.started && -f flush4k.started ]]; then break; fi
+        sleep 0.02
+    done
+    [[ -f fast.started && -f kernels.started && -f flush4k.started ]]
+    echo "running $arm"
+    if [[ $arm == kernels && $FAILURE == stale ]]; then exit 0; fi
+else
+    [[ $CUDA_VISIBLE_DEVICES == 0 && $MAIN_EVAL_MASTER_PORT == 29610 && $NIAH_EVAL_MASTER_PORT == 29611 ]]
+fi
 if [[ $arm == fast ]]; then [[ -z $LOGKV_DIRECT_PAGE_PACK ]]; else [[ $LOGKV_DIRECT_PAGE_PACK == 1 ]]; fi
 if [[ $arm == flush4k ]]; then [[ $LOGKV_COMPACT_RECENT == 1 && $1 == *flush4k.yaml ]]; fi
 mkdir -p "$EVAL_OUTPUT_ROOT/long64k/niah"
 cp "$arm.json" "$EVAL_OUTPUT_ROOT/long64k/niah/eval_results.json"
+if [[ $arm == kernels && $FAILURE == worker ]]; then exit 7; fi
 """)
     fast = ["LOGKV_" + k for k in ("EVAL_SHARED_POS", "PREFILL_PAGE_PLAN", "ALPHA_PREFETCH_K_ONLY",
                                     "FUSED_LADDER_READ", "FUSED_LADDER_MOVE", "DECODE_GQA")]
@@ -65,8 +82,27 @@ cp "$arm.json" "$EVAL_OUTPUT_ROOT/long64k/niah/eval_results.json"
                     metadata={"max_seq_lengths": [65536]}, cache_budget={"persistent_cache_bytes": 3984536448},
                     inference_metrics=report, results=dict(samples=samples, results=means))
         (tmp_path / f"{arm}.json").write_text(json.dumps(data))
-    env = dict(os.environ, PYTHON_BIN=sys.executable, LOGKV_DIRECT_PAGE_PACK="1")
-    done = subprocess.run(["bash", "run.sh", "--tune"], cwd=tmp_path, env=env, capture_output=True, text=True)
+    parallel = tmp_path / "results/tune_parallel_n2"
+    if failure == "stale":
+        prior = parallel / "kernels/long64k/niah/eval_results.json"
+        prior.parent.mkdir(parents=True)
+        shutil.copy(tmp_path / "kernels.json", prior)
+    env = dict(os.environ, PYTHON_BIN=sys.executable, LOGKV_DIRECT_PAGE_PACK="1", MODE=mode, FAILURE=failure)
+    done = subprocess.run(["bash", "run.sh", mode], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
+    if mode == "--tune-parallel":
+        tags = set()
+        for gpu, arm in enumerate(("fast", "kernels", "flush4k")):
+            device, main, niah, tag = (tmp_path / f"{arm}.started").read_text().split()
+            assert (int(device), int(main), int(niah)) == (gpu, 29612 + 2 * gpu, 29613 + 2 * gpu)
+            assert tag != f"eff_dh_64k_{arm}"
+            tags.add(tag)
+            assert f"running {arm}" in (parallel / f"{arm}.log").read_text()
+        assert len(tags) == 3
+        if failure:
+            assert done.returncode == (7 if failure == "worker" else 1), done
+            assert "kernels.log" in done.stderr
+            assert "Peak_GiB" not in done.stdout
+            return
     if failure:
         assert done.returncode and failure in done.stderr, done
     else:
