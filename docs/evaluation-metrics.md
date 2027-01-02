@@ -566,7 +566,7 @@ GPU 数值一致性还需运行相应的 CUDA 测试。
 
 ### 64K 算子和 flush 对照
 
-`bash eval_64k_fast.sh --tune-parallel` 同时启动三组，GPU 0 跑 `fast`，GPU 1 跑 `kernels`，GPU 2 跑 `flush4k`。
+`bash eval_64k_fast.sh --tune-parallel` 同时启动三组，GPU 5 跑 `fast`，GPU 6 跑 `kernels`，GPU 7 跑 `flush4k`。
 各组独立使用一张卡，每次仅推理一条请求，使用同一检查点和 13 个 RULER 任务。每任务默认 2 题，
 追加整数可指定 2–100 题，例如 `bash eval_64k_fast.sh --tune-parallel 8`。
 并行结果写入 `efficiency/64k/logkv_ab/tune_parallel_n<题数>/`，各组日志为 `<组名>.log`，

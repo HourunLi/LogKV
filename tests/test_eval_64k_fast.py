@@ -91,15 +91,17 @@ if [[ $arm == kernels && $FAILURE == worker ]]; then exit 7; fi
     done = subprocess.run(["bash", "run.sh", mode], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=20)
     if mode == "--tune-parallel":
         tags = set()
-        for gpu, arm in enumerate(("fast", "kernels", "flush4k")):
+        for i, arm in enumerate(("fast", "kernels", "flush4k")):
             device, main, niah, tag = (tmp_path / f"{arm}.started").read_text().split()
-            assert (int(device), int(main), int(niah)) == (gpu, 29612 + 2 * gpu, 29613 + 2 * gpu)
+            assert (int(device), int(main), int(niah)) == (5 + i, 29612 + 2 * i, 29613 + 2 * i)
+            assert f"GPU {5 + i} {arm} " in done.stdout
             assert tag != f"eff_dh_64k_{arm}"
             tags.add(tag)
             assert f"running {arm}" in (parallel / f"{arm}.log").read_text()
         assert len(tags) == 3
         if failure:
             assert done.returncode == (7 if failure == "worker" else 1), done
+            assert "kernels on GPU 6 failed" in done.stderr
             assert "kernels.log" in done.stderr
             assert "Peak_GiB" not in done.stdout
             return

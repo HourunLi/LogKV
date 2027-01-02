@@ -66,18 +66,20 @@ if (( parallel )); then
     # Give each job a process group so an interrupt also reaches eval.sh and torchrun.
     set -m
     trap 'for pid in $(jobs -p); do kill -TERM -- "-$pid" 2>/dev/null || :; done; wait; exit 130' INT TERM HUP
-    for gpu in "${!arms[@]}"; do
-        arm=${arms[gpu]}
+    gpus=(5 6 7)
+    for i in "${!arms[@]}"; do
+        gpu=${gpus[i]}
+        arm=${arms[i]}
         echo "GPU $gpu $arm  $root/$arm.log"
-        run_arm "$arm" "$gpu" "$((29612 + 2 * gpu))" "parallel_$arm" > "$root/$arm.log" 2>&1 &
-        pids[gpu]=$!
+        run_arm "$arm" "$gpu" "$((29612 + 2 * i))" "parallel_$arm" > "$root/$arm.log" 2>&1 &
+        pids[i]=$!
     done
     status=0
-    for gpu in "${!arms[@]}"; do
-        wait "${pids[gpu]}" || {
+    for i in "${!arms[@]}"; do
+        wait "${pids[i]}" || {
             status=$?
-            arm=${arms[gpu]}
-            echo "STOP $arm on GPU $gpu failed (exit $status), see $root/$arm.log" >&2
+            arm=${arms[i]}
+            echo "STOP $arm on GPU ${gpus[i]} failed (exit $status), see $root/$arm.log" >&2
         }
     done
     trap - INT TERM HUP
