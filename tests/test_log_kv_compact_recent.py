@@ -69,9 +69,9 @@ def test_compact_recent_cache_and_bytes(monkeypatch, device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("together", [False, True])
+@pytest.mark.parametrize("together,window", [(False, 8), (True, 8), (True, 16)])
 @torch.no_grad()
-def test_compact_recent_prefill_decode_logits(monkeypatch, device, together):
+def test_compact_recent_prefill_decode_logits(monkeypatch, device, together, window):
     torch.manual_seed(53)
     monkeypatch.setattr(LogStructuredKVCache, "_route_overlap", False)
     monkeypatch.setattr(LogStructuredKVCache, "_alpha_prefetch_on_cpu", True)
@@ -81,6 +81,8 @@ def test_compact_recent_prefill_decode_logits(monkeypatch, device, together):
         for flag in ("EVAL_SHARED_POS", "PREFILL_PAGE_PLAN", "ALPHA_PREFETCH_K_ONLY",
                      "FUSED_LADDER_READ", "FUSED_LADDER_MOVE", "DECODE_GQA"):
             monkeypatch.setenv("LOGKV_" + flag, str(i if together else 0))
+        for flag in ("DIRECT_PAGE_PACK", "FUSED_LADDER_STORE"):
+            monkeypatch.setenv("LOGKV_" + flag, str(i if window == 16 else 0))
 
     # With GQA and a prefix spanning several 512-token splits, also exercise the combined decode path.
     cfg = Config(block_size=512, n_layer=2, n_embd=64, n_head=8 if together else 2, head_size=128, n_query_groups=2,
@@ -93,7 +95,9 @@ def test_compact_recent_prefill_decode_logits(monkeypatch, device, together):
             model.bfloat16()
         model.set_alpha_span_boundary_ids([0, 3, 7])
         options = F | {"B_prime": 43} if together else F
-        model.set_log_kv_cache(batch_size=1, device=device, prefill_block=8, second_order_scale=0., **options, **DEMAND)
+        # The 4K experiment flushes twice the exact pool capacity. Compare layouts at the same schedule.
+        options = options | dict(recent_size=window, semantic_flush_granularity=window)
+        model.set_log_kv_cache(batch_size=1, device=device, prefill_block=window, second_order_scale=0., **options, **DEMAND)
     ids = torch.randint(41, (1, 128), device=device)
     start = 0
     for n in (19, 13, 65, 1, 1, 1, 1, 1, 1, 1, 1, 1):

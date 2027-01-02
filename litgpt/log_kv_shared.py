@@ -341,6 +341,19 @@ def _roll_partial(cache, lane, depths, physical, wanted, merges, spills):
     return True
 
 
+def _store_private(cache, fields, dst, rows, fused, ranges):
+    from litgpt.log_kv_cache import _ALL_ON_DEMAND, _fused_on
+
+    if (fused is not None and os.getenv("LOGKV_FUSED_LADDER_STORE") == "1" and _fused_on(dst)
+            and cache.ablation == _ALL_ON_DEMAND and cache.alpha_swap_policy == "p3"
+            and cache.real_int8 and cache.sim_round_ladder is None
+            and not cache.allocate_second_order and not torch.is_grad_enabled()
+            and fused._store_private_rows(cache, fields, dst, rows, ranges)):
+        cache.inference_kernels.add("LOGKV_FUSED_LADDER_STORE")
+        return
+    store_rows(cache, fields, dst, rows)
+
+
 def _roll_private(cache, pending, fields, fused, row_counts):
     """Make room in L0 only on lanes with a full L0 and more arrivals."""
     from litgpt.log_kv_cache import _ALL_ON_DEMAND, _upload
@@ -418,7 +431,8 @@ def _roll_private(cache, pending, fields, fused, row_counts):
                 keep.extend(_page_ranges(pages, width, done + n, end - n))
         lengths = np.asarray([2 * job[-1] for job in jobs], dtype=np.int64)
         layout = make_layout(lengths, "cpu").numpy().ravel()
-        take, dst, move_idx, keep_idx, metadata = cache._semantic_index_tensors(device, src, dst, move, keep, extra=layout)
+        take, write, move_idx, keep_idx, metadata = cache._semantic_index_tensors(
+            device, src, dst, move, keep, extra=layout)
         # The page ranges let us validate indices without synchronizing the device.
         if private and os.getenv("LOGKV_FUSED_LADDER_READ") == "1":
             compact = fused._gather_private_rows(cache, fields, take, src)
@@ -429,11 +443,11 @@ def _roll_private(cache, pending, fields, fused, row_counts):
         if getattr(cache, "_phase2_merges", None) is not None:
             cache._phase2_merges.beta(compact, stage, layout, cuts, [job[0] for job in jobs], lengths)
         del compact
-        store_rows(cache, fields, dst, stage)
+        _store_private(cache, fields, write, stage, fused, dst)
         del stage
         _move_int8_rows(cache, fields, move_idx, keep_idx, mover, (move, keep))
         if row_counts is not None:
-            row_counts["computed_rows"] += dst.numel()
+            row_counts["computed_rows"] += write.numel()
             row_counts["moved_rows"] += move_idx.numel()
     if moves:
         # Read both Beta inputs before recycling either address. Move raw INT8 and scales once.
@@ -633,10 +647,10 @@ def _append_deferred(cache, lanes, counts, block, fields, fused, row_counts):
         if src:
             if sum(b - a for a, b in src) == len(block[0]):
                 (write,) = cache._semantic_index_tensors(device, dst)
-                store_rows(cache, fields, write, block)
+                _store_private(cache, fields, write, block, fused, dst)
             else:
                 take, write = cache._semantic_index_tensors(device, src, dst)
-                store_rows(cache, fields, write, _take(block, take))
+                _store_private(cache, fields, write, _take(block, take), fused, dst)
             if row_counts is not None:
                 row_counts["moved_rows"] += write.numel()
         if pending:

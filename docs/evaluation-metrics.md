@@ -564,6 +564,35 @@ JSON 的 `inference_metrics.generate_until` 逐条增加 `prompt_token_sha256`�
 同一权重、输入和生成设置下先按样本核对两项摘要，再比较预热后的速度。生成一致只覆盖这些样本，
 GPU 数值一致性还需运行相应的 CUDA 测试。
 
+### 64K 单卡算子和 flush 对照
+
+`bash eval_64k_fast.sh --tune` 在 GPU 0 上依次运行下列三组。每次仅推理一条请求，使用同一检查点和
+13 个 RULER 任务。每任务默认 2 题，追加整数可指定 2–100 题，例如 `bash eval_64k_fast.sh --tune 8`。
+输出覆盖 `efficiency/64k/logkv_ab/tune_n<题数>/<组名>/long64k/niah/eval_results.json`。
+无参数和 `--with-ref` 仍使用原来的 2K 对照，严格核对生成 token。
+
+| 组名 | 运行设置 | 近期窗口 / flush / 预填块 | 物理存储 |
+|---|---|---|---|
+| `fast` | 前述六项优化 | 2048 / 2048 / 2048 | 双窗口 |
+| `kernels` | fast 加下述三项 Triton 算子 | 2048 / 2048 / 2048 | 双窗口 |
+| `flush4k` | kernels 加 `LOGKV_COMPACT_RECENT=1` | 4096 / 4096 / 4096 | 单窗口 |
+
+三项新开关均默认关闭，`LOGKV_EVAL_FAST=1` 不会启用它们。
+`LOGKV_DIRECT_PAGE_PACK` 按页直接将 INT8 梯子写入原 Flash 输入，保留顺序、质量偏置和补齐宽度。
+`LOGKV_FUSED_LADDER_STORE` 复用 PyTorch 计算的 FP32 尺度，融合私有页的量化和分散写回。
+`LOGKV_FUSED_DECODE_REDUCE` 对单 token 的 32 个查询头、8 个 KV 组、128 维分段结果做 FP32 归约，
+浮点求和顺序可能变化。`inference_metrics.launched_logkv_kernels` 记录本次至少发射过一次的实验算子。
+脚本核对三项是否实际发射，不能据此推断每次调用都走了该路径。
+
+三组固定精确池 2048、sink 16、每页 354 行，核对 36 层常驻缓存均为 3,984,536,448 字节。
+4K 同时改变精确可见范围、路由更新时机和预填块大小，可能改变入池内容和得分。它在相同常驻预算下
+增大了预填工作区，仍需单独报告实测峰值。每个任务的第 0 题用于预热，其余题统计速度和峰值。
+脚本同时给出全部计时请求的解码速度比，以及生成 token 完全相同且有解码步骤的子集上的速度比。
+
+质量对照含预热题，逐题核对任务、文档、实际输入 token 和目标答案，比较 65536 长度得分。
+`Mean13` 为 13 项等权均值，`Score_up` 和 `Score_down` 按逐题分数升降计数，包含部分得分变化。
+生成 token 变化与得分升降分别统计。每任务 2 题只能用来筛查，无法证明精度无损。
+
 ## BABILong 32K 回答前缀诊断
 
 在仓库根目录运行 [独立诊断](../unused/babilong_prefix.py)。每张可见 GPU 默认加载一份原始

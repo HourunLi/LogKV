@@ -50,6 +50,9 @@ _LOGKV_EVAL_FAST_FLAGS = (
     "LOGKV_EVAL_SHARED_POS", "LOGKV_PREFILL_PAGE_PLAN", "LOGKV_ALPHA_PREFETCH_K_ONLY",
     "LOGKV_FUSED_LADDER_READ", "LOGKV_FUSED_LADDER_MOVE", "LOGKV_DECODE_GQA",
 )
+_LOGKV_EXPERIMENTAL_KERNELS = (
+    "LOGKV_DIRECT_PAGE_PACK", "LOGKV_FUSED_LADDER_STORE", "LOGKV_FUSED_DECODE_REDUCE",
+)
 
 
 # ==========================================
@@ -2972,8 +2975,13 @@ def main(
         _hb("simple_evaluate 已返回")
         if results:
             _drop_empty_lengths(results)
+        launched = set()
+        if os.getenv("LOGKV_EVAL_TOKEN_HASH") == "1":
+            for block in lm_model.model.transformer.h:
+                launched.update(getattr(block.attn.kv_cache, "inference_kernels", ()))
         speed_samples = lm_model.all_gather_results(
             [{"generation": lm_model.gen_metrics, "scoring": lm_model.ppl_metrics,
+              "launched_kernels": sorted(launched),
               "cache_budget": lm_model.cache_budget, "tier_stats": lm_model.tier_stats}], tag="inference speed and cache budget",
         )
 
@@ -2994,8 +3002,12 @@ def main(
             }
             if os.getenv("LOGKV_EVAL_TOKEN_HASH") == "1":
                 inference_report["requested_logkv_optimizations"] = [
-                    key for key in (*_LOGKV_EVAL_FAST_FLAGS, "LOGKV_COMPACT_RECENT") if os.getenv(key) == "1"
+                    key for key in (*_LOGKV_EVAL_FAST_FLAGS, "LOGKV_COMPACT_RECENT", *_LOGKV_EXPERIMENTAL_KERNELS)
+                    if os.getenv(key) == "1"
                 ]
+                inference_report["launched_logkv_kernels"] = sorted({
+                    key for rank in speed_samples for key in rank["launched_kernels"]
+                })
             if lm_model.tier_stats is not None:
                 tier = Counter()
                 for rank in speed_samples:

@@ -1,4 +1,4 @@
-"""One kernel writes pooled RoPE keys, mass bias, recent and current K/V.
+"""Pack pooled RoPE keys, mass bias, recent and current K/V.
 
 No attention implementation lives here. The result goes to PyTorch Flash SDPA.
 Compile with enable_fp_fusion=False to match the reference RoPE rounding order.
@@ -7,6 +7,38 @@ Compile with enable_fp_fusion=False to match the reference RoPE rounding order.
 import torch
 import triton
 import triton.language as tl
+
+
+@triton.jit(do_not_specialize=["OCAP"])
+def _pack_pages(LK, LV, W, LKS, LVS, PAGES, OK, OV, OCAP,
+                N: tl.constexpr, NP: tl.constexpr, TILES: tl.constexpr, BT: tl.constexpr):
+    """Post-RoPE INT8 ladder only. The last range is padding and can span many pages."""
+    lane = tl.program_id(1).to(tl.int64)
+    tile = tl.program_id(0)
+    page = tl.minimum(tile // TILES, NP)
+    start = (tile - page * TILES) * BT
+    desc = PAGES + (lane * (NP + 1) + page) * 3
+    count = tl.load(desc + 2)
+    if start >= count:
+        return
+    src = tl.load(desc)
+    dst = tl.load(desc + 1)
+    row = start + tl.arange(0, BT)
+    live = row < count
+    ix = lane * N + src + row
+    out = (lane * OCAP + dst + row) * 136
+    mass = tl.load(W + ix, live & (src >= 0), 0)
+    valid = mass > 0
+    d = tl.arange(0, 128)
+    for i in tl.static_range(2):
+        codes = tl.load((LK, LV)[i] + ix[:, None] * 128 + d[None, :], valid[:, None], 0)
+        scales = tl.load((LKS, LVS)[i] + ix[:, None] * 4 + d[None, :] // 32, valid[:, None], 0)
+        tl.store((OK, OV)[i] + out[:, None] + d[None, :], codes.to(tl.float32) * scales.to(tl.float32), live[:, None])
+    bias = tl.where(valid, tl.log(tl.maximum(mass, 1.0)), -10000.0)
+    extra = tl.arange(0, 8)
+    tail = out[:, None] + 128 + extra[None, :]
+    tl.store(OK + tail, tl.where(extra[None, :] == 0, bias[:, None], 0.0), live[:, None])
+    tl.store(OV + tail, 0.0, live[:, None])
 
 
 @triton.jit(do_not_specialize=[
@@ -127,9 +159,16 @@ def _pack(
     tl.store(OV + out, vval, mask)
 
 
-def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0):
-    indices, positions, _, valid = plan
-    pooled, recent, current = indices.size(-1), cache.recent_count, k.size(2)
+def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0, *, pages=None):
+    if pages is None:
+        indices, positions, _, valid = plan
+        pooled = indices.size(-1)
+    else:
+        descriptors, pooled, max_pad = pages
+        # START skips the ladder, so these three pointers are never dereferenced.
+        indices = positions = cache.level_sum_wp
+        valid = cache.pad_mask
+    recent, current = cache.recent_count, k.size(2)
     exact = cache.alpha_count
     length = pooled + exact + recent + current
     if buffers is None:
@@ -139,6 +178,16 @@ def pack(cache, plan, k, v, dim, buffers=None, skip_pooled=False, recent_start=0
         ka, va = buffers
     capacity = ka.size(2)
     start = pooled + exact + recent_start if skip_pooled else 0
+    if pages is not None and pooled:
+        n_pages = cache.K_max * cache.L_alloc
+        tiles = triton.cdiv(cache.B_prime, 16)
+        grid = (n_pages * tiles + triton.cdiv(max_pad, 16), k.size(0) * k.size(1))
+        _pack_pages[grid](
+            cache.level_k, cache.level_v, cache.level_w, cache.level_k_scale, cache.level_v_scale,
+            descriptors, ka, va, capacity, n_pages * cache.B_prime, n_pages, tiles, 16,
+            num_warps=4, enable_fp_fusion=False,
+        )
+        start = pooled
     work = length - start
     if work:
         _pack[(k.size(0) * k.size(1), triton.cdiv(work, 16))](

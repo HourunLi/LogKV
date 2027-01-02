@@ -807,6 +807,7 @@ class LogStructuredKVCache(nn.Module):
         self.semantic_clusters = bool(semantic_clusters)
         self.alpha_exact_tokens = int(alpha_exact_tokens)
         self.ablation = ablation
+        self.inference_kernels: set[str] = set()  # Successful launches across requests on this cache.
         self.no_log = no_log or ablation == "no_log"
         self._all_on_demand = ablation in (_ALL_ON_DEMAND, _ALL_ON_DEMAND_SOFT, _ALL_ON_DEMAND_CAPPED)
         self._borrow_exact_pages = self._all_on_demand or ablation in (
@@ -7259,13 +7260,8 @@ class LogStructuredKVCache(nn.Module):
         slot_valid = torch.arange(pooled_slots, device=flat_valid.device).view(1, 1, -1) < valid_count.unsqueeze(-1)
         return physical_idx, anchor_sel, M_s, slot_valid
 
-    def _semantic_mid_attention_plan(self, *, pack_only=False):
-        """Enumerate occupied ranges from host counts; no sort, flip, or CUDA scalar read.
-
-        Midpoints of positive-weight entries already lie inside [lo, hi], so
-        this path never reads either endpoint. Segment-alignment pads remain
-        masked inside occupied ranges; there are none in the fast configuration.
-        """
+    def _semantic_mid_ranges(self):
+        """Physical starts and occupied counts in logical attention order."""
         # Whole-array form of the per-lane (cluster, top level first) loop.
         counts = np.asarray(self._semantic_counts, dtype=np.int64)[..., ::-1]
         if self.shared_tier and (self._shared_tier_started or not self._skip_empty_shared_tier):
@@ -7276,6 +7272,33 @@ class LogStructuredKVCache(nn.Module):
         levels = (self._deferred_pages[..., ::-1] if self._deferred_pages is not None
                   else np.arange(self.L_alloc - 1, -1, -1, dtype=np.int64))
         starts = ((np.arange(self.K_max)[:, None] * self.L_alloc + levels) * self.B_prime).reshape(-1, counts.shape[1])
+        return starts, counts
+
+    def _semantic_prefill_pages(self):
+        """One (source, destination, length) per page, plus each lane's padding."""
+        starts, counts = self._semantic_mid_ranges()
+        ends = counts.cumsum(1)
+        sizes = ends[:, -1]
+        width = int(sizes.max(initial=0))
+        if not width:
+            return None, 0, 0
+        pages = np.empty((len(sizes), counts.shape[1] + 1, 3), dtype=np.int32)
+        pages[:, :-1, 0] = starts
+        pages[:, :-1, 1] = ends - counts
+        pages[:, :-1, 2] = counts
+        pages[:, -1, 0] = -1
+        pages[:, -1, 1] = sizes
+        pages[:, -1, 2] = width - sizes
+        return _upload(pages, self.level_w.device), width, width - int(sizes.min())
+
+    def _semantic_mid_attention_plan(self, *, pack_only=False):
+        """Enumerate occupied ranges from host counts; no sort, flip, or CUDA scalar read.
+
+        Midpoints of positive-weight entries already lie inside [lo, hi], so
+        this path never reads either endpoint. Segment-alignment pads remain
+        masked inside occupied ranges; there are none in the fast configuration.
+        """
+        starts, counts = self._semantic_mid_ranges()
         sizes = counts.sum(1)
         width = int(sizes.max(initial=0))
         shape = (self.batch_size, self.n_groups, width)
@@ -8213,10 +8236,19 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
         return attention(cache, q, k, v, scale, causal_tail)
     if not _mid_flash_supported(cache, q, k, v, scale):
         return None
-    from litgpt.log_kv_pack import pack_mid_kv
+    from litgpt.log_kv_pack import _triton_packer, pack_mid_kv
 
     dim = ((max(q.size(-1) + 1, v.size(-1)) + 7) // 8) * 8
     buffers, skip_pooled, recent_start = None, False, 0
+    direct_pack = None
+    if (plan is None and reuse_prefix and q.size(2) > 4 and not torch.is_grad_enabled()
+            and os.getenv("LOGKV_DIRECT_PAGE_PACK") == "1" and q.is_cuda
+            and cache.real_int8 and cache.ablation == _ALL_ON_DEMAND and not cache.no_log
+            and cache.semantic_anchor_mode == "post_rope_mean" and cache.alpha_swap_policy == "p3"
+            and cache.semantic_pack_backend != "torch" and cache.K_max * cache.L_alloc * cache.B_prime < 2**31
+            and k.shape == v.shape and k.shape[:2] == (cache.batch_size, cache.n_groups) and k.size(-1) == 128
+            and q.device == k.device == v.device == cache.level_w.device and k.dtype == cache.recent_k.dtype):
+        direct_pack = _triton_packer()
     # A mutable workspace is safe only for immediate inference consumption.
     reuse = (plan is None and reuse_prefix and not torch.is_grad_enabled() and q.size(2) <= 2
              and not k.requires_grad and not v.requires_grad and not cache._copy_recenter_compare)
@@ -8229,6 +8261,9 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
             skip_pooled = True
         else:
             plan = cache._semantic_attention_plan() if plan is None else plan
+    elif direct_pack is not None:
+        with logkv_timed("plan"):
+            pages = cache._semantic_prefill_pages()
     elif (plan is None and reuse_prefix and q.size(2) > 4 and not torch.is_grad_enabled()
           and cache.real_int8 and cache.semantic_anchor_mode == "post_rope_mean"
           and os.getenv("LOGKV_PREFILL_PAGE_PLAN") == "1"):
@@ -8240,7 +8275,12 @@ def _mid_chunk_attention(cache, q, k, v, scale, causal_tail, plan, reuse_prefix)
         if reuse and buffers is None:
             capacity = plan[0].size(-1) + cache.alpha_count + cache.recent_size + max(2, k.size(2))
             buffers = (k.new_empty(*k.shape[:2], capacity, dim), v.new_empty(*v.shape[:2], capacity, dim))
-        ka, va = pack_mid_kv(cache, plan, k, v, dim, buffers=buffers, skip_pooled=skip_pooled, recent_start=recent_start)
+        if direct_pack is not None:
+            ka, va = direct_pack(cache, None, k, v, dim, pages=pages)
+            if pages[1]:
+                cache.inference_kernels.add("LOGKV_DIRECT_PAGE_PACK")
+        else:
+            ka, va = pack_mid_kv(cache, plan, k, v, dim, buffers=buffers, skip_pooled=skip_pooled, recent_start=recent_start)
         if reuse:
             cache._mid_decode_state = (key, plan, buffers, cache.recent_count)
         qa = F.pad(q, (0, dim - q.size(-1)))

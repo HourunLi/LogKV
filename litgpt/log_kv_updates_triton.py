@@ -656,14 +656,71 @@ def alpha_partition(k, v, pos, indices, exact):
 
 
 @triton.jit
-def _group32_codes(grouped):
-    scale = tl.div_rn(tl.max(tl.abs(grouped), 1), 127.)
-    units = tl.div_rn(grouped, tl.where(scale > 0, scale, 1.)[:, None])
+def _round_group32_units(units):
     lower = tl.floor(units)
     part = units - lower
     up = (part > .5) | ((part == .5) & ((lower.to(tl.int32) & 1) != 0))
-    codes = tl.minimum(tl.maximum(lower + up.to(tl.float32), -127.), 127.)
-    return codes, scale.to(tl.bfloat16)
+    return tl.minimum(tl.maximum(lower + up.to(tl.float32), -127.), 127.)
+
+
+@triton.jit
+def _group32_codes(grouped):
+    scale = tl.div_rn(tl.max(tl.abs(grouped), 1), 127.)
+    units = tl.div_rn(grouped, tl.where(scale > 0, scale, 1.)[:, None])
+    return _round_group32_units(units), scale.to(tl.bfloat16)
+
+
+@triton.jit(do_not_specialize=["N"])
+def _store_int8_rows(F, S, X, SCALE, DST, N, BT: tl.constexpr):
+    r = tl.program_id(0).to(tl.int64) * BT + tl.arange(0, BT)
+    live = r < N
+    dst = tl.load(DST + r, live, 0)
+    d = tl.arange(0, 128)
+    g = tl.arange(0, 4)
+    for i in tl.static_range(2):
+        x = tl.load(X[i] + r[:, None] * 128 + d[None, :], live[:, None], 0).to(tl.float32)
+        scale = tl.load(SCALE[i] + r[:, None] * 4 + g[None, :], live[:, None], 0)
+        divisor = tl.reshape(tl.where(scale == 0, 1., scale), (BT * 4, 1))
+        units = tl.div_rn(tl.reshape(x, (BT * 4, 32)), divisor)
+        codes = _round_group32_units(tl.where(units == units, units, 0.))
+        tl.store(F[i] + dst[:, None] * 128 + d[None, :], tl.reshape(codes, (BT, 128)).to(tl.int8), live[:, None])
+        tl.store(S[i] + dst[:, None] * 4 + g[None, :], scale.to(tl.bfloat16), live[:, None])
+    for i in tl.static_range(2, 8):
+        tl.store(F[i] + dst, tl.load(X[i] + r, live, 0), live)
+
+
+def _store_private_rows(cache, fields, dst, rows, ranges):
+    """Only accept destinations expanded from these private page ranges."""
+    from litgpt.log_kv_int8 import _group32_scale
+
+    n, capacity = dst.numel(), len(fields[0])
+    outputs = tuple(fields[i] for i in _FIELDS)
+    inputs = tuple(rows[i] for i in _FIELDS)
+    scales = (cache.level_k_scale, cache.level_v_scale)
+    if (not n or dst.ndim != 1 or dst.dtype != torch.long
+            or any(x.device != dst.device or not x.is_contiguous() or x.is_neg()
+                   for x in (*outputs, *scales, *inputs, dst))
+            or any(x.shape != (n, 128) or x.dtype not in (torch.float32, torch.bfloat16) for x in inputs[:2])
+            or any(x.shape != (capacity, 128) or x.dtype != torch.int8 for x in outputs[:2])
+            or any(x.numel() != capacity * 4 or x.shape[-1] != 4 or x.dtype != torch.bfloat16 for x in scales)
+            or any(x.shape != (n,) for x in inputs[2:]) or any(x.shape != (capacity,) for x in outputs[2:])
+            or tuple(x.dtype for x in outputs[2:]) != (torch.float32, torch.int32, torch.int32, torch.int64,
+                                                      torch.int32, torch.bool)
+            or inputs[2].dtype != torch.float32 or inputs[7].dtype != torch.bool
+            or any(x.dtype not in (torch.int32, torch.int64) for x in inputs[3:7])):
+        return False
+    targets = {x.untyped_storage().data_ptr() for x in (*outputs, *scales)}
+    if len(targets) != 10 or any(x.untyped_storage().data_ptr() in targets for x in (*inputs, dst)):
+        return False
+    spans = sorted(ranges)
+    if (sum(b - a for a, b in spans) != n or any(not 0 <= a < b <= capacity for a, b in spans)
+            or any(b > c for (_, b), (c, _) in zip(spans, spans[1:]))):
+        raise ValueError("invalid or overlapping private ladder store destinations")
+    # Preserve PyTorch's scalar division by 127, including rounding near half-integer codes.
+    fp32 = tuple(_group32_scale(x.float().view(n, 4, 32)) for x in inputs[:2])
+    _store_int8_rows[(triton.cdiv(n, 8),)](outputs, scales, inputs, fp32, dst, n, 8,
+                                         num_warps=4, enable_fp_fusion=False)
+    return True
 
 
 @triton.jit

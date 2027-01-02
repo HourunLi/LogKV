@@ -14,6 +14,22 @@ def _read(C, S, row, d, valid, D: tl.constexpr):
 
 
 @triton.jit
+def _decode_reduce(PARTIAL, LSE, OUT, CHUNKS, BLOCK: tl.constexpr):
+    # Both GQA launch layouts write contiguous [split, batch * heads, 128].
+    head = tl.program_id(0).to(tl.int64)
+    d = tl.program_id(1) * 32 + tl.arange(0, 32)
+    s = tl.arange(0, BLOCK)
+    row = s * tl.num_programs(0) + head
+    log_z = tl.load(LSE + row, s < CHUNKS, -float("inf"))
+    peak = tl.max(log_z, 0)
+    empty = peak == -float("inf")
+    p = tl.exp(log_z - tl.where(empty, 0., peak))
+    p = p / tl.where(empty, 1., tl.sum(p, 0))
+    values = tl.load(PARTIAL + row[:, None] * 128 + d[None, :], (log_z != -float("inf"))[:, None], 0.)
+    tl.store(OUT + head * 128 + d, tl.sum(values * p[:, None], 0))
+
+
+@triton.jit
 def _attention(Q, CK, CV, LK, LV, LKS, LVS, W, PAGE_OFFSETS, AK, AV, AKS, AVS, POS, VALID, OFF,
                COS, SIN, RK, RV, OUT, LSE, N, A, R, T, QT, SCALE,
                Q0, Q1, Q2, Q3, K0, K1, K2, K3, V0, V1, V2, V3,
@@ -149,5 +165,13 @@ def attention(cache, q, k, v, scale, causal):
         cache.recent_capacity, *cache.cos_cache.stride(), *cache.sin_cache.stride(), bool(causal), split, 512, 16, 32,
         num_warps=4, enable_fp_fusion=False)
     if split:
+        if (shape[1:] == (32, 1, 128) and cache.n_groups == 8 and t in (1, 2) and chunks <= 128
+                and q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and not torch.is_grad_enabled()
+                and os.environ.get("LOGKV_FUSED_DECODE_REDUCE") == "1"):
+            result = q.new_empty(shape)
+            _decode_reduce[(b * 32, 4)](out, lse, result, chunks, triton.next_power_of_2(chunks),
+                                        num_warps=4, enable_fp_fusion=False)
+            cache.inference_kernels.add("LOGKV_FUSED_DECODE_REDUCE")
+            return result
         return (out * lse.softmax(0)[..., None]).sum(0).to(q.dtype)
     return out

@@ -1,0 +1,8 @@
+# Inference experiment only. eval_64k_fast.sh --tune pairs this with
+# LOGKV_COMPACT_RECENT=1 to match the 2K double-window resident bytes.
+config: eval_ablation_dh_exact_first_all_on_demand.yaml
+eval_tag: ulysses_k12_checkpoint_dh_exact_first_all_on_demand_sink16_flush4k
+eval_lengths: [64k]
+log_kv_recent_size: 4096
+log_kv_semantic_flush_granularity: 4096
+log_kv_prefill_block: 4096

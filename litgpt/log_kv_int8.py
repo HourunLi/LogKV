@@ -39,9 +39,13 @@ def copy_pool_ladder_width(archived, clusters, zero_pool_width, groups, batch_si
     raise ValueError("copy pool does not fit the zero-pool ladder byte budget")
 
 
+def _group32_scale(rows):
+    return rows.abs().amax(-1) / 127
+
+
 def encode(values):
     rows = values.float().unflatten(-1, (-1, 32))
-    scale = rows.abs().amax(-1) / 127
+    scale = _group32_scale(rows)
     codes = (rows / scale.masked_fill(scale == 0, 1)[..., None]).round().clamp_(-127, 127)
     return codes.flatten(-2).to(torch.int8), scale.to(torch.bfloat16)
 
